@@ -58,7 +58,7 @@ struct ImportScan {
  static void reads(const Node& n,std::set<Var*>& out){if(n.kind==Node::Variable)out.insert(n.var);if(n.lhs)reads(*n.lhs,out);if(n.rhs)reads(*n.rhs,out);}
  // What an expression reads that is not a variable: a keyword, an ini param, a texture filter, random().
  static std::string outside(const Node& n){if(n.kind==Node::Key)return n.key->name;if(n.kind==Node::Param)return std::string(1,n.comp)+std::to_string(n.index);if(n.kind==Node::Slot)return (istarts(n.slot,"resource")?"资源状态 ":"贴图过滤 ")+n.slot;
-  if(n.kind==Node::Property)return "实时描述 "+n.slot;
+  if(n.kind==Node::Property||n.kind==Node::Pool)return "实时描述 "+n.slot;
   if(n.kind==Node::Unary&&n.op==Op::Random)return "random()";
   for(auto* c:{n.lhs.get(),n.rhs.get()})if(c){auto o=outside(*c);if(!o.empty())return o;}
   return "";}

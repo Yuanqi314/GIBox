@@ -83,6 +83,26 @@ struct ResourceDef {
  std::optional<BufferDeclaration> buffer{};
  std::string attachmentFormat{};
 };
+struct PoolState {
+ struct Element {std::optional<uint32_t> key;uint64_t used=UINT64_MAX,generation=0;float variable=0;bool variableWritten=false;};
+ std::vector<Element> elements;
+ std::map<uint32_t,size_t> slots;
+ size_t next=0;
+ uint64_t lastExpiration=UINT64_MAX;
+};
+struct ResourcePool {
+ enum Mode {Ring,Static,Fifo,Spatial} mode=Ring;
+ ResourceDef definition;
+ PoolState state;
+ uint64_t expiration=UINT64_MAX;
+ uint32_t identity=0,radius=1;
+ float defaultValue=0;
+ bool allocateOnRead=false,refreshOnRead=false,resetOnExpiration=true,resetOnTypeChange=true,persist=false;
+ std::string key(size_t i)const{
+  return definition.name+"["+std::to_string(i)+"]@"+std::to_string(state.elements[i].generation);
+ }
+ std::string variableKey(size_t i)const{return "$"+definition.name+"["+std::to_string(i)+"]";}
+};
 inline std::string attachmentFormat(const ResourceDef& definition){
  const auto& fields=definition.values;
  const auto format=fields.find("format"),type=fields.find("type");
@@ -302,6 +322,7 @@ struct DrawUndo {
  std::map<std::pair<int,char>,std::optional<float>> params;
  std::map<std::pair<ResourceBindings*,std::string>,std::optional<Ref>> resources;
  std::map<FramePreset*,PresetTriggers> presets;
+ std::map<ResourcePool*,PoolState> pools;
  DrawUndo()=default;
  DrawUndo(const DrawUndo&)=delete;
  DrawUndo& operator=(const DrawUndo&)=delete;
@@ -365,6 +386,7 @@ struct RunState:Context {
  explicit RunState(Engine& engine);
  float keywordValue(const Keyword& k)override;float slotFilter(const std::string& slot)override;float param(int i,char c)override;float randomValue(float max)override;
  float resourceProperty(const std::string& slot,ResourceProperty member)override;
+ float poolValue(const std::string& name,std::optional<float> value,ResourceProperty member)override;
 };
 
 class Engine {
@@ -377,6 +399,7 @@ public:
  std::map<std::string,std::unique_ptr<ListSection>> lists;   // lowercase section name -> lists
  std::vector<std::unique_ptr<ListSection>> publicCpuPresent;
  std::map<std::string,ResourceDef> resources;                 // lowercase section name
+ std::map<std::string,ResourcePool> pools;
  std::shared_ptr<const CpuBuffers> cpuBuffers;
  std::map<uint32_t,std::vector<TextureOverride>> overrides;    // sorted by (match_priority, section name)
  std::vector<KeySection> keys;
@@ -469,11 +492,26 @@ public:
   if(!r&&publicScope){r=bySection(publicScope->resources,name,ns);}
   return r?lower(r->name):std::string();
  }
+ ResourcePool* pool(const std::string& name,const std::string& ns){
+  if(auto* own=bySection(pools,name,ns))return own;
+  return publicScope?bySection(publicScope->pools,name,ns):nullptr;
+ }
  ResourceBindings& resourceBindings(const std::string& key){
+  if(publicScope&&startsWith(key,"pool")){
+   const auto name=key.substr(0,key.find('['));
+   if(!pools.count(name)&&publicScope->pools.count(name)){return publicScope->customResources;}
+  }
   if(publicScope&&publicScope->resources.count(key)&&!resources.count(key)){return publicScope->customResources;}
   return customResources;
  }
  const ResourceDef* resourceDefinition(const std::string& key)const{
+  if(startsWith(key,"pool")){
+   const auto name=key.substr(0,key.find('['));
+   if(const auto found=pools.find(name);found!=pools.end())return &found->second.definition;
+   if(publicScope){
+    if(const auto found=publicScope->pools.find(name);found!=publicScope->pools.end())return &found->second.definition;
+   }
+  }
   if(const auto def=resources.find(key);def!=resources.end())return &def->second;
   if(publicScope){
    if(const auto def=publicScope->resources.find(key);def!=publicScope->resources.end())return &def->second;
@@ -620,7 +658,15 @@ public:
    else if(!k.presets.empty()){st.active=k.presets[0].active;st.matches=matchesCurrent(k.presets[0]);}
    out.push_back(st);}
   return out;}
- std::map<std::string,float> persistent()const{std::map<std::string,float> m;for(auto& kv:globals)if(kv.second.flags&VarPersist)m[kv.first]=kv.second.value;return m;}
+ std::map<std::string,float> persistent()const{std::map<std::string,float> m;for(auto& kv:globals)if(kv.second.flags&VarPersist)m[kv.first]=kv.second.value;
+  for(const auto& [name,pool]:pools)if(pool.persist){
+   for(size_t i=0;i<pool.state.elements.size();++i){
+    const auto& item=pool.state.elements[i];
+    if(item.variableWritten){m.emplace(pool.variableKey(i),item.variable);}
+   }
+  }
+  return m;
+ }
 
  // ---- execution (used by the commands)
  void runList(CommandList& l,RunState& s,bool recursive=true){
@@ -677,6 +723,10 @@ private:
  Expression expression(const std::string& text,const std::string& ns,Scope* scope,bool inList){
   return parseExpression(lower(text),resolver(ns,scope),inList,[&](const auto& name){
    hasRuntimeResources=true;
+   if(startsWith(name,"pool")){
+    const auto* found=pool(name,ns);
+    return found?found->definition.name:std::string{};
+   }
    return slotName(name)?name:resourceKey(name,ns);
   });
  }
@@ -686,6 +736,7 @@ private:
  void parseKey(const Section& s);
  void parsePresetSettings(Preset& p,const Section& s,const std::string& condition,const std::string& run);
  void parsePreset(const Section& s,FramePreset& preset);
+ void parsePool(const Section& s);
  void parseTextureOverride(const Section& s,ListSection& ls);
  float staticValue(const std::string& text,const std::string& ns,const std::string& where,bool& ok);
 };
@@ -702,6 +753,7 @@ inline void DrawUndo::remember(ResourceBindings& refs,const std::string& key){
 inline DrawUndo::~DrawUndo(){
  if(!engine)return;
  for(auto& [preset,triggers]:presets){preset->triggers=std::move(triggers);}
+ for(auto& [pool,state]:pools){pool->state=std::move(state);}
  for(const auto& [var,value]:vars){var->value=value;}
  for(const auto& [key,value]:params){
   if(value){engine->params.find(key)->second=*value;}else{engine->params.erase(key);}
@@ -865,6 +917,93 @@ struct UnbindOutputs:Command {
   for(unsigned slot=0;slot<=8;++slot){bindOutput(s,slot,Ref{Ref::Null,0,{}},where);}
  }
 };
+inline std::optional<size_t> poolSlot(RunState& s,ResourcePool& pool,float value,bool write){
+ auto& state=pool.state;
+ const auto remember=[&]{if(s.undo){s.undo->pools.try_emplace(&pool,state);}};
+ if(pool.expiration!=UINT64_MAX&&state.lastExpiration!=s.e.frameNumber){
+  remember();state.lastExpiration=s.e.frameNumber;
+  for(size_t i=0;i<state.elements.size();++i){
+   auto& item=state.elements[i];
+   if(item.used==UINT64_MAX||s.e.frameNumber<item.used||s.e.frameNumber-item.used<=pool.expiration)continue;
+   item.used=UINT64_MAX;
+   if(item.key){state.slots.erase(*item.key);item.key.reset();}
+   if(pool.resetOnExpiration){
+    const auto key=pool.key(i);
+    auto& refs=s.e.resourceBindings(key);
+    if(s.undo){s.undo->remember(refs,key);}
+    refs.erase(key);++item.generation;
+    if(item.variableWritten){
+     item.variableWritten=false;
+     if(pool.persist){auto& scope=s.e.pools.count(pool.definition.name)?s.e:*s.e.publicScope;scope.persistDirty=true;}
+    }
+   }
+  }
+ }
+ size_t index=0;
+ if(pool.mode==ResourcePool::Fifo||pool.mode==ResourcePool::Spatial){
+  const auto key=bitsOf(value);
+  const auto found=state.slots.find(key);
+  if(found!=state.slots.end()){index=found->second;}
+  else{
+   std::optional<size_t> nearby,empty;
+   if(pool.mode==ResourcePool::Spatial){
+    const auto axis=[](uint32_t a,uint32_t b,uint32_t length){
+     const auto d=a>b?a-b:b-a;
+     return std::min(d,length-d);
+    };
+    const auto radius=std::ceil(double(pool.radius)*std::max(0.f,s.e.frameTime)*120.0);
+    uint32_t distance=UINT32_MAX;
+    for(size_t i=0;i<state.elements.size();++i){
+     const auto old=state.elements[i].key;
+     if(!old){if(!empty){empty=i;}continue;}
+     const auto d=std::max({axis(*old>>20,key>>20,4096),axis((*old>>12)&255,(key>>12)&255,256),axis(*old&4095,key&4095,4096)});
+     if(d<distance&&double(d)<=radius){distance=d;nearby=i;}
+    }
+   }
+   if(!nearby&&!write&&!pool.allocateOnRead)return {};
+   remember();
+   if(nearby||empty){index=nearby?*nearby:*empty;}
+   else{index=state.next;state.next=(index+1)%state.elements.size();}
+   auto& item=state.elements[index];
+   if(item.key){state.slots.erase(*item.key);}
+   item.key=key;state.slots.emplace(key,index);
+  }
+ }else{
+  if(!std::isfinite(value))return {};
+  const auto size=double(state.elements.size());
+  const auto remainder=std::fmod(std::trunc(double(value)),size);
+  index=size_t(remainder<0?remainder+size:remainder);
+ }
+ auto& item=state.elements[index];
+ if(pool.expiration!=UINT64_MAX&&(write||pool.refreshOnRead)&&item.used!=s.e.frameNumber){
+  remember();item.used=s.e.frameNumber;
+ }
+ return index;
+}
+inline void poolVariable(RunState& s,ResourcePool& pool,size_t index,float value){
+ if(s.undo){s.undo->pools.try_emplace(&pool,pool.state);}
+ auto& item=pool.state.elements[index];
+ if(pool.resetOnTypeChange&&!item.variableWritten){
+  const auto key=pool.key(index);
+  auto& refs=s.e.resourceBindings(key);
+  if(s.undo){s.undo->remember(refs,key);}
+  if(refs.erase(key)){++item.generation;}
+ }
+ item.variable=value;item.variableWritten=true;
+ if(pool.persist){
+  auto& scope=s.e.pools.count(pool.definition.name)?s.e:*s.e.publicScope;
+  scope.persistDirty=true;
+ }
+}
+struct PoolWrite:Command {
+ ResourcePool* pool=nullptr;
+ std::shared_ptr<Node> index;
+ Expression expression;
+ void run(RunState& s)override{
+  const auto value=expression(s);
+  if(const auto slot=poolSlot(s,*pool,evaluate(*index,s),true)){poolVariable(s,*pool,*slot,value);}
+ }
+};
 inline Ref resolveResource(RunState& s,const std::string& source){
  if(source=="null")return Ref{Ref::Null,0,{}};
  if(slotName(source)||source=="this"){
@@ -902,7 +1041,7 @@ inline Ref resolveResource(RunState& s,const std::string& source){
   if(s.undo){s.undo->remember(refs,source);}
   return refs.emplace(source,std::move(allocation.ref)).first->second;
  }
- return Ref::mod(source);
+ return startsWith(source,"pool")?Ref{Ref::Null,0,{}}:Ref::mod(source);
 }
 inline bool emptyResource(const Engine& engine,const Ref& ref){
  if(ref.kind==Ref::Null)return true;
@@ -993,14 +1132,21 @@ struct ClearAttachment:Command {
 };
 // dst = [options] src. A slot gets the source as the draw sees it; a [Resource] keeps what the source held then.
 struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string dst,src,options,where,ns;bool dstResource=false,reference=false,unlessNull=false,copyOption=false,transform=false;
+ ResourcePool *dstPool=nullptr,*srcPool=nullptr;
+ Expression dstIndex,srcIndex;
  bool vulkanCopies=false;
  bool copies()const{return copyOption||(dstResource&&!reference&&src!="null");}
  void run(RunState& s)override{
-  const auto& from=src=="this"?s.thisSlot:src;
-  const auto& to=dst=="this"?s.thisSlot:dst;
+  std::string dynamicSource,dynamicDestination;
+  if(srcPool){
+   const auto source=poolSlot(s,*srcPool,srcIndex(s),false);
+   dynamicSource=source?srcPool->key(*source):"null";
+  }
+  const auto& from=srcPool?dynamicSource:(src=="this"?s.thisSlot:src);
+  const auto& to=dstPool?dynamicDestination:(dst=="this"?s.thisSlot:dst);
   const bool live=vulkanCopies||(s.draw&&s.draw->live);
   const bool description=options=="copy_desc"||options=="copy_desc unless_null"||options=="unless_null copy_desc";
-  Ref r=resolveResource(s,src);
+  Ref r=resolveResource(s,src=="this"?src:from);
   if(backBufferSlot(to)){resourceUnsupported(s,where,"交换链目标只能作为源资源引用");return;}
   if(backBufferSlot(from)&&r.kind!=Ref::Attachment){
    resourceUnsupported(s,where,from=="fakeswapchain"?"Vulkan 后端没有上游的 FakeSwapChain":"当前 Vulkan 绘制未确认交换链图像");
@@ -1017,6 +1163,17 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    // A bare INI section may be backed by an asset in the converted package.
    if(r.kind==Ref::Mod&&(!r.owner||r.owner==s.e.resourceOwner)&&s.draw&&s.draw->hasModAsset&&
       emptyResource(s.e,r)&&!s.draw->hasModAsset(r))return;
+  }
+  if(dstPool){
+   const auto index=poolSlot(s,*dstPool,dstIndex(s),true);
+   if(!index){resourceUnsupported(s,where,"Pool 目标索引无效");return;}
+   auto& item=dstPool->state.elements[*index];
+   if(dstPool->resetOnTypeChange&&item.variableWritten){
+    if(s.undo){s.undo->pools.try_emplace(dstPool,dstPool->state);}
+    item.variableWritten=false;
+    if(dstPool->persist){auto& scope=s.e.pools.count(dstPool->definition.name)?s.e:*s.e.publicScope;scope.persistDirty=true;}
+   }
+   dynamicDestination=dstPool->key(*index);
   }
   if(live&&outputSlot(to)){
    const auto slot=outputIndex(to);
@@ -1215,7 +1372,7 @@ inline float RunState::keywordValue(const Keyword& k){std::string n=k.name;
  }
  e.limitation(n,"宿主值 "+n+" 不可用，按 0 读取");return 0;}
 inline float RunState::slotFilter(const std::string& slot){
- const bool named=istarts(slot,"resource");
+ const bool named=istarts(slot,"resource")||startsWith(slot,"pool");
  Ref resolved;
  const auto bound=bindings->find(slot);
  const bool output=outputSlot(slot)||backBufferSlot(slot);
@@ -1253,10 +1410,31 @@ inline float RunState::resourceProperty(const std::string& slot,ResourceProperty
    case ResourceProperty::Array:return float(dimensions->layers);
    case ResourceProperty::Mips:return float(dimensions->mips);
    case ResourceProperty::Size:return -3.f;
+   default:break;
   }
  }
  resourceUnsupported(*this,slot,"当前资源缺少可验证的 Vulkan 图像描述");
  return -1.f;
+}
+inline float RunState::poolValue(const std::string& name,std::optional<float> value,ResourceProperty member){
+ auto* pool=e.pool(name,"");
+ if(!pool)return -1;
+ if(!value){
+  if(member!=ResourceProperty::Identity)return float(pool->state.elements.size());
+  const auto bits=(pool->identity&0x3fffffffu)+0x00800000u;
+  float identity;
+  std::memcpy(&identity,&bits,sizeof(identity));
+  return identity;
+ }
+ const auto index=poolSlot(*this,*pool,*value,false);
+ if(member==ResourceProperty::Index)return index?float(*index):-1.f;
+ if(member==ResourceProperty::Variable){
+  return index&&pool->state.elements[*index].variableWritten?pool->state.elements[*index].variable:pool->defaultValue;
+ }
+ if(member==ResourceProperty::Identity){resourceUnsupported(*this,name,"Pool 资源身份缺少可验证的原生对象");return 0;}
+ if(!index)return member==ResourceProperty::Filter?-0.f:-2.f;
+ const auto key=pool->key(*index);
+ return member==ResourceProperty::Filter?slotFilter(key):resourceProperty(key,member);
 }
 inline float RunState::param(int i,char c){auto it=e.params.find({i,c});return it==e.params.end()?0:it->second;}
 inline float RunState::randomValue(float max){if(max==0)return 0;float sign=max<0?-1.0f:1.0f;float u=e.uniform?e.uniform():0.5f;
@@ -1335,7 +1513,14 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     for(auto& level:scope.levels)if(level.count(name)){warning(where,"局部变量重复声明：\""+name+"\"");return true;}
     if(global(name,ns))diag.add(Diagnostic::Notice,where,"局部变量 \""+name+"\" 遮蔽了同名全局变量");
     ls.locals.emplace_front();ls.locals.front().name=name;scope.levels.front()[name]=&ls.locals.front();if(val.empty())return true;}
-   if(!name.empty()&&name.back()==']')return false;   // pools are not ported
+   if(startsWith(name,"$pool")&&name.back()==']'){
+    auto lhs=expression(name,ns,&scope,true);
+    if(lhs.root->kind!=Node::Pool||lhs.root->property!=ResourceProperty::Variable||!lhs.root->rhs)return false;
+    auto assignment=std::make_shared<PoolWrite>();
+    assignment->pool=pool(lhs.root->slot,"");assignment->index=std::move(lhs.root->rhs);
+    assignment->expression=expression(val,ns,&scope,true);assignment->line=line.raw;
+    target.commands.push_back(assignment);return true;
+   }
    Var* v=resolver(ns,&scope)(name);if(!v)return false;
    if(v->flags&VarLocked){warning(where,"对锁定变量赋值："+name);return true;}
    auto a=std::make_shared<Assign>();a->var=v;a->where=where;a->line=line.raw;a->value=expression(val,ns,&scope,true);target.commands.push_back(a);return true;}}
@@ -1481,7 +1666,8 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
  {int index;char comp;if(iniParam(key,index,comp)){auto a=std::make_shared<Assign>();a->param=true;a->index=index;a->comp=comp;a->where=where;a->line=line.raw;
    a->value=expression(val,ns,&scope,true);target.commands.push_back(a);return true;}}
  // Resource copy directive: dst = [options] src.
- {bool dstResource=istarts(key,"resource");if(dstResource||slotName(key)||key=="this"){
+ {bool dstPool=startsWith(key,"pool"),dstResource=istarts(key,"resource")||dstPool;
+  if(dstResource||slotName(key)||key=="this"){
    static const std::set<std::string> options={"ref","reference","copy","copy_desc","unless_null","raw","stereo","mono","stereo2mono","set_viewport","no_view_cache","resolve_msaa"};
    auto c=std::make_shared<Bind>();c->where=where;c->line=line.raw;c->ns=ns;c->vulkanCopies=referenceOnly;
    std::string rest=val;
@@ -1506,12 +1692,33 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     diag.add(Diagnostic::Notice,where,"找不到 INI 资源："+resource);
     target.commands.push_back(unsupported);return true;
    };
-   if(dstResource){c->dst=resourceKey(key,ns);c->dstResource=true;if(c->dst.empty())return missingResource(key);}else c->dst=key;
+   const auto parsePoolTarget=[&](const std::string& name,ResourcePool*& targetPool,Expression& index){
+    const auto open=name.find('[');
+    if(open==name.npos||name.back()!=']')return false;
+    targetPool=pool(name.substr(0,open),ns);
+    if(!targetPool)return false;
+    const auto indexText=trim(name.substr(open+1,name.size()-open-2));
+    if(targetPool->mode==ResourcePool::Static){
+     char* end=nullptr;std::strtof(indexText.c_str(),&end);
+     if(end==indexText.c_str()||*end)return false;
+    }
+    index=expression(indexText,ns,&scope,true);
+    return true;
+   };
+   if(dstPool){
+    if(!parsePoolTarget(key,c->dstPool,c->dstIndex))throw ResourceSyntaxError("Pool 目标需要已声明的单个索引",0);
+    c->dst=c->dstPool->definition.name;c->dstResource=true;
+   }else if(dstResource){c->dst=resourceKey(key,ns);c->dstResource=true;if(c->dst.empty())return missingResource(key);}
+   else{c->dst=key;}
    if(rest=="null"||slotName(rest)||rest=="this")c->src=rest;
    else if(istarts(rest,"resource")){c->src=resourceKey(rest,ns);if(c->src.empty())return missingResource(rest);}
+   else if(startsWith(rest,"pool")){
+    if(!parsePoolTarget(rest,c->srcPool,c->srcIndex))throw ResourceSyntaxError("Pool 来源需要已声明的单个索引",0);
+    c->src=c->srcPool->definition.name;
+   }
    else return false;
-   if(outputSlot(c->dst)||outputSlot(c->src)||backBufferSlot(c->src)||(dstResource&&c->copies())){hasRuntimeResources=true;}
-   if(referenceOnly&&dstResource){
+   if(outputSlot(c->dst)||outputSlot(c->src)||backBufferSlot(c->src)||(dstResource&&c->copies())||c->dstPool||c->srcPool){hasRuntimeResources=true;}
+   if(referenceOnly&&dstResource&&!c->dstPool){
     const auto plainSource=c->copies()&&!c->transform&&!c->reference&&resources.count(c->src)?c->src:std::string{};
     const auto [entry,inserted]=copySources.try_emplace(c->dst,plainSource);
     if(!inserted&&entry->second!=plainSource){entry->second.clear();}
@@ -1537,6 +1744,57 @@ inline void Engine::parseTextureOverride(const Section& s,ListSection& ls){
   if(v.empty()||*end){limitation("["+s.name+"]","match_"+std::string(m)+" = "+it->second+"：字段表达式未移植");continue;}
   f.value=uint32_t(n);t.match[m]=f;t.drawMatch=true;}
  overrides[t.hash].push_back(t);}
+
+inline void Engine::parsePool(const Section& s){
+ ResourcePool entry;
+ auto& definition=entry.definition;
+ definition.name=lower(s.name);definition.ns=s.ns;definition.path=s.path;
+ std::map<std::string,std::string> options;
+ for(const auto& line:s.lines){
+  if(!line.hasEquals)continue;
+  const auto key=lower(line.key);
+  auto& fields=startsWith(key,"pool_")?options:definition.values;
+  fields.emplace(key,line.val);
+ }
+ const auto get=[&](const char* name,std::string fallback){
+  const auto it=options.find(name);
+  return it==options.end()?fallback:lower(trim(it->second));
+ };
+ const auto number=[&](const char* name,const char* fallback){
+  const auto value=get(name,fallback);
+  int out=-1;
+  const auto parsed=std::from_chars(value.data(),value.data()+value.size(),out);
+  return parsed.ec==std::errc{}&&parsed.ptr==value.data()+value.size()?out:-1;
+ };
+ const auto flag=[&](const char* name,bool fallback){
+  const auto value=get(name,fallback?"1":"0");
+  return value=="1"||value=="true"||value=="yes"||value=="on";
+ };
+ const auto size=number("pool_size","1");
+ const auto mode=get("pool_index_type","ring");
+ if(size<1||size>4096){limitation(s.name,"Vulkan Pool 大小需在 1 到 4096 之间");return;}
+ if(mode=="static"){entry.mode=ResourcePool::Static;}
+ else if(mode=="fifo"){entry.mode=ResourcePool::Fifo;}
+ else if(mode=="spatial"){entry.mode=ResourcePool::Spatial;entry.radius=uint32_t(std::max(1,number("pool_spatial_radius","1")));}
+ else if(mode!="ring"){limitation(s.name,"未支持的 Pool 索引类型 "+mode);return;}
+ const auto expiration=number("pool_expiration_timeout_frames","-1");
+ if(expiration>=0){entry.expiration=uint64_t(expiration);}
+ entry.resetOnExpiration=flag("pool_expiration_reset_elements",true);
+ entry.refreshOnRead=flag("pool_expiration_refresh_on_read",false);
+ entry.allocateOnRead=flag("pool_allocate_slot_on_missing",false);
+ entry.resetOnTypeChange=flag("pool_element_type_switch_reset",true);
+ entry.persist=mode=="ring"&&flag("pool_persist_variables",false);
+ entry.defaultValue=std::strtof(get("pool_variable_default_value","0").c_str(),nullptr);
+ definition.buffer=bufferDeclaration(definition);
+ definition.attachmentFormat=attachmentFormat(definition);
+ if(!definition.values.empty()&&!definition.buffer&&definition.attachmentFormat.empty()){
+  limitation(s.name,"Pool 资源模板需要 Vulkan Buffer 或附件声明");return;
+ }
+ entry.state.elements.resize(size_t(size));
+ static std::atomic<uint32_t> nextIdentity{1};
+ entry.identity=nextIdentity.fetch_add(1,std::memory_order_relaxed);
+ pools.emplace(definition.name,std::move(entry));
+}
 
 inline void Engine::parsePresetSettings(Preset& p,const Section& s,const std::string& condition,const std::string& run){
  const auto where="["+s.name+"]";
@@ -1666,7 +1924,7 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
   }
   else if((!vulkanShaders&&istarts(s.name,"ShaderOverride"))||istarts(s.name,"ShaderRegex"))limitation("["+s.name+"]","着色器覆盖需要游戏的 D3D 着色器，Android 上不运行");
   else if(istarts(s.name,"Preset")){parsePreset(s,framePresets[kv.first]);}
-  else if(istarts(s.name,"Pool"))limitation("["+s.name+"]","未移植");}
+  else if(istarts(s.name,"Pool")){parsePool(s);}}
  for(const auto& call:materialCalls)for(const auto& [field,source]:call.second){
   if(!startsWith(source,"resource"))continue;
   materialResources.insert(source);
@@ -1745,6 +2003,14 @@ inline void Engine::start(const std::map<std::string,float>& persisted){
  varTransitions.clear();paramTransitions.clear();globalSaves.clear();globalParamSaves.clear();
  auto it=lists.find("constants");RunState pre(*this);pre.bindings=&contextBindings;if(it!=lists.end())runList(it->second->pre,pre);
  for(auto& p:persisted){auto g=globals.find(p.first);if(g!=globals.end()&&(g->second.flags&VarPersist)){note(Event::Assign,"persisted",p.first,g->second.value,p.second);g->second.value=p.second;}}
+ for(auto& [name,pool]:pools)if(pool.persist){
+  for(size_t i=0;i<pool.state.elements.size();++i){
+   const auto found=persisted.find(pool.variableKey(i));
+   if(found!=persisted.end()){
+    auto& item=pool.state.elements[i];item.variable=found->second;item.variableWritten=true;
+   }
+  }
+ }
  persistDirty=false;   // upstream: [Constants] pre does not make the user config dirty
  RunState post(*this);post.post=true;post.bindings=&contextBindings;if(it!=lists.end())runList(it->second->post,post);}
 

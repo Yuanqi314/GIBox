@@ -18,6 +18,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <memory>
 #include <stdexcept>
 
@@ -67,10 +68,10 @@ inline const std::vector<std::pair<std::vector<OpName>,bool>>& binaryPasses(){st
 inline const std::vector<const char*>& operatorTokens(){static const std::vector<const char*> v={"===","!==","<<",">>","==","!=","//","<=",">=","&&","||","**",
  "(",")","!","~","&","|","^","*","/","%","+","-","<",">"};return v;}
 
-enum class ResourceProperty {Width,Height,Array,Mips,Size};
+enum class ResourceProperty {Width,Height,Array,Mips,Size,Filter,Index,Identity,Variable};
 
 struct Node {
- enum Kind {Value,Variable,Param,Key,Slot,Property,Unary,Binary} kind=Value;
+ enum Kind {Value,Variable,Param,Key,Slot,Property,Pool,Unary,Binary} kind=Value;
  float value=0;Var* var=nullptr;int index=0;char comp='x';const Keyword* key=nullptr;std::string slot;Op op=Op::Add;std::unique_ptr<Node> lhs,rhs;size_t pos=0;
  ResourceProperty property=ResourceProperty::Width;
 };
@@ -81,6 +82,7 @@ struct Context {
  virtual float keywordValue(const Keyword& k)=0;
  virtual float slotFilter(const std::string& slot)=0;   // a texture filter operand such as ps-t0 (upstream process_texture_filter)
  virtual float resourceProperty(const std::string& slot,ResourceProperty property)=0;
+ virtual float poolValue(const std::string&,std::optional<float>,ResourceProperty){return -1;}
  virtual float param(int index,char comp)=0;
  virtual float randomValue(float max)=0;
 };
@@ -99,6 +101,7 @@ inline float evaluate(const Node& n,Context& c){
   case Node::Key:return c.keywordValue(*n.key);
   case Node::Slot:return c.slotFilter(n.slot);
   case Node::Property:return c.resourceProperty(n.slot,n.property);
+  case Node::Pool:return c.poolValue(n.slot,n.rhs?std::optional<float>(evaluate(*n.rhs,c)):std::nullopt,n.property);
   case Node::Unary:{float r=evaluate(*n.rhs,c);switch(n.op){
    case Op::Not:return r==0;case Op::BitNot:return float(~toInt32(r));case Op::Plus:return +r;case Op::Neg:return -r;
    case Op::CountBits:{uint32_t u=toUint32(r);int k=0;while(u){k+=u&1;u>>=1;}return float(k);}
@@ -180,8 +183,38 @@ inline Expression parseExpression(const std::string& text,const Resolver& resolv
   auto node=std::make_unique<Node>();node->pos=pos;size_t len=0;
   if(std::isdigit((unsigned char)rest[0])||rest[0]=='.'){
    if(!parseFloatToken(rest,node->value,len))throw SyntaxError("无法识别的浮点数："+rest,pos);
+  }else if(resource&&(startsWith(rest,"pool")||startsWith(rest,"#pool")||startsWith(rest,"@pool")||
+                     (startsWith(rest,"$pool")&&rest.size()>variableTokenEnd(rest)&&rest[variableTokenEnd(rest)]=='['))){
+   const size_t begin=(rest[0]=='$'||rest[0]=='#'||rest[0]=='@')?1:0;
+   len=begin;
+   while(len<rest.size()&&(identifierChar(rest[len])||rest[len]=='\\'||rest[len]=='.'))++len;
+   node->kind=Node::Pool;node->slot=resource(rest.substr(begin,len-begin));
+   allowed(false,pos,"Pool 操作数");
+   if(node->slot.empty())throw ResourceSyntaxError("找不到 INI Pool",pos);
+   node->property=rest[0]=='$'?ResourceProperty::Variable:rest[0]=='@'?ResourceProperty::Identity:
+                  rest[0]=='#'?ResourceProperty::Index:ResourceProperty::Filter;
+   if(rest[len]=='['){
+    const auto start=++len;
+    unsigned depth=1;
+    for(;len<rest.size()&&depth;++len){
+     if(rest[len]=='['){if(++depth>32)throw ResourceSyntaxError("Pool 索引嵌套过深",pos+len);}
+     else if(rest[len]==']'){--depth;}
+    }
+    if(depth)throw ResourceSyntaxError("Pool 索引缺少 ]",pos+start);
+    node->rhs=std::make_unique<Node>(std::move(*parseExpression(rest.substr(start,len-start-1),resolve,inList,resource).root));
+   }
+   if(rest.compare(len,2,"->")==0){
+    const auto start=len+=2;
+    while(len<rest.size()&&identifierChar(rest[len]))++len;
+    const auto member=rest.substr(start,len-start);
+    if(member=="size"){node->property=ResourceProperty::Size;}
+    else if(member=="index"){node->property=ResourceProperty::Index;}
+    else throw ResourceSyntaxError("未支持的 Pool 属性 "+member,pos+start);
+   }
+   if(!node->rhs&&(node->property==ResourceProperty::Filter||node->property==ResourceProperty::Variable)){
+    throw ResourceSyntaxError("Pool 操作数需要索引",pos);
+   }
   }else if(rest[0]=='$'){
-   if(startsWith(rest,"$pool"))throw SyntaxError("不支持资源池变量："+rest,pos);
    len=variableTokenEnd(rest);Var* v=resolve(rest.substr(0,len));if(!v)throw SyntaxError("无法识别的变量："+rest.substr(0,len),pos);
    node->kind=Node::Variable;node->var=v;
   }else{
@@ -260,6 +293,7 @@ struct StaticContext:Context {
  float keywordValue(const Keyword& k)override{std::string n=k.name;if(n=="time")return time;if(n=="frame_time")return frameTime;if(n=="frame_number")return frameNumber;failed=true;return 0;}
  float slotFilter(const std::string&)override{failed=true;return 0;}
  float resourceProperty(const std::string&,ResourceProperty)override{failed=true;return 0;}
+ float poolValue(const std::string&,std::optional<float>,ResourceProperty)override{failed=true;return 0;}
  float param(int i,char c)override{return params?params(i,c):0;}
  float randomValue(float)override{failed=true;return 0;}
 };

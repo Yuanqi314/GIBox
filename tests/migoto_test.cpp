@@ -1352,8 +1352,68 @@ dump = ps-t0
  e.frame(2);CHECK_EQ(lookup("$value"),1.f);
 }
 
+static void resourcePools(){
+ Engine e;
+ e.load({{"",R"ini(
+[PoolRing]
+pool_size = 2
+pool_variable_default_value = 3
+pool_persist_variables = 1
+[PoolCache]
+pool_size = 2
+pool_index_type = fifo
+pool_expiration_timeout_frames = 1
+[ResourceFirst]
+[ResourceSecond]
+[Constants]
+global $id = 11
+global $seen = 0
+global $index = 0
+global $ring = 0
+global $identity = 0
+[TextureOverrideWrite]
+hash = a1111111
+PoolCache[$id] = ref ResourceFirst
+$PoolRing[-1] = $id
+[TextureOverrideWriteSecond]
+hash = a2222222
+PoolCache[$id] = ref ResourceSecond
+[TextureOverrideRead]
+hash = a3333333
+ps-t0 = ref PoolCache[$id] unless_null
+$seen = $PoolRing[1]
+$index = #PoolCache[$id]
+$ring = #PoolRing
+$identity = @PoolRing
+[TextureOverrideRollback]
+hash = a4444444
+PoolCache[$id] = ref ResourceFirst
+dump = ps-t0
+)ini"}},true);
+ e.start();
+ const auto draw=[&](uint32_t hash){
+  auto info=drawOf({{"ib",Ref::game(hash)},{"ps-t0",Ref::game(9)}},{"ib"});info.live=true;
+  return e.draw(info);
+ };
+ const auto set=[&](float id){e.global("$id","")->value=id;};
+ CHECK(draw(0xa3333333).bindings.at("ps-t0")==Ref::game(9));
+ CHECK_EQ(var(e,"$seen"),3.f);CHECK_EQ(var(e,"$index"),-1.f);CHECK_EQ(var(e,"$ring"),2.f);
+ CHECK(var(e,"$identity")>0);
+ CHECK(!draw(0xa1111111).unsupported);
+ CHECK(draw(0xa3333333).bindings.at("ps-t0")==Ref::mod("resourcefirst"));
+ CHECK_EQ(var(e,"$seen"),11.f);CHECK_EQ(var(e,"$index"),0.f);
+ set(22);draw(0xa2222222);CHECK_EQ(draw(0xa3333333).bindings.at("ps-t0").resource,"resourcesecond");
+ CHECK_EQ(var(e,"$index"),1.f);
+ set(33);CHECK(draw(0xa4444444).unsupported);CHECK(draw(0xa3333333).bindings.at("ps-t0")==Ref::game(9));
+ set(11);CHECK_EQ(draw(0xa3333333).bindings.at("ps-t0").resource,"resourcefirst");
+ set(33);draw(0xa2222222);set(11);CHECK(draw(0xa3333333).bindings.at("ps-t0")==Ref::game(9));
+ set(33);e.frame(0.1);e.frame(0.2);CHECK(draw(0xa3333333).bindings.at("ps-t0")==Ref::game(9));
+ CHECK_EQ(e.persistent().at("$poolring[1]"),11.f);
+}
+
 int main(){
  namedPresets();
+ resourcePools();
  expressions();namespaces();conditions();prePost();customShaders();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "

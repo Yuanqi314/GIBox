@@ -125,6 +125,7 @@ private:
   for(auto& w:scan.writes)if(w.inDraw&&scan.drawVars.count(w.var))refuse("绘制过程中修改了 "+name[w.var]+"（"+w.where+"），其效果取决于游戏的绘制顺序",true);
   if(!scan.unported.empty())refuse("包含逻辑核心未移植的命令："+scan.unported.front());
   if(!e.framePresets.empty())refuse("Preset 需要实时绘制及帧触发顺序",true);
+  if(!e.pools.empty())refuse("Pool 需要实时资源和索引状态",true);
   if(!scan.customShaders.empty())refuse("运行了自定义着色器："+scan.customShaders.front());
   // What the draws read, by the name the main INI gives it.
   std::string prefix="$\\"+lower(mainNs)+"\\";
