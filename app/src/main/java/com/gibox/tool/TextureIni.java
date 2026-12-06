@@ -299,6 +299,12 @@ final class TextureIni {
             program.libraryIncludes=new File(shared,"Libraries");
             program.bundledIncludes=new File(shared,BundledLibraries.DIR+"/sources/Libraries");
         }
+        program.readModelResources(inis,sources,namespaces,log);
+        if(!program.shaders.isEmpty()||!program.shaderErrors.isEmpty())program.writeShaders(out,manifest,log);
+        program.writeBuffers(out,manifest,log);
+    }
+
+    private void readModelResources(List<File> inis,List<String> sources,List<String> namespaces,StringBuilder log)throws Exception{
         for(int i=0;i<inis.size();i++){
             String ns=namespaces.get(i);
             String section="";
@@ -312,23 +318,43 @@ final class TextureIni {
                     continue;
                 }
                 int eq=line.indexOf('=');
-                if(eq>=0&&shaderSection(section))program.shaderLine(inis.get(i),ns,section,line,eq);
+                if(log!=null&&eq>=0&&shaderSection(section))shaderLine(inis.get(i),ns,section,line,eq);
                 if(eq<0||!declaredBuffers.contains(section)||!line.substring(0,eq).trim().equalsIgnoreCase("filename"))continue;
                 String path=line.substring(eq+1).replace("\"","").trim();
                 if(lower(path).matches(".*\\.(ib|vb[0-9]*)"))continue;
                 try{
-                    File source=program.resolve(inis.get(i),path);
+                    File source=resolve(inis.get(i),path);
                     if(source.isFile()&&source.length()>0&&source.length()<=(64L<<10)){
                         String key=ns.isEmpty()?section:"resource\\"+lower(ns)+"\\"+section.substring(8);
-                        program.buffers.putIfAbsent(key,source);
+                        buffers.putIfAbsent(key,source);
                     }
                 }catch(IllegalArgumentException error){
-                    log.append("模型 INI Buffer：").append(error.getMessage()).append('\n');
+                    if(log!=null)log.append("模型 INI Buffer：").append(error.getMessage()).append('\n');
                 }
             }
         }
-        if(!program.shaders.isEmpty()||!program.shaderErrors.isEmpty())program.writeShaders(out,manifest,log);
-        program.writeBuffers(out,manifest,log);
+    }
+
+    static Map<String,Object> indirectArguments(File root,List<File> inis,List<String> sources,List<String> namespaces)throws Exception{
+        Map<String,Object> packed=new LinkedHashMap<>();
+        if(root==null||sources.stream().noneMatch(s->{String x=lower(s);return x.contains("drawindexedinstancedindirect")||x.contains("drawinstancedindirect")||x.contains("dispatchindirect");}))return packed;
+        TextureIni program=new TextureIni(root);
+        program.readModelResources(inis,sources,namespaces,null);
+        final char[] hex="0123456789abcdef".toCharArray();
+        long remaining=1L<<20;
+        for(Map.Entry<String,File> entry:program.buffers.entrySet()){
+            File file=entry.getValue();
+            long size=file.length();
+            if(size<4||size>65536||size>remaining||packed.size()>=128)continue;
+            byte[] bytes=Files.readAllBytes(file.toPath());
+            if(bytes.length!=size)continue;
+            char[] value=new char[bytes.length*2];
+            for(int k=0;k<bytes.length;k++){
+                value[k*2]=hex[(bytes[k]&255)>>>4];value[k*2+1]=hex[bytes[k]&15];
+            }
+            packed.put(entry.getKey(),new String(value));remaining-=size;
+        }
+        return packed;
     }
 
     private void writeShaders(File dir,Map<String,Object> manifest,StringBuilder log) throws Exception {

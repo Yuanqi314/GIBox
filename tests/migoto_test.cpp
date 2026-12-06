@@ -1411,9 +1411,46 @@ dump = ps-t0
  CHECK_EQ(e.persistent().at("$poolring[1]"),11.f);
 }
 
+static void indirectCommands(){
+ Engine e;
+ e.load({{"",R"ini(
+[ResourceArguments]
+[TextureOverrideBatch]
+hash = a1111111
+drawindexedinstancedindirect = ResourceArguments, 4
+dispatchindirect = ResourceArguments, 4
+cs-u0 = ref ResourceArguments
+dispatch = 1, 1, 1
+drawinstancedindirect = ResourceArguments, 4
+[TextureOverrideInvalid]
+hash = a2222222
+drawinstancedindirect = ResourceArguments, 6
+)ini"}},true);
+ e.start();
+ migoto::Ref buffer;buffer.kind=Ref::Buffer;buffer.buffer={11,12,0,24,4};
+ e.customResources["resourcearguments"]=buffer;
+ auto draw=drawOf({{"ib",Ref::game(0xa1111111)}},{"ib"});draw.live=true;
+ draw.readCpuBuffer=[&](const Ref& ref,uint64_t offset)->std::optional<float>{
+  const std::array<uint32_t,6> data{99,21,1,29,UINT32_MAX-1,3};
+  if(ref!=buffer||offset%4||offset/4>=data.size())return {};
+  float result;std::memcpy(&result,&data[offset/4],sizeof(result));return result;
+ };
+ const auto plan=e.draw(draw);
+ CHECK(!plan.unsupported&&plan.draws.size()==4);
+ if(plan.draws.size()==4){
+  const auto args=plan.draws[0].explicitArguments();
+  CHECK(args&&args->indexed&&args->count==21&&args->first==29&&args->baseVertex==-2&&args->firstInstance==3);
+  CHECK(plan.draws[1].kind=="dispatch"&&plan.draws[1].indirect&&plan.draws[1].indirect->words);
+  CHECK(plan.draws[3].indirect&&!plan.draws[3].indirect->words);
+ }
+ draw.bindings["ib"]=Ref::game(0xa2222222);
+ CHECK(e.draw(draw).unsupported);
+}
+
 int main(){
  namedPresets();
  resourcePools();
+ indirectCommands();
  expressions();namespaces();conditions();prePost();customShaders();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "

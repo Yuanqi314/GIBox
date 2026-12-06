@@ -1575,11 +1575,13 @@ public final class ModelConverter {
     private static List<List<Draw>> coreDrawsOf(LogicLayout L,List<Map<String,Integer>> assignments,CoreDraws core,
                                                List<Object> texFx,Set<String> diagnostics,List<Set<String>> effectFrames)throws Exception{
         List<Object> files=new ArrayList<>();for(int i=0;i<L.files.size();i++)files.add(Json.of("namespace",L.namespaces.get(i),"text",L.texts.get(i)));
+        Map<String,Object> arguments=TextureIni.indirectArguments(L.root,L.files,L.texts,L.namespaces);
         List<List<Draw>> out=new ArrayList<>();
         int chunk=texFx.isEmpty()?512:128;
         for(int from=0;from<assignments.size();from+=chunk){List<Object> batch=new ArrayList<>();
             for(Map<String,Integer> vars:assignments.subList(from,Math.min(assignments.size(),from+chunk))){Map<String,Object> v=new LinkedHashMap<>();for(Map.Entry<String,Integer> e:vars.entrySet())v.put(e.getKey(),(long)e.getValue());batch.add(v);}
             Map<String,Object> request=Json.of("main",L.mainNs,"files",files,"assignments",batch,"passes",L.passes,"materialCalls",L.materialCalls);
+            if(!arguments.isEmpty())request.put("indirectBuffers",arguments);
             if(!texFx.isEmpty())request.put("texFx",texFx);
             Map<String,Object> reply=Json.obj(Json.parse(core.run(Json.write(request))),"3dm 后端结果");
             check(Boolean.TRUE.equals(reply.get("ok")),"逻辑核心无法运行此 INI："+reply.get("reason"));
@@ -1886,7 +1888,7 @@ public final class ModelConverter {
      *  their namespaces, every [Resource] by identity, the draws (the skinning pass with the Position / Blend hashes,
      *  then each part's IB hash and first index) and where each field of a part is read; plus the converter's own
      *  draws per assignment. Null, with the reason in why, when that cannot be stated. */
-    static final class LogicLayout {final List<File> files=new ArrayList<>();final List<String> namespaces=new ArrayList<>(),texts=new ArrayList<>();String mainNs;Map<String,String> table;
+    static final class LogicLayout {final List<File> files=new ArrayList<>();final List<String> namespaces=new ArrayList<>(),texts=new ArrayList<>();String mainNs;File root;Map<String,String> table;
         final Map<String,Map<String,String>> materialCalls=new LinkedHashMap<>();
         final Map<String,LogicSection> byName=new LinkedHashMap<>();final List<Object> passes=new ArrayList<>();final Map<String,Object> fields=new LinkedHashMap<>();
         final String[] providerHashes=new String[3],providerSlots=new String[3];
@@ -1924,7 +1926,7 @@ public final class ModelConverter {
         }
     }
     static LogicLayout layout(Ini ini,File src,List<Map<String,Integer>> assignments,Map<String,String> mapping,StringBuilder why)throws Exception{
-        LogicLayout L=new LogicLayout();List<File> files=logicSet(ini,src);
+        LogicLayout L=new LogicLayout();L.root=src;List<File> files=logicSet(ini,src);
         if(files.isEmpty()||files.size()>64){why.append("INI 文件数 ").append(files.size());return null;}
         long total=0;
         for(File f:files){String body=ModConfig.source(f);total+=body.length();

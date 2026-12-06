@@ -70,7 +70,28 @@ inline std::string drawsJson(const std::string& request){
   // parsing the whole INI again).
   // The INIs are loaded once; before each assignment the engine is put back to what start() left: every global and
   // ini param, the slots set outside a draw, and nothing pending (transitions, saves, post lists, notes).
-  migoto::Engine e;e.materialCalls=materialCallsOf(j.at("materialCalls"));e.load(files,migoto::Engine::LoadMode::ModelGeometry);e.start();
+  migoto::Engine e;e.materialCalls=materialCallsOf(j.at("materialCalls"));e.load(files,migoto::Engine::LoadMode::ModelGeometry);
+  if(const auto& indirect=j.at("indirectBuffers");indirect.type!=Json::Null){
+   require(indirect.type==Json::Object&&indirect.object.size()<=128,"间接参数 Buffer 清单无效");
+   auto buffers=std::make_shared<migoto::CpuBuffers>();
+   size_t bytes=0;
+   for(const auto& [name,row]:indirect.object){
+    if(!e.resources.count(name))continue;
+    const auto& text=row.string;
+    require(row.type==Json::String&&text.size()>=8&&text.size()<=131072&&text.size()%2==0,"间接参数 Buffer 长度无效");
+    bytes+=text.size()/2;require(bytes<=(1u<<20),"间接参数 Buffer 超过 1 MiB");
+    auto data=std::make_shared<std::vector<uint8_t>>();data->reserve(text.size()/2);
+    for(size_t i=0;i<text.size();i+=2){
+     unsigned value;
+     const auto parsed=std::from_chars(text.data()+i,text.data()+i+2,value,16);
+     require(parsed.ec==std::errc{}&&parsed.ptr==text.data()+i+2,"间接参数 Buffer 字节无效");
+     data->push_back(uint8_t(value));
+    }
+    buffers->emplace(name,std::move(data));
+   }
+   e.cpuBuffers=std::move(buffers);
+  }
+  e.start();
   const auto globals0=e.globals;const auto params0=e.params;const auto context0=e.contextBindings;const auto custom0=e.customResources;const auto notes0=e.diag.list;
   std::map<std::string,migoto::PoolState> pools0;
   for(const auto& [name,pool]:e.pools){pools0.emplace(name,pool.state);}

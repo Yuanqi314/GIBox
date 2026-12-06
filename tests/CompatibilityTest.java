@@ -796,6 +796,12 @@ public final class CompatibilityTest {
         Map<String,Object> buffer=Json.obj(Json.arr(logic.get("gpuBuffers"),"gpuBuffers",1,1).get(0),"buffer");
         ok(buffer.get("resource").equals("resource\\mymod\\guide"),"text buffer's original namespace");
         ok(Arrays.equals(text,Files.readAllBytes(new File(output,(String)buffer.get("file")).toPath())),"text buffer bytes");
+        byte[] words={3,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0};
+        GimiPatternsTest.put(source,"args.bin",words);
+        Map<String,Object> indirect=TextureIni.indirectArguments(source,Collections.singletonList(ini),
+            Collections.singletonList("[ResourceArgs]\ntype = Buffer\nfilename = args.bin\n[Present]\ndrawinstancedindirect = ResourceArgs, 0\n"),
+            Collections.singletonList("mymod"));
+        ok("03000000010000000000000000000000".equals(indirect.get("resource\\mymod\\args")),"packed indirect argument byte order");
     }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();

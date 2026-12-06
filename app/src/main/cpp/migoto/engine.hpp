@@ -220,6 +220,8 @@ struct ShaderRegexInputs {
  explicit operator bool()const{return textures[0].kind==Ref::Mod||textures[1].kind==Ref::Mod||params[3]!=0||transparentLayer();}
 };
 struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool automatic=false,fromCaller=false;std::map<std::string,Ref> bindings;
+ struct Indirect {Ref buffer;uint64_t offset=0;std::optional<std::array<uint32_t,5>> words{};};
+ std::optional<Indirect> indirect{};
  std::vector<std::string> shaderStack{};
  std::map<unsigned,Ref> outputs{};
  std::map<std::pair<int,char>,float> shaderParams{};
@@ -232,6 +234,13 @@ struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool auto
   if(automatic||fromCaller)return {};
   const bool indexed=kind=="drawindexed"||kind=="drawindexedinstanced";
   const bool instanced=kind=="drawinstanced"||kind=="drawindexedinstanced";
+  if(indirect){
+   if(!indirect->words||!instanced)return {};
+   const auto& words=*indirect->words;
+   int32_t base=0;
+   if(indexed){std::memcpy(&base,&words[3],sizeof(base));}
+   return DrawArguments{indexed,words[0],words[1],words[2],words[indexed?4:3],base};
+  }
   if(!indexed&&kind!="draw"&&kind!="drawinstanced")return {};
   const size_t base=instanced?3:2;
   if(args.size()!=(indexed?3u:2u)+(instanced?2u:0u))return {};
@@ -373,7 +382,7 @@ struct RunState:Context {
  std::optional<std::array<uint32_t,2>> targetSize{};
  std::map<std::string,Ref> material;
  std::map<unsigned,Ref> outputs;
- using BufferContents=std::variant<Ref,uint32_t>;
+ using BufferContents=std::variant<Ref,uint32_t,std::monostate>;
  std::map<std::pair<uint64_t,uint64_t>,BufferContents> bufferWrites;
  std::vector<std::string> shaderStack;
  BufferContents bufferContents(const Ref& ref)const{
@@ -383,6 +392,7 @@ struct RunState:Context {
   }
   return ref;
  }
+ std::optional<uint32_t> bufferWord(const Ref& ref,uint64_t offset)const;
  explicit RunState(Engine& engine);
  float keywordValue(const Keyword& k)override;float slotFilter(const std::string& slot)override;float param(int i,char c)override;float randomValue(float max)override;
  float resourceProperty(const std::string& slot,ResourceProperty member)override;
@@ -1048,6 +1058,16 @@ inline bool emptyResource(const Engine& engine,const Ref& ref){
  const auto* definition=ref.kind==Ref::Mod?engine.resourceDefinition(ref.resource):nullptr;
  return definition&&definition->values.empty();
 }
+inline std::optional<uint32_t> RunState::bufferWord(const Ref& ref,uint64_t offset)const{
+ const auto contents=bufferContents(ref);
+ if(const auto* bits=std::get_if<uint32_t>(&contents))return *bits;
+ const auto* source=std::get_if<Ref>(&contents);
+ if(!source)return {};
+ std::optional<float> value;
+ if(source->kind==Ref::Mod&&(!source->owner||source->owner==e.resourceOwner)){value=e.readPackedBuffer(source->resource,offset);}
+ if(!value&&draw&&draw->readCpuBuffer){value=draw->readCpuBuffer(*source,offset);}
+ return value?std::optional<uint32_t>(bitsOf(*value)):std::nullopt;
+}
 struct Store:Command {
  Kind kind()const override{return Kind::Store;}
  Var* var=nullptr;
@@ -1062,19 +1082,8 @@ struct Store:Command {
   const uint64_t offset=element>=0&&element<=UINT32_MAX?uint64_t(element)*sizeof(float):UINT64_MAX;
   std::optional<float> value;
   if(ref.buffer&&(offset>ref.buffer.size||sizeof(float)>ref.buffer.size-offset)){value=0.f;}
-  if(!value){
-   const auto contents=s.bufferContents(ref);
-   if(const auto* bits=std::get_if<uint32_t>(&contents)){
-    float decoded=0;
-    std::memcpy(&decoded,bits,sizeof decoded);
-    value=decoded;
-   }else{
-    const auto& source=std::get<Ref>(contents);
-    if(source.kind==Ref::Mod&&(!source.owner||source.owner==s.e.resourceOwner)){
-     value=s.e.readPackedBuffer(source.resource,offset);
-    }
-    if(!value&&s.draw&&s.draw->readCpuBuffer){value=s.draw->readCpuBuffer(source,offset);}
-   }
+  if(!value)if(const auto bits=s.bufferWord(ref,offset)){
+   float decoded=0;std::memcpy(&decoded,&*bits,sizeof(decoded));value=decoded;
   }
   if(!value){
    const auto reason=line+"：源 Buffer 缺少当前内容的 CPU 快照，不能同步读取";
@@ -1282,7 +1291,52 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   if(!s.draw&&s.bindings==&s.e.contextBindings)s.e.limitation(where,"在绘制调用之外设置了槽位（"+to+"）；Android 上没有可保持该绑定的 D3D 上下文");
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
+ std::string argumentBuffer;
  void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;d.bindings.insert(s.material.begin(),s.material.end());d.shaderStack=s.shaderStack;
+  if(!argumentBuffer.empty()){
+   const double offset=d.args.front();
+   const auto invalid=where+" "+line;
+   if(!std::isfinite(offset)||offset<0||offset>UINT32_MAX||offset!=std::trunc(offset)||uint32_t(offset)%4){
+    resourceUnsupported(s,invalid,"间接参数偏移必须是四字节对齐的非负整数");return;
+   }
+   auto ref=resolveResource(s,argumentBuffer);
+   if(ref.kind==Ref::Mod&&!ref.buffer&&s.draw&&s.draw->resolveBuffer){
+    const auto allocation=s.draw->resolveBuffer(ref);
+    if(allocation.error){resourceUnsupported(s,invalid,allocation.error);return;}
+    if(allocation.ref.buffer){ref=allocation.ref;}
+   }
+   const unsigned words=type=="dispatch"?3u:type=="drawindexedinstanced"?5u:4u;
+   const auto bytes=uint64_t(words)*sizeof(uint32_t);
+   if((s.draw&&s.draw->live)&&(!ref.buffer||ref.buffer.offset%4||uint64_t(offset)>ref.buffer.size||bytes>ref.buffer.size-uint64_t(offset))){
+    resourceUnsupported(s,invalid,"间接参数 Buffer 身份或读取范围不可用");return;
+   }
+   if(!ref.buffer&&ref.kind==Ref::Mod&&s.e.cpuBuffers){
+    const auto stored=s.e.cpuBuffers->find(ref.resource);
+    if(stored!=s.e.cpuBuffers->end()){
+     const auto size=stored->second->size();
+     if(uint64_t(offset)>size||bytes>size-uint64_t(offset)){
+      resourceUnsupported(s,invalid,"间接参数超出转换用 Buffer 的范围");return;
+     }
+    }
+   }
+   if(!resourceVisible(s,ref,invalid))return;
+   d.indirect=IssuedDraw::Indirect{ref,uint64_t(offset)};
+   std::array<uint32_t,5> captured{};
+   unsigned available=0;
+   for(;available<words;++available){
+    const auto word=s.bufferWord(ref,uint64_t(offset)+available*sizeof(uint32_t));
+    if(!word)break;
+    captured[available]=*word;
+   }
+   d.args.clear();
+   if(available==words){
+    d.indirect->words=captured;
+    for(unsigned i=0;i<words;++i){
+     if(words==5&&i==3){int32_t base;std::memcpy(&base,&captured[i],sizeof(base));d.args.push_back(float(base));}
+     else{d.args.push_back(float(captured[i]));}
+    }
+   }
+  }
   if((s.draw&&s.draw->presentGraphics)||
      std::any_of(d.bindings.begin(),d.bindings.end(),[](const auto& binding){return binding.second.kind==Ref::Attachment;})){
    d.outputs=s.outputs;
@@ -1295,7 +1349,10 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
   }
   if(type=="dispatch"){
    for(const auto& [slot,ref]:d.bindings){
-    if(startsWith(slot,"cs-u")&&ref.buffer){s.bufferWrites.erase({ref.buffer.handle,ref.buffer.generation});}
+    if(!startsWith(slot,"cs-u"))continue;
+    auto buffer=ref.buffer;
+    if(!buffer&&ref.kind==Ref::Mod&&s.draw&&s.draw->resolveBuffer){buffer=s.draw->resolveBuffer(ref).ref.buffer;}
+    if(buffer){s.bufferWrites.insert_or_assign({buffer.handle,buffer.generation},std::monostate{});}
    }
   }
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
@@ -1660,8 +1717,21 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    if(c->args.size()!=dk->second)return false;}
   if(c->automatic&&key=="draw"){hasAutoVertexDraw=true;}
   add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
- if(key=="drawindexedinstancedindirect"||key=="drawinstancedindirect"||key=="dispatchindirect"){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;
-  limitation(where,"间接绘制需要读取 GPU 缓冲，不可用");add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
+ if(key=="drawindexedinstancedindirect"||key=="drawinstancedindirect"||key=="dispatchindirect"){
+  const auto comma=val.find(',');
+  if(comma==val.npos)return false;
+  auto source=trim(val.substr(0,comma));
+  if(istarts(source,"resource")){source=resourceKey(source,ns);}
+  if(source.empty()||(!istarts(source,"resource")&&!slotName(source)&&source!="this")){
+   throw ResourceSyntaxError("间接参数需要已声明的 Buffer 或绑定槽位",0);
+  }
+  auto command=std::make_shared<DrawCmd>();
+  command->type=key.substr(0,key.size()-8);
+  command->where=where;command->line=line.raw;command->argumentBuffer=std::move(source);
+  command->args.push_back(expression(val.substr(comma+1),ns,&scope,true));
+  hasRuntimeResources=true;
+  add(command,explicitList,&ls.pre,ls.pre,ls.post);return true;
+ }
  // Ini params: x = ..., y3 = ...
  {int index;char comp;if(iniParam(key,index,comp)){auto a=std::make_shared<Assign>();a->param=true;a->index=index;a->comp=comp;a->where=where;a->line=line.raw;
    a->value=expression(val,ns,&scope,true);target.commands.push_back(a);return true;}}
