@@ -51,6 +51,7 @@ public final class ModelConverter {
         final Set<String> rigidHashes=new HashSet<>();
         /** The 3DMigoto backend's draws per assignment (coreDraws); resolve uses them instead of the converter's own. */
         Map<Map<String,Integer>,List<Draw>> coreDraws=null;
+        final List<Draw> runtimeDraws=new ArrayList<>();
         final Map<String,Set<String>> transparencyMaterialFields=new HashMap<>();
         final Map<String,Draw> transparencyPasses=new LinkedHashMap<>();
         final LinkedHashMap<String,Section> sections=new LinkedHashMap<>();
@@ -718,9 +719,9 @@ public final class ModelConverter {
         @Override public void clear(){super.clear();bytes=0;}
     }
     /** Submeshes and material rows of one renderer part in one variant combination. */
-    static final class ComboRows {final List<int[]> subs=new ArrayList<>();final List<String[]> rows=new ArrayList<>();String key(){StringBuilder s=new StringBuilder();for(int i=0;i<subs.size();i++)s.append(subs.get(i)[0]).append(',').append(subs.get(i)[1]).append(':').append(rows.get(i)[0]).append('#').append(rows.get(i)[1]).append(';');return s.toString();}}
+    static final class ComboRows {final List<int[]> subs=new ArrayList<>();final List<String[]> rows=new ArrayList<>();final List<Draw> authored=new ArrayList<>();String key(){StringBuilder s=new StringBuilder();for(int i=0;i<subs.size();i++)s.append(subs.get(i)[0]).append(',').append(subs.get(i)[1]).append(':').append(rows.get(i)[0]).append('#').append(rows.get(i)[1]).append(';');return s.toString();}}
     /** One renderer: union of every combination's vertices and index ranges, plus per-combination submeshes. */
-    static final class Group {Bones bones;String name;PackedVertices vertices=new PackedVertices();IntList indices=new IntList();Map<String,int[]> compact=new LinkedHashMap<>();Map<String,int[]> ranges=new HashMap<>();Map<Integer,ComboRows> combos=new HashMap<>();List<Object> draws;
+    static final class Group {Bones bones;String name;PackedVertices vertices=new PackedVertices();IntList indices=new IntList();Map<String,int[]> compact=new LinkedHashMap<>();Map<String,int[]> ranges=new HashMap<>();Map<Integer,ComboRows> combos=new HashMap<>();List<Object> draws,runtimeDraws;
         final Map<String,Integer> sourceSlots=new HashMap<>(), sectionSlots=new HashMap<>();final List<Object> sourceDraws=new ArrayList<>();
         Group transparency;boolean vulkanOnly;
         Map<String,Object> sourceSkin;boolean ambiguousSkin;
@@ -1036,6 +1037,7 @@ public final class ModelConverter {
             MaterialDef m=packedMaterial(b,tx,flipV);
             int materialSlot=slot(ini,d);
             rows.rows.add(new String[]{m.name,Integer.toString(materialSlot),sourceSlot<0?"":Integer.toString(sourceSlot)});rows.subs.add(range);
+            if(b.indexedVulkan)rows.authored.add(d);
         }
     }
     private static int[] packRange(Group g,Build b,Draw d,Resource pos,Resource blend,Resource tex,
@@ -1147,6 +1149,7 @@ public final class ModelConverter {
                 if(!g.ambiguousSkin&&g.sourceSkin!=null&&!g.sourceSkin.isEmpty())part.put("sourceSkin",g.sourceSkin);
                 // A part not drawn at all with the initial values (only possible after falling back to them) shows nothing.
                 part.put("draws",g.draws!=null?g.draws:Collections.singletonList(Json.of("start",0,"count",0,"material",b.materials.values().iterator().next().name,"slot",0)));parts.add(part);
+                if(g.runtimeDraws!=null)part.put("runtimeDraws",g.runtimeDraws);
             }
         return parts;
     }
@@ -1489,14 +1492,14 @@ public final class ModelConverter {
     @SuppressWarnings("unchecked")
     private static Map<String,Object> logic(Ini ini,File src,Animation an,Map<String,String> mapping,File out,StringBuilder log)throws Exception{
         List<Map<String,Integer>> assignments=new ArrayList<>();for(int i=0;i<an.values.size();i++)assignments.add(an.vars(ini,i));
-        Map<String,Object> data=logicData(ini,src,assignments,mapping,out,log,"帧");if(data==null)return null;List<Object> sigs=(List<Object>)data.remove("choices"),frames=new ArrayList<>();
+        Map<String,Object> data=logicData(ini,src,assignments,mapping,out,log,"帧",null);if(data==null)return null;List<Object> sigs=(List<Object>)data.remove("choices"),frames=new ArrayList<>();
         for(int i=0;i<sigs.size();i++)frames.add(Json.of("value",an.values.get(i),"draws",sigs.get(i)));data.put("frames",frames);return data;}
     /** The logic data of an outfit model: per converted assignment (one for each distinct drawn result) its values of
      *  the model's variant variables and its signatures, under "variants". */
     @SuppressWarnings("unchecked")
-    static Map<String,Object> logicVariants(Ini ini,File src,List<Map<String,Integer>> kept,Collection<String> variables,Map<String,String> mapping,File out,StringBuilder log)throws Exception{
+    static Map<String,Object> logicVariants(Ini ini,File src,List<Map<String,Integer>> kept,Collection<String> variables,Map<String,String> mapping,File out,StringBuilder log,Build build)throws Exception{
         if(kept.size()>256){log.append("逻辑核心数据：").append(kept.size()).append(" 种绘制结果，超过 256，不写入\n");return null;}
-        Map<String,Object> data=logicData(ini,src,kept,mapping,out,log,"种款式");if(data==null)return null;List<Object> sigs=(List<Object>)data.remove("choices"),variants=new ArrayList<>();
+        Map<String,Object> data=logicData(ini,src,kept,mapping,out,log,"种款式",build);if(data==null)return null;List<Object> sigs=(List<Object>)data.remove("choices"),variants=new ArrayList<>();
         for(int i=0;i<sigs.size();i++){Map<String,Object> values=new LinkedHashMap<>();for(String v:variables)values.put(v,kept.get(i).get(v));variants.add(Json.of("assignment",values,"draws",sigs.get(i)));}
         data.put("variants",variants);if(variables.isEmpty())data.put("static",true);return data;}
     /** What frames and outfits share: files, resources, the draws replayed, fields; per assignment the signatures
@@ -1951,6 +1954,7 @@ public final class ModelConverter {
         // The draws converted: the 3DMigoto backend's once it ran (the logic data then records what the core in the game
         // will select), else the converter's own.
         for(Map<String,Integer> vars:assignments){List<Draw> ds=new ArrayList<>();List<Draw> core=ini.coreDraws==null?null:ini.coreDraws.get(vars);for(Draw d:core!=null?core:drawCalls(ini,vars,resources(ini,src,vars),mapping))if(!"skip".equalsIgnoreCase(mapping.get(lower(d.part)))){ds.add(d);L.firstDraw.putIfAbsent(d.part,d);}L.drawn.add(ds);}
+        for(Draw draw:ini.runtimeDraws)L.firstDraw.putIfAbsent(draw.part,draw);
         ini.transparencyPasses.forEach(L.firstDraw::putIfAbsent);
         Set<String> keys=new HashSet<>();
         if(hash[0]!=null||hash[1]!=null){Map<String,Object> b=new LinkedHashMap<>();List<Object> checks=new ArrayList<>();
@@ -1982,7 +1986,37 @@ public final class ModelConverter {
             String name=lower(call[1]);if(MATERIAL_CALLS.containsKey(name))L.materialCalls.put(name,MATERIAL_CALLS.get(name));
         }
         return L;}
-    private static Map<String,Object> logicData(Ini ini,File src,List<Map<String,Integer>> assignments,Map<String,String> mapping,File out,StringBuilder log,String unit)throws Exception{
+    private static void indexPackedDraws(Build build,LogicLayout layout){
+        for(Group group:build.groups.values()){
+            if(group.draws==null)continue;
+            Map<String,LinkedHashSet<String>> identities=new HashMap<>();
+            for(ComboRows combo:group.combos.values())for(int i=0;i<combo.authored.size();i++){
+                Draw draw=combo.authored.get(i);String[] row=combo.rows.get(i);
+                if(row[2].isEmpty()||!layout.fields.containsKey(draw.part))continue;
+                int[] range=combo.subs.get(i);
+                String key=range[0]+","+range[1]+","+row[0]+","+row[1]+","+row[2];
+                LinkedHashSet<String> choices=identities.computeIfAbsent(key,k->new LinkedHashSet<>());
+                if(choices.size()>=32)continue;
+                String identity=logicSignature(Collections.singletonList(draw),true,layout.byName,layout.table,layout.mainNs,
+                    Json.obj(layout.fields.get(draw.part),"fields").keySet(),new StringBuilder());
+                if(identity!=null&&identity.length()<=8192&&identity.indexOf('|')==identity.length()-1)choices.add(identity);
+            }
+            if(group.runtimeDraws!=null){
+                for(Object item:group.runtimeDraws){Map<String,Object> row=Json.obj(item,"runtimeDraw");
+                    Set<String> choices=identities.get(packedRowKey(row));
+                    check(choices!=null&&!choices.isEmpty(),"运行时几何缺少资源身份记录");
+                    row.put("resourceKeys",new ArrayList<>(choices));
+                }
+            }else for(Object item:group.draws){Map<String,Object> row=Json.obj(item,"draw");
+                Set<String> choices=identities.get(packedRowKey(row));
+                if(choices!=null&&!choices.isEmpty())row.put("resourceKeys",new ArrayList<>(choices));
+            }
+        }
+    }
+    private static String packedRowKey(Map<String,Object> row){
+        return row.get("start")+","+row.get("count")+","+row.get("material")+","+row.get("slot")+","+row.get("sourceSlot");
+    }
+    private static Map<String,Object> logicData(Ini ini,File src,List<Map<String,Integer>> assignments,Map<String,String> mapping,File out,StringBuilder log,String unit,Build build)throws Exception{
         StringBuilder why=new StringBuilder();LogicLayout L=layout(ini,src,assignments,mapping,why);if(L==null){log.append("逻辑核心数据：").append(why).append("，不写入\n");return null;}
         if(L.firstDraw.isEmpty())return null;
         File dir=new File(out,"logic");check(dir.mkdirs(),"无法创建 logic 目录");List<Object> list=new ArrayList<>();
@@ -2003,6 +2037,7 @@ public final class ModelConverter {
         List<Object> keyList=logicKeys(texts);
         log.append("逻辑核心数据：").append(files.size()).append(" 个 INI、").append(table.size()).append(" 个资源、").append(passes.size()).append(" 次绘制、").append(frames.size()).append(" ").append(unit).append("的资源记录、").append(keyList.size()).append(" 个可在 App 里按的按键\n");
         Map<String,Object> result=Json.of("signature",L.materialCalls.isEmpty()?2:3,"ordered",ordered,"main",mainNs,"files",list,"resources",table,"passes",passes,"fields",fields,"choices",frames,"keys",keyList);if(!L.materialCalls.isEmpty())result.put("materialCalls",L.materialCalls);
+        if(build!=null)indexPackedDraws(build,L);
         TextureIni.writeModelStages(src,ini.shaderLibraryRoot,ini.managedShaderLibraryRoot,files,texts,L.namespaces,out,result,log);return result;}
     /** The [Key] sections of the logic files, for the App's switch panel: every type (activate, toggle, hold, cycle; the
      *  first type= line counts, as in 3DMigoto), the file's index, the section as the file writes it, "back" for a cycle
@@ -2228,6 +2263,106 @@ public final class ModelConverter {
             return "。已写出只读诊断 "+TextureDiag.DIR+"/"+f.getName()+"：进游戏让该角色出场，日志里的 texture-diag-* 记录 INI 规则和游戏渲染器、子网格、材质槽的对应情况；这一阶段不改变画面";}
         catch(Exception e){log.append("纯贴图诊断未写出：").append(e.getMessage()).append('\n');return "（只读诊断未写出："+e.getMessage()+"）";}}
     private static int generationCounter=0;
+    /** At a branch join retain only bindings that agree on every incoming path. */
+    private static final class GeometryBranch {
+        final Map<String,String> entry;
+        Map<String,String> exit;
+        boolean otherwise;
+        GeometryBranch(Map<String,String> entry){this.entry=new LinkedHashMap<>(entry);}
+        void merge(Map<String,String> bindings){
+            if(exit==null){exit=new LinkedHashMap<>(bindings);return;}
+            for(Map.Entry<String,String> binding:exit.entrySet())
+                if(!binding.getValue().equals(bindings.get(binding.getKey())))binding.setValue("");
+            for(String slot:bindings.keySet())exit.putIfAbsent(slot,"");
+        }
+    }
+    /** Collect explicit draw snapshots along branches without evaluating their conditions. */
+    static Map<String,Section> runtimeGeometrySections(Ini ini){
+        Map<String,Section> projected=new LinkedHashMap<>(ini.sections);
+        Set<String> unboundAuto=new HashSet<>(),explicitGeometry=new HashSet<>();
+        boolean conditionalGeometry=false;
+        for(Map.Entry<String,Section> entry:ini.sections.entrySet()){
+            String name=entry.getKey();Section section=entry.getValue();
+            if(name.startsWith("resource")){
+                if(section.lines.stream().map(ModelConverter::lower).anyMatch(l->l.startsWith("if ")))return null;
+                continue;
+            }
+            if(!name.startsWith("textureoverride"))continue;
+            List<String[]> commands=new ArrayList<>();
+            for(String line:section.lines){String[] pair=kv(line);if(pair!=null)commands.add(pair);}
+            boolean indexed=commands.stream().anyMatch(pair->pair[0].equals("ib")||pair[0].contains("drawindexed"));
+            if(!indexed&&commands.stream().noneMatch(pair->pair[0].matches("vb[0-9]+")))continue;
+            boolean explicitDraw=commands.stream().anyMatch(pair->pair[0].equals("drawindexed")||pair[0].equals("drawindexedinstanced"));
+            String hash=commands.stream().filter(pair->pair[0].equals("hash")).findFirst().map(pair->lower(pair[1])).orElse("");
+            if(explicitDraw&&!hash.isEmpty()){
+                if(commands.stream().anyMatch(pair->pair[0].equals("ib")))explicitGeometry.add(hash);
+                else if(commands.stream().anyMatch(pair->pair[0].equals("drawindexed")&&pair[1].equalsIgnoreCase("auto")))unboundAuto.add(hash);
+            }
+            Section projection=new Section(section.name);
+            Deque<GeometryBranch> branches=new ArrayDeque<>();
+            Map<String,String> bindings=new LinkedHashMap<>(),emitted=new LinkedHashMap<>();
+            for(String line:section.lines){String low=lower(line);
+                if(low.startsWith("if ")){branches.push(new GeometryBranch(bindings));continue;}
+                if(low.equals("endif")){
+                    GeometryBranch branch=branches.poll();if(branch==null)return null;
+                    branch.merge(bindings);if(!branch.otherwise)branch.merge(branch.entry);
+                    bindings=branch.exit;continue;
+                }
+                if(low.equals("else")||low.startsWith("else if ")||low.startsWith("elif ")){
+                    GeometryBranch branch=branches.peek();if(branch==null||branch.otherwise)return null;
+                    branch.otherwise=low.equals("else");branch.merge(bindings);bindings=new LinkedHashMap<>(branch.entry);continue;
+                }
+                String[] pair=kv(line);if(pair==null)return null;
+                String command=pair[0];
+                boolean conditional=!branches.isEmpty();
+                if(command.equals("drawindexed")||command.equals("drawindexedinstanced")){
+                    boolean literal=pair[1].matches("[0-9]+\\s*,\\s*[0-9]+\\s*,\\s*-?[0-9]+(?:\\s*,\\s*-?[0-9]+\\s*,\\s*[0-9]+)?");
+                    if(!literal&&!pair[1].equalsIgnoreCase("auto"))return null;
+                    if(bindings.containsValue("")||!bindings.keySet().containsAll(emitted.keySet()))return null;
+                    for(Map.Entry<String,String> bind:bindings.entrySet()){
+                        if(!bind.getValue().equals(emitted.get(bind.getKey())))projection.lines.add(bind.getKey()+" = "+bind.getValue());
+                    }
+                    emitted.putAll(bindings);
+                    conditionalGeometry|=conditional;
+                }else if(explicitDraw&&(command.equals("ib")||command.matches("ps-t[012]"))){
+                    if(!lower(pair[1]).matches("(?:(?:ref|reference)\\s+)?resource[^\\s]+|null"))return null;
+                    bindings.put(command,pair[1]);
+                    conditionalGeometry|=conditional;
+                    continue;
+                }else if(command.startsWith("draw")&&(!command.equals("draw")||indexed||conditional)
+                         ||command.startsWith("pre ")||command.startsWith("post ")||command.equals("run")||
+                         (conditional&&(binding(command)||command.startsWith("resource")||command.equals("hash")||command.startsWith("match_"))))return null;
+                projection.lines.add(line);
+            }
+            if(!branches.isEmpty())return null;
+            projected.put(name,projection);
+        }
+        return conditionalGeometry&&Collections.disjoint(unboundAuto,explicitGeometry)?projected:null;
+    }
+    private static void collectRuntimeDraws(Ini ini, Map<String,Section> projected,File src,List<Bones> bones,
+                                            Map<String,String> mapping,Build build,int combo,String fallback,StringBuilder log)throws Exception{
+        Map<String,Section> original=new LinkedHashMap<>(ini.sections);
+        try{
+            ini.sections.clear();ini.sections.putAll(projected);
+            memoryBudget(ini,src,bones,mapping,Collections.singletonList(ini.vars),fallback,log);
+            collect(ini,src,bones,mapping,ini.vars,combo,build,log,fallback);
+        }finally{ini.sections.clear();ini.sections.putAll(original);}
+        for(Group group:build.groups.values()){
+            ComboRows rows=group.combos.get(combo);
+            check(rows!=null&&group.combos.containsKey(0),"运行时几何缺少可供 Unity 兼容使用的初始部件");
+            Map<String,Object> unique=new LinkedHashMap<>();
+            for(int i=0;i<rows.subs.size();i++){
+                int[] range=rows.subs.get(i);String[] fields=rows.rows.get(i);
+                check(!fields[2].isEmpty(),"运行时几何缺少原始 INI 绘制入口");
+                Map<String,Object> row=Json.of("start",range[0],"count",range[1],"material",fields[0],
+                    "slot",Integer.parseInt(fields[1]),"sourceSlot",Integer.parseInt(fields[2]));
+                unique.putIfAbsent(packedRowKey(row),row);
+            }
+            check(!unique.isEmpty()&&unique.size()<=1024,"运行时几何绘制段数量超限");
+            group.runtimeDraws=new ArrayList<>(unique.values());ini.runtimeDraws.addAll(rows.authored);
+        }
+        check(!ini.runtimeDraws.isEmpty(),"运行时几何没有可打包的源索引范围");
+    }
     /** Converts one PC mod into one GIBox model folder. Variant combinations share the vertices; each has its own draws. */
     public static File convert(File src,File boneDir,File dest,int id,Options o,TextureDecoder decoder,StringBuilder log)throws Exception {
         synchronized(insideCache){insideCache.clear();}
@@ -2248,15 +2383,26 @@ public final class ModelConverter {
         else{check(Characters.isScene(id)||(id>=10000000&&id<=10001999),"角色 ID 越界");bones=bones(boneDir,id);}Map<String,String> map=new LinkedHashMap<>();
         if(!o.mapping.trim().isEmpty())for(String row:o.mapping.split(";")){String[] a=row.trim().split("=",-1);check(a.length==2&&!a[0].trim().isEmpty()&&!a[1].trim().isEmpty(),"映射格式：部件=渲染器;部件=skip");check(map.put(lower(a[0].trim()),a[1].trim())==null,"重复映射");}
         deviceParts(ini,bones,map,o,log);
+        Map<String,Section> projected=o.indexedVulkan&&o.variants&&!o.gpuScene&&!o.animationBoneFallback?runtimeGeometrySections(ini):null;
+        if(projected!=null){
+            try{return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,projected);}
+            catch(IllegalArgumentException ex){ini.runtimeDraws.clear();ini.coreDraws=null;
+                log.append("运行时几何保留原有转换方式：").append(ex.getMessage()).append('\n');}
+        }
+        return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,null);
+    }
+    private static File convertGeometry(Ini ini,File src,File dest,int id,Options o,TextureDecoder decoder,StringBuilder log,
+                                        List<Bones> bones,Map<String,String> map,Map<String,Section> projected)throws Exception{
         boolean componentReplay=o.indexedVulkan&&o.core==null&&o.transparencyCore!=null&&usesTexFxComponent(ini,src);
         Rehearsal rehearsal=o.rehearsal;
         if(rehearsal==null&&componentReplay){rehearsal=o.transparencyRehearsal;}
-        Animation animation;String driven=null;try{animation=Animation.parse(ini,src,rehearsal);}catch(Driven d){animation=null;driven=d.getMessage();}
+        Animation animation=null;String driven=null;
+        if(projected==null)try{animation=Animation.parse(ini,src,rehearsal);}catch(Driven d){driven=d.getMessage();}
         if(animation!=null){check(!o.gpuScene,"场景逐帧网格仍需要内置目标");return convertAnimation(ini,src,bones,map,dest,id,o,decoder,log,animation);}
         // Variants: every assignment of the variables that an if of a drawing section reads (not the ones only key or
         // Present sections use), one signature each; the distinct signatures are built, and each draw keeps the values of
         // the variables it depends on.
-        List<String> condVars=o.variants?conditionVars(ini):new ArrayList<>();
+        List<String> condVars=o.variants&&projected==null?conditionVars(ini):new ArrayList<>();
         List<List<String>> named=new ArrayList<>();for(List<Integer> gr:groupVars(ini,condVars)){List<String> n=new ArrayList<>();for(int v:gr)n.add(condVars.get(v));named.add(n);}
         Map<Map<String,Integer>,String> sigCache=new HashMap<>();final Map<String,String> fmap=map;final List<Bones> fbones=bones;
         Sig sigOf0=a->{String x=sigCache.get(a);if(x==null){x=signature(ini,src,fbones,fmap,a,o.fallback);sigCache.put(new LinkedHashMap<>(a),x);}return x;};
@@ -2285,10 +2431,13 @@ public final class ModelConverter {
         check(!dest.getName().isEmpty()&&dest.getName().getBytes(StandardCharsets.UTF_8).length<=255,"模型名过长："+dest.getName());
         File tmp=Files.createTempDirectory(parent.toPath(),".model-convert-").toFile();
         try{
-            if(o.core!=null)coreDraws(ini,src,kept,map,o.core,log);
-            else if(componentReplay){coreDraws(ini,src,kept,map,o.transparencyCore,log);}
+            if(projected==null){
+                if(o.core!=null)coreDraws(ini,src,kept,map,o.core,log);
+                else if(componentReplay){coreDraws(ini,src,kept,map,o.transparencyCore,log);}
+            }
             memoryBudget(ini,src,bones,map,kept,o.fallback,log);Build b=new Build();b.indexedVulkan=o.indexedVulkan&&driven==null;
             for(int c=0;c<kept.size();c++)collect(ini,src,bones,map,kept.get(c),c,b,log,o.fallback);
+            if(projected!=null)collectRuntimeDraws(ini,projected,src,bones,map,b,kept.size(),o.fallback,log);
             packTransparency(ini,src,b,kept,var,bones,map,o.fallback,o.transparencyCore!=null?o.transparencyCore:o.core,log);
             if(b.groups.isEmpty()&&textureOnly(ini))check(false,"所选 INI "+ini.file.getName()+" 是纯贴图 MOD：只把贴图换到游戏自己的模型上，没有自己的网格（IB 和顶点缓冲）。GIBox 还不支持纯贴图 MOD；脸部贴图（FaceHeadDiffuse）目前只在带网格的 MOD 里随网格一起替换"+textureDiag(src,ini,id,dest,o,log));
             check(!b.groups.isEmpty(),"所选 INI "+ini.file.getName()+" 没有可转换的模型绘制："+(o.variants?"已开启款式枚举；请检查是否为纯贴图配置、部件全部跳过或依赖未支持的外部绘制命令":"当前只转换默认款式；可在手动转换中开启‘转换全部款式’，并检查部件映射及外部绘制命令"));
@@ -2331,7 +2480,6 @@ public final class ModelConverter {
             // Every assignment, not only the kept ones: a value that only changes the face draws the same geometry.
             Resource face=faceTexture(ini,src,var.runs,log);List<Object> swaps=face==null?null:faceSwap(face,b);
             Map<String,Resource> effectAssets=shaderAssets(ini,src,log);
-            Map<String,Object> data=emit(tmp,b,kept.size(),decoder,effectAssets,presentAssets(ini,src),log);if(swaps!=null)data.put("textures",swaps);
             String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
             Map<String,Object> manifest=Json.of("format","gibox-model","version",independentLayers?5:2,"name",dest.getName(),"generation",generation,
                 "character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false));
@@ -2340,7 +2488,6 @@ public final class ModelConverter {
                 for(String k:var.names){if(!shown.contains(k))continue;List<Integer> values=var.values.get(var.names.indexOf(k));for(int x:values)check(Math.abs(x)<=1000000,"款式变量值过大："+k);vars.add(Json.of("name",k,"values",new ArrayList<Object>(values)));defaults.put(k,ini.vars.get(k));product*=values.size();}
                 check(vars.size()<=16,"款式变量过多");manifest.put("variants",Json.of("vars",vars,"default",defaults));
                 log.append("款式变量：").append(shown).append("，").append(product).append(" 种取值组合（游戏内切换，无需重新转换）\n");}
-            manifest.putAll(data);
             // A program that follows the game: every outfit its draws can show is converted, and the logic core picks
             // among them in the game (real clock, the App's keys). Without outfits to pick it would show only the start.
             if(driven!=null){check(!shown.isEmpty(),driven+"；也没有可在游戏里选择的款式变量，只能显示初始状态，所以不转换");
@@ -2350,11 +2497,17 @@ public final class ModelConverter {
             boolean runtimeDraw=ini.sections.values().stream().flatMap(section->section.lines.stream()).map(ModelConverter::kv)
                 .anyMatch(field->field!=null&&(field[0].matches("(?:(?:pre|post)\\s+)?drawindexedinstanced")||
                     field[0].matches("(?:(?:pre|post)\\s+)?draw")&&field[1].equalsIgnoreCase("from_caller")));
-            if(!shown.isEmpty()||!effectAssets.isEmpty()||shaderLogic||runtimeDraw){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log);if(logic!=null){if(driven!=null)logic.put("driven",true);manifest.put("logic",logic);}
+            if(projected!=null||!shown.isEmpty()||!effectAssets.isEmpty()||shaderLogic||runtimeDraw){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log,b);if(logic!=null){if(driven!=null)logic.put("driven",true);manifest.put("logic",logic);}
                 else if(independentLayers)throw new IllegalArgumentException("TexFx 透明部件缺少可对应原始 INI 的绘制入口，见转换日志");
                 else if(localShaderCalls)throw new IllegalArgumentException("模型 CustomShader 缺少可对应原始 INI 的绘制记录，见转换日志中的逻辑核心诊断");
                 else if(runtimeDraw)throw new IllegalArgumentException("模型绘制缺少可对应原始 INI 的实时记录，见转换日志中的逻辑核心诊断");
                 else if(driven!=null)log.append("逻辑核心数据未写入（原因见上）：此 MOD 只能按款式表手动切换\n");}
+            if(projected!=null){
+                check(manifest.containsKey("logic"),"运行时几何缺少实时 INI");
+                log.append("运行时几何：按原始 INI 执行 ").append(ini.runtimeDraws.size()).append(" 条已打包的绘制，无需枚举款式或预演动画帧\n");
+            }
+            Map<String,Object> data=emit(tmp,b,kept.size(),decoder,effectAssets,presentAssets(ini,src),log);if(swaps!=null)data.put("textures",swaps);
+            manifest.putAll(data);
             if(replaceWhen!=null){if(!independentLayers)manifest.put("version",3);manifest.put("replaceWhen",replaceWhen);log.append("未启用几何替换的款式保留游戏原模型和材质\n");}
             if(o.sourcePath!=null)manifest.put("source",Json.of("path",o.sourcePath,"signature",o.sourceSignature==null?"":o.sourceSignature));
             write(tmp,"conversion.log",text(log.toString()));

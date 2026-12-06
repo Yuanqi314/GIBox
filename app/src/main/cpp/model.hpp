@@ -214,7 +214,7 @@ inline ModelSummary readSummary(const std::string& dir){return summaryOf(JsonPar
 struct Geometry {unsigned n=0,ni=0;Bytes positions,normals,uvs,indices;
  const uint8_t* pos()const{return positions.data();}const uint8_t* norm()const{return normals.data();}const uint8_t* uv()const{return uvs.data();}const uint8_t* idx()const{return indices.data();}};
 // One draw of a part: an index range, the material in a renderer slot, and when it is drawn.
-struct DrawSpec {Submesh sub;Material row;When when;int sourceSlot=-1;};
+struct DrawSpec {Submesh sub;Material row;When when;int sourceSlot=-1;std::vector<std::string> resourceKeys{};};
 // The draws in effect for an assignment, in file order; none: one empty draw, so the part shows nothing (at most 64).
 inline void activeDraws(const std::vector<DrawSpec>& draws,const Assignment& a,std::vector<Submesh>& subs,std::vector<Material>& rows){subs.clear();rows.clear();
  for(auto& d:draws)if(drawn(d.when,a)){subs.push_back(d.sub);rows.push_back(d.row);}
@@ -256,7 +256,7 @@ struct TransparencyFile : PartGeometry {
  struct Draw {std::string key;Submesh range;std::string material;unsigned sourceSlot;bool extra;};
  std::vector<Draw> draws;
 };
-struct PartFile : PartGeometry {Part spec;std::vector<DrawSpec> draws;std::vector<std::string> sourceBones;std::vector<int> sourceParents;Bytes sourceBinds;
+struct PartFile : PartGeometry {Part spec;std::vector<DrawSpec> draws,runtimeDraws;std::vector<std::string> sourceBones;std::vector<int> sourceParents;Bytes sourceBinds;
  std::shared_ptr<const TransparencyFile> transparency{};
  std::vector<std::string> legacyBoneNames;std::string legacyBoneError;};
 // Where a texture sits in model.bin (checked against the file when the manifest is read); its pixels are read only for
@@ -524,6 +524,14 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
    auto mat=jstr(dr,"material",64);require(out->materials.count(mat),ps.name+"：未知材质 "+mat);
    DrawSpec d{{start,count},{mat,unsigned(juint(dr,"slot",0,model::maxSlot-1))},{}};
    if(dr.at("sourceSlot").type!=Json::Null)d.sourceSlot=int(juint(dr,"sourceSlot",0,model::maxSlot-1));
+   if(dr.at("resourceKeys").type!=Json::Null){
+    for(const auto& key:jarr(dr,"resourceKeys",1,32)){
+     require(count&&d.sourceSlot>=0&&key.type==Json::String&&key.string.size()<=8192&&
+             key.string.rfind("kind=drawindexed;count=",0)==0&&key.string.back()=='|'&&
+             key.string.find('|')==key.string.size()-1,ps.name+"：绘制资源记录无效");
+     d.resourceKeys.push_back(key.string);
+    }
+   }
    return d;};
   if(version==1){
    // One draw list per combination; read as draws that each know the combinations they belong to.
@@ -534,6 +542,13 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
      if(!same){d.when.vars=names;f.draws.push_back(d);same=&f.draws.back();}same->when.allow.insert(tuple);}}
    for(auto& d:f.draws)if(d.when.allow.size()==out->variants.combos.size()){d.when.vars.clear();d.when.allow.clear();}}
   else for(auto& dr:jarr(p,"draws",1,model::maxPartDraws)){auto d=drawOf(dr);d.when=whenOf(dr.at("when"),out->variants,ps.name);f.draws.push_back(d);}
+  if(p.at("runtimeDraws").type!=Json::Null){
+   for(const auto& row:jarr(p,"runtimeDraws",1,model::maxPartDraws)){
+    auto draw=drawOf(row);
+    require(!draw.resourceKeys.empty()&&row.at("when").type==Json::Null,ps.name+"：运行时几何缺少独立绘制记录");
+    f.runtimeDraws.push_back(std::move(draw));
+   }
+  }
   out->parts.push_back(std::move(f));}
  if(!expectedGeneration.empty())require(jstr(JsonParser(manifestText(dir)).parse(),"generation",64)==expectedGeneration,"读取动画帧期间转换结果发生变化");
  return out;}

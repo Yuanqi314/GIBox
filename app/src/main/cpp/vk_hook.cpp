@@ -584,6 +584,36 @@ struct IniGeometry {
  }
 };
 using IniGeometryAsset=std::shared_ptr<const IniGeometry>;
+// File-backed, immutable INI buffers can be shared by model and standalone draw programs.
+// The catalog worker checks bytes before publishing an asset. Its pointer is the GPU cache key.
+IniGeometryAsset internIniGeometry(std::shared_ptr<IniGeometry> asset){
+ using Key=std::tuple<size_t,unsigned,unsigned,VkFormat,bool,uint32_t>;
+ static std::mutex mutex;
+ static std::multimap<Key,std::weak_ptr<const IniGeometry>> cached;
+ const auto hash=ms::vkcap::crc32c(0,asset->bytes.data(),asset->bytes.size());
+ const Key key{asset->bytes.size(),asset->stride,asset->indexWidth,asset->typedFormat,asset->texels,hash};
+ {
+  std::lock_guard<std::mutex> lock(mutex);
+  if(cached.size()>=4096){
+   for(auto it=cached.begin();it!=cached.end();){if(it->second.expired())it=cached.erase(it);else ++it;}
+  }
+  auto [it,end]=cached.equal_range(key);
+  while(it!=end){
+   if(auto existing=it->second.lock()){
+    if(existing->bytes==asset->bytes)return existing;
+    ++it;
+   }else it=cached.erase(it);
+  }
+ }
+ if(asset->indexWidth)asset->buildIndexRanges();
+ std::lock_guard<std::mutex> lock(mutex);
+ auto [it,end]=cached.equal_range(key);
+ for(;it!=end;++it){
+  if(auto existing=it->second.lock();existing&&existing->bytes==asset->bytes)return existing;
+ }
+ if(cached.size()<4096)cached.emplace(key,asset);
+ return asset;
+}
 using ModelShaderStates=std::map<std::string,customShader::ShaderPtr>;
 struct ShaderResourceAssets {
  std::map<std::string,IniGeometryAsset> buffers;
@@ -879,7 +909,8 @@ struct TemporaryBuffer {
 enum SkinStream {Rest=0,Weights,Attributes,Indices,Count,SkinStreamCount};
 struct SkinSet {VkDescriptorPool pool{};uint32_t shape=0,bits=0;std::array<VkDescriptorBufferInfo,4> buffers{};};
 struct SkinOutput {SkinBuffer buffer;bool queued=false;uint64_t revision=0,used=0;bool nativeOutput=false;};
-struct SharedSkinDraw {ms::Submesh range;ms::When when;SkinTextureSlots images{~0u,~0u,~0u};bool flippedUv=false;};
+struct SharedSkinDraw {ms::Submesh range;ms::When when;SkinTextureSlots images{~0u,~0u,~0u};bool flippedUv=false;
+ std::vector<std::string> resourceKeys{};};
 struct SkinLogicPass {
  const ms::LogicSpec::Pass* pass=nullptr;
  std::map<std::string,std::optional<std::vector<size_t>>> rows{};
@@ -887,7 +918,61 @@ struct SkinLogicPass {
  std::string gpu{};
  std::map<std::string,std::optional<size_t>,std::less<>> transparencyRows{};
  std::map<std::string,SharedSkinDraw,std::less<>> convertedLayers{};
+ struct Slice {ms::Submesh source;size_t row;};
+ std::map<std::string,std::optional<size_t>,std::less<>> drawRows{};
+ std::map<std::string,std::vector<Slice>,std::less<>> drawSlices{};
+ bool resourceRowsOnly=false;
 };
+bool samePackedRange(const SharedSkinDraw& a,const SharedSkinDraw& b){
+ return a.range.start==b.range.start&&a.range.count==b.range.count&&a.images==b.images&&a.flippedUv==b.flippedUv;
+}
+std::optional<std::pair<std::string_view,ms::Submesh>> packedSlice(std::string_view key){
+ constexpr std::string_view prefix="kind=drawindexed;count=";
+ if(key.substr(0,prefix.size())!=prefix)return {};
+ key.remove_prefix(prefix.size());
+ const auto field=[&](uint32_t& out){
+  const auto end=key.find(';');if(end==key.npos)return false;
+  const auto parsed=std::from_chars(key.data(),key.data()+end,out);
+  if(parsed.ec!=std::errc{}||parsed.ptr!=key.data()+end)return false;
+  key.remove_prefix(end+1);return true;
+ };
+ ms::Submesh source{};
+ if(!field(source.count)||!source.count||key.substr(0,6)!="start=")return {};
+ key.remove_prefix(6);
+ if(!field(source.start)||key.substr(0,5)!="base=")return {};
+ return std::pair{key,source};
+}
+void indexPackedRow(SkinLogicPass& route,std::string_view key,size_t row,const std::vector<SharedSkinDraw>& draws){
+ auto [at,inserted]=route.drawRows.try_emplace(std::string(key),row);
+ if(!inserted){
+  if(!at->second||samePackedRange(draws[*at->second],draws[row]))return;
+  at->second.reset();
+ }
+ if(const auto slice=packedSlice(key);slice&&slice->second.count==draws[row].range.count){
+  route.drawSlices[std::string(slice->first)].push_back({slice->second,row});
+ }
+}
+std::optional<SharedSkinDraw> findPackedRow(const SkinLogicPass& route,std::string_view key,const std::vector<SharedSkinDraw>& draws){
+ if(const auto exact=route.drawRows.find(key);exact!=route.drawRows.end()){
+  if(!exact->second)return {};
+  const auto& row=draws[*exact->second];
+  return SharedSkinDraw{row.range,{},row.images,row.flippedUv};
+ }
+ const auto slice=packedSlice(key);
+ if(!slice)return {};
+ const auto found=route.drawSlices.find(slice->first);
+ if(found==route.drawSlices.end())return {};
+ const auto& range=slice->second;
+ std::optional<SharedSkinDraw> selected;
+ for(const auto& entry:found->second){
+  if(range.start<entry.source.start||uint64_t(range.start)+range.count>uint64_t(entry.source.start)+entry.source.count)continue;
+  const auto& row=draws[entry.row];
+  SharedSkinDraw candidate{{row.range.start+(range.start-entry.source.start),range.count},{},row.images,row.flippedUv};
+  if(selected&&!samePackedRange(*selected,candidate))return {};
+  selected=std::move(candidate);
+ }
+ return selected;
+}
 bool orderLogicRows(const std::string& signature,const std::vector<SharedSkinDraw>& draws,std::vector<size_t>& rows){
  if(rows.size()<2)return true;
  constexpr char field[]="kind=drawindexed;count=";
@@ -927,7 +1012,7 @@ void indexLogicRows(SkinLogicPass& route,const ms::LogicSpec& logic,const std::v
                     bool transparency=false,std::optional<size_t> frame={}){
  if(!route.pass)return;
  const ms::Assignment defaults;
- for(size_t i=frame.value_or(0);i<(frame?*frame+1:logic.choices.size());i++){
+ for(size_t i=frame.value_or(0);!route.resourceRowsOnly&&i<(frame?*frame+1:logic.choices.size());i++){
   const auto& choice=logic.choices[i];const auto at=choice.find(route.pass->name);
   if(at==choice.end())continue;
   std::vector<size_t> rows;
@@ -947,7 +1032,8 @@ void indexLogicRows(SkinLogicPass& route,const ms::LogicSpec& logic,const std::v
   });
   if(!same){entry->second.reset();}
  }
- if(!transparency)return;
+ const bool explicitRows=std::any_of(draws.begin(),draws.end(),[](const auto& draw){return !draw.resourceKeys.empty();});
+ for(size_t i=0;i<draws.size();i++)for(const auto& key:draws[i].resourceKeys){indexPackedRow(route,key,i,draws);}
  constexpr std::string_view nextDraw="|kind=drawindexed;count=";
  for(const auto& [signature,rows]:route.rows){
   if(!rows||rows->empty())continue;
@@ -970,6 +1056,8 @@ void indexLogicRows(SkinLogicPass& route,const ms::LogicSpec& logic,const std::v
   if(keys.size()!=rows->size())continue;
   for(size_t i=0;i<keys.size();++i){
    const auto row=(*rows)[i];
+   if(!explicitRows&&(rows->size()==1||logic.ordered)){indexPackedRow(route,keys[i],row,draws);}
+   if(!transparency)continue;
    auto [found,inserted]=route.transparencyRows.try_emplace(std::string(keys[i]),row);
    if(!inserted&&found->second){
     const auto& a=draws[*found->second];const auto& b=draws[row];
@@ -979,6 +1067,19 @@ void indexLogicRows(SkinLogicPass& route,const ms::LogicSpec& logic,const std::v
    }
   }
  }
+}
+bool selectPackedRows(const SkinLogicPass& route,const ms::LogicDriver::LiveDraw& draw,
+                      const std::vector<SharedSkinDraw>& rows,std::vector<SharedSkinDraw>& selected){
+ if(draw.packedSignatureEnds.size()!=draw.packed)return false;
+ size_t begin=draw.original?9:0;
+ for(const auto end:draw.packedSignatureEnds){
+  if(end<=begin||end>draw.signature.size())return false;
+  const auto row=findPackedRow(route,std::string_view(draw.signature).substr(begin,end-begin),rows);
+  if(!row)return false;
+  selected.push_back(std::move(*row));
+  begin=end;
+ }
+ return begin==draw.signature.size();
 }
 // Several shader passes may issue the same packed geometry with different render states.
 // Match the converted choice with one occurrence per range, then restore the INI draw order.
@@ -1024,6 +1125,7 @@ struct SharedSkin {
  std::set<unsigned> frameEffectImages;
  size_t animationFrame=0;
  bool frameEffectsMissing=false;
+ bool presentDrivenGeometry=false;
  customShader::ShaderPtr modelShader(const std::string& name)const{
   if(modelStates){
    auto found=modelStates->find(name);
@@ -5499,7 +5601,7 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
    auto running=device.logic.find(skin.logic.get());
    const auto& name=T().skinMods[profile];
    if(running==device.logic.end()){
-    if(std::none_of(keys.begin(),keys.end(),[&](const auto& key){return key.mod==name;}))continue;
+    if(!skin.presentDrivenGeometry&&std::none_of(keys.begin(),keys.end(),[&](const auto& key){return key.mod==name;}))continue;
     const auto source=liveLogic(skin)?ms::LogicDriver::Source::VulkanModel:ms::LogicDriver::Source::Replay;
     running=device.logic.try_emplace(skin.logic.get(),skin.logic,skin.persistFile,skin.effectLibraries,source,
                                      publicLogic(device,skin.publicIni)).first;
@@ -10336,7 +10438,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     }
    }
    ms::LogicDriver::LiveDraw selection;
-   const std::vector<size_t>* liveRows=nullptr;
+   std::vector<SharedSkinDraw> liveRows;
    std::vector<size_t> repeatedRows;
    std::optional<migoto::DrawUndo> undo;
    SkinLogic* pendingLogic=nullptr;
@@ -10415,18 +10517,22 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      if(plan.callerShader.pipeline||!plan.attachments.empty()){plan.bindings=0;publish();}
      commitLogic();return;
     }
-    static const std::vector<size_t> noPackedRows;
-    if(!selection.packed){liveRows=&noPackedRows;}
-    else{
+    if(selection.packed){
      const auto& route=profile.logicPasses[shared.slot];
-     const auto selected=route.rows.find(selection.signature);
-     if(selection.packed>1&&!profile.logic->ordered){miss(SkinMiss::Logic);return;}
-     if(selected==route.rows.end()){
-      if(!repeatedShaderRows(route,selection,repeatedRows)){miss(SkinMiss::Logic);return;}
-      liveRows=&repeatedRows;
-     }else{
-      if(!selected->second||selected->second->size()!=selection.packed){miss(SkinMiss::Logic);return;}
-      liveRows=&*selected->second;
+     const auto& converted=profile.iniDraws[shared.slot];
+     if(!selectPackedRows(route,selection,converted,liveRows)){
+      liveRows.clear();
+      const auto selected=route.rows.find(selection.signature);
+      const std::vector<size_t>* legacy=nullptr;
+      if(!route.resourceRowsOnly&&(selection.packed==1||profile.logic->ordered)){
+       if(selected!=route.rows.end()&&selected->second&&selected->second->size()==selection.packed){legacy=&*selected->second;}
+       else if(selected==route.rows.end()&&repeatedShaderRows(route,selection,repeatedRows)){legacy=&repeatedRows;}
+      }
+      if(!legacy){
+       reportSkinIni(pendingLogic,shared.profile,"实时 INI 绘制的几何、索引范围或材质没有可验证的转换记录");
+       miss(SkinMiss::Logic);return;
+      }
+      for(const auto index:*legacy){const auto& row=converted[index];liveRows.push_back({row.range,{},row.images,row.flippedUv});}
      }
     }
     const auto instanceEnd=uint64_t(firstInstance)+instanceCount;
@@ -10467,9 +10573,8 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      if(profile.generic()){
       const auto& rows=profile.iniDraws[shared.slot];
       const auto& assignment=skinAssignment(buffers,profile,shared.profile);
-      for(size_t row=0;row<(liveRows?liveRows->size():rows.size());row++){
-       const auto& current=rows[liveRows?(*liveRows)[row]:row];
-       if(!liveRows&&(!current.range.count||!ms::drawn(current.when,assignment)))continue;
+      for(const auto& current:live?liveRows:rows){
+       if(!live&&(!current.range.count||!ms::drawn(current.when,assignment)))continue;
        for(unsigned role=0;role<bindings.size();role++){warm(role,current.images[role]);}
       }
      }else{warm(0,profile.images[shared.slot]);}
@@ -10570,7 +10675,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      const auto it=profile.shaderImages.find(name);
      return it==profile.shaderImages.end()?std::nullopt:std::optional<unsigned>(it->second);
     };
-    for(size_t drawIndex=0,packedIndex=0;drawIndex<(liveRows?selection.total:rows.size());drawIndex++){
+    for(size_t drawIndex=0,packedIndex=0;drawIndex<(live?selection.total:rows.size());drawIndex++){
      if(!selection.dispatches.empty()){
       const auto compute=selection.dispatches.find(drawIndex);
       if(compute!=selection.dispatches.end()){
@@ -10588,9 +10693,9 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
        continue;
       }
      }
-     auto instance=liveRows?selection.instances[drawIndex]:ms::LogicDriver::IndexedInstances{instanceCount,firstInstance,true};
-     const auto& row=instance.packedGeometry()?rows[liveRows?(*liveRows)[packedIndex++]:drawIndex]:callerGeometry;
-     if(!liveRows&&(!row.range.count||!ms::drawn(row.when,*assignment)))continue;
+     auto instance=live?selection.instances[drawIndex]:ms::LogicDriver::IndexedInstances{instanceCount,firstInstance,true};
+     const auto& row=instance.packedGeometry()?(live?liveRows[packedIndex++]:rows[drawIndex]):callerGeometry;
+     if(!live&&(!row.range.count||!ms::drawn(row.when,*assignment)))continue;
      VkDescriptorSet set{};
      if(!rowMaterial(row,set)){if(waitingImages)continue;return;}
      RegexDraw shader;
@@ -11371,7 +11476,11 @@ void readModelBuffers(ShaderResourceAssets& assets,const std::map<std::string,mi
    geometry->texels=geometry->stride&&geometry->stride==element;
    geometry->bytes=read(dir+"/"+file,size_t(size));
    ms::require(geometry->bytes.size()==size_t(size),"Buffer 数据不完整");
-   assets.buffers.emplace(name,std::move(geometry));
+   if(type=="buffer"&&geometry->texels){
+    if(geometry->typedFormat==VK_FORMAT_R16_UINT)geometry->indexWidth=2;
+    if(geometry->typedFormat==VK_FORMAT_R32_UINT)geometry->indexWidth=4;
+   }
+   assets.buffers.emplace(name,internIniGeometry(std::move(geometry)));
   }catch(const std::exception& error){errors.push_back(name+"："+error.what());}
  }
 }
@@ -12028,10 +12137,10 @@ struct TextureImport {
       }
       geometry->bytes=read(storage->dir+"/"+filename,size_t(size));
       require(geometry->bytes.size()==uint64_t(size),"独立缓冲区数据不完整");
-      geometry->buildIndexRanges();
-      if(provider){provider->buffers.emplace(filename,geometry);}
+      auto shared=internIniGeometry(std::move(geometry));
+      if(provider){provider->buffers.emplace(filename,shared);}
       bytes+=size;
-      original.buffers.emplace(definition->first,std::move(geometry));
+      original.buffers.emplace(definition->first,std::move(shared));
      });
     }
    }
@@ -12526,6 +12635,7 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
    count=std::max(count,r.slot+1);
   }
   SharedSkin skin;skin.resourceVersion=nextResourceVersion.fetch_add(1,std::memory_order_relaxed);skin.variants=summary.variants;skin.replaceWhen=summary.replaceWhen;
+  skin.presentDrivenGeometry=!part.runtimeDraws.empty();
   if(logic){
    skin.logicPasses.resize(count);
    for(const auto& rule:source){skin.logicPasses[rule.slot]=findSkinLogicPass(*logic,rule);}
@@ -12537,7 +12647,7 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
     skin.effectLibraries=effectLibraries;skin.effectImages=effectImages;
    }
   }
-   require(!model.logic.driven||(skin.logic&&std::all_of(source.begin(),source.end(),[&](const auto& rule){
+   require((!model.logic.driven&&part.runtimeDraws.empty())||(skin.logic&&std::all_of(source.begin(),source.end(),[&](const auto& rule){
     return skin.logicPasses[rule.slot].pass!=nullptr;
    })),"实时 INI 款式缺少完整的 Vulkan 绘制入口，请重新转换");
   const auto* layers=skin.effectLibraries?part.transparency.get():nullptr;
@@ -12588,11 +12698,14 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
    }
    return SharedSkinDraw{range,when,slotsForDraw,skin.rigid||material.mainRef.present()};
   };
-  for(const auto& draw:part.draws){
+  const auto& geometryRows=part.runtimeDraws.empty()?part.draws:part.runtimeDraws;
+  for(const auto& draw:geometryRows){
    if(!draw.sub.count)continue;
    const int slot=explicitRules.empty()?int(draw.row.slot):draw.sourceSlot;
    require(slot>=0&&slots.count(unsigned(slot)),"存在无法匹配原版绘制的 MOD 绘制段，请重新转换或使用兼容路径");
-   skin.iniDraws[size_t(slot)].push_back(packedDraw(draw.sub,draw.row.name,draw.when));
+   auto row=packedDraw(draw.sub,draw.row.name,draw.when);
+   row.resourceKeys=draw.resourceKeys;
+   skin.iniDraws[size_t(slot)].push_back(std::move(row));
   }
   if(layers)for(const auto& layer:layers->draws){
    if(layer.extra&&!useLayerGeometry)continue;
@@ -12602,6 +12715,7 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
   }
   if(skin.logic){
    for(size_t slot=0;slot<skin.logicPasses.size();slot++){
+    skin.logicPasses[slot].resourceRowsOnly=!part.runtimeDraws.empty();
     const auto frame=animation?std::optional<size_t>(animation->index):std::nullopt;
     indexLogicRows(skin.logicPasses[slot],*skin.logic,skin.iniDraws[slot],bool(skin.effectLibraries),frame);
    }

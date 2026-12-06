@@ -207,6 +207,43 @@ public final class CompatibilityTest {
     // mod gives the same model as the converter's own evaluation; with an IB-level drawindexed = auto and a part's own
     // draw, 3DMigoto draws both for that part (the old evaluation only the part's own), and the log names it; a core
     // that cannot run leaves the converter's own evaluation, with the reason.
+    private static void runtimeGeometry(File base)throws Exception{
+        String constants="global persist $look = 0\nglobal persist $trim = 1\nglobal $frame = 0\n"+GimiPatternsTest.varDecls(24);
+        String config=GimiPatternsTest.ini(constants,"","","")
+            .replace("handling = skip\ndrawindexed = auto","handling = skip")
+            .replace("ps-t0 = ResourceCitlaliHeadDiffuse\n\n","ps-t0 = ResourceCitlaliHeadDiffuse\ndrawindexed = auto\n\n")
+            .replace("ps-t0 = ResourceCitlaliBodyDiffuse\n","ps-t0 = ResourceCitlaliBodyDiffuse\n"
+                +"if $frame == 0 && $look == 0\ndrawindexed = 3,0,0\nelse\nib = ResourceAlternateIB\n"
+                +"ps-t0 = ResourceCitlaliHeadDiffuse\ndrawindexed = 6,0,0\nendif\n")
+            +"\n[Present]\n$frame = ($frame + 1) % 2\n"
+            +"[KeyAppearance]\nkey = H\ntype = cycle\n$look = 0,1\n$trim = 1,0\n"
+            +"[KeySecond]\nkey = J\ntype = cycle\n$v0 = 0,1,2\n"
+            +"[ResourceAlternateIB]\ntype = Buffer\nformat = DXGI_FORMAT_R16_UINT\nfilename = Alternate.ib\n";
+        File src=GimiPatternsTest.mod(base,"runtime-geometry",config),out=new File(base,"runtime-geometry-out");
+        GimiPatternsTest.put(src,"Alternate.ib",ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort((short)5).putShort((short)4).putShort((short)3).putShort((short)3).putShort((short)4).putShort((short)5).array());
+        ModelConverter.Options options=new ModelConverter.Options().variants(true).mapping("CitlaliHead=body;CitlaliBody=body");
+        options.indexedVulkan=true;
+        StringBuilder log=new StringBuilder();
+        try{ModelConverter.convert(src,null,out,10000107,options,DECODE,log);}
+        catch(IllegalArgumentException ex){throw new AssertionError(log.toString(),ex);}
+        Map<String,Object> manifest=Fixtures.manifest(out),part=Fixtures.part(out,0);
+        ok(!manifest.containsKey("animation")&&!manifest.containsKey("variants"),"live geometry requires no enumerated assignments: "+log);
+        List<Object> rows=Json.arr(part.get("runtimeDraws"),"runtime draws",3,3);
+        Set<Object> resourceKeys=new HashSet<>();
+        for(Object draw:rows)resourceKeys.addAll(Json.arr(Json.obj(draw,"draw").get("resourceKeys"),"source keys",1,32));
+        ok(resourceKeys.size()>=3,"head and both Body ranges have distinct original-INI identities: "+resourceKeys);
+        ok(Fixtures.draws(out,0,new HashMap<>()).size()==2,"Unity retains the default model");
+        Map<String,Object> logic=Json.obj(manifest.get("logic"),"logic");
+        List<Object> keys=Json.arr(logic.get("keys"),"keys",2,2);
+        ok(Json.arr(Json.obj(keys.get(0),"appearance").get("presets"),"appearance",2,2).size()==2
+            &&Json.arr(Json.obj(keys.get(1),"secondary").get("presets"),"secondary",3,3).size()==3,
+            "two independent cycles retain two and three authored positions");
+        if(nativeChecker!=null){
+            Process nativeLoad=new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start();
+            ok(nativeLoad.waitFor()==0,"the native loader accepts runtime geometry and its Unity fallback");
+        }
+    }
     private static void staticBackend(File base)throws Exception{
         if(nativeChecker==null)return;ModelConverter.CoreDraws core=r->runNative("--draws",r,base);
         String text=GimiPatternsTest.ini("global $x = 0\n","","","");File src=GimiPatternsTest.mod(base,"backend",text);
@@ -805,7 +842,7 @@ public final class CompatibilityTest {
     }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{logicKeys();legacy(base);materialSnapshots(base);modelTextBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
+        try{logicKeys();legacy(base);materialSnapshots(base);modelTextBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}
     }
 }

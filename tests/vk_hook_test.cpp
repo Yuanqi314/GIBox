@@ -628,6 +628,36 @@ post cs-u0 = null
  assert(packed.value("$selection")==0&&!packed.persistChanged());
  std::cout<<"Packed INI compute: PASS (dispatches around packed geometry, resource and parameter snapshots, rollback)\n";
 }
+static void packedResourceRowsTrial(){
+ auto distinct=[](unsigned stride,unsigned width,ms::Bytes bytes){
+  auto geometry=std::make_shared<IniGeometry>();
+  geometry->stride=stride;geometry->indexWidth=width;geometry->bytes=std::move(bytes);
+  return internIniGeometry(std::move(geometry));
+ };
+ const auto original=distinct(2,2,{0,0,1,0,2,0});
+ assert(original==distinct(2,2,{0,0,1,0,2,0}));
+ assert(original!=distinct(6,0,{0,0,1,0,2,0})&&original!=distinct(2,2,{2,0,1,0,0,0}));
+ assert(original->range(0,3)==IniGeometry::Range(0,2)&&!original->range(1,3));
+ const std::string a="kind=drawindexed;count=12;start=9;base=-1;ib=first;position=shared;|";
+ const std::string b="kind=drawindexed;count=12;start=0;base=0;ib=second;position=shared;|";
+ const std::string slice="kind=drawindexed;count=3;start=12;base=-1;ib=first;position=shared;|";
+ std::vector<SharedSkinDraw> rows{{{50,12},{},{1,2,3},true,{a}},{{75,12},{},{4,5,6},false,{b}}};
+ SkinLogicPass route;ms::LogicSpec logic;ms::LogicSpec::Pass pass;route.pass=&pass;
+ indexLogicRows(route,logic,rows);
+ ms::LogicDriver::LiveDraw draw;
+ draw.original=true;draw.packed=3;draw.signature="original|"+b+slice+b;
+ draw.packedSignatureEnds={9+b.size(),9+b.size()+slice.size(),draw.signature.size()};
+ std::vector<SharedSkinDraw> selected;
+ assert(selectPackedRows(route,draw,rows,selected)&&selected.size()==3);
+ assert(selected[0].range.start==75&&selected[1].range.start==53&&selected[1].range.count==3&&selected[2].range.start==75);
+ assert(selected[1].flippedUv&&selected[1].images==rows[0].images);
+ assert(!findPackedRow(route,"kind=drawindexed;count=12;start=12;base=-1;ib=first;position=shared;|",rows));
+ assert(!findPackedRow(route,"kind=drawindexed;count=3;start=12;base=0;ib=first;position=shared;|",rows));
+ rows[1].resourceKeys.push_back(a);
+ SkinLogicPass ambiguous;ambiguous.pass=&pass;indexLogicRows(ambiguous,logic,rows);
+ assert(!findPackedRow(ambiguous,a,rows)&&!findPackedRow(ambiguous,slice,rows));
+}
+
 static void indirectRecordingTrial(){
  TintDevice device;
  auto asset=std::make_shared<IniGeometry>();asset->bytes.resize(32);
@@ -3871,6 +3901,7 @@ int main(){
  shaderViewportTrial();
  packedInstanceTrial();
  packedComputeTrial();
+ packedResourceRowsTrial();
  indirectRecordingTrial();
  recordedStoreTrial();
  texFxLifecycleTrial();

@@ -292,8 +292,7 @@ public:
    }
   }
   plan.callerEffect=std::move(result.shaderRegex);
-  plan.signature=signature(part,&result,&d.bindings,
-                           plan.packed>1&&!plan.shaderCalls.empty()?&plan.packedSignatureEnds:nullptr);
+  plan.signature=signature(part,&result,&d.bindings,plan.packed?&plan.packedSignatureEnds:nullptr);
   if(!undo){local.commit();}
   return plan;}
  // The prebuilt choice (animation frame or outfit) the current selection matches; -1 when it matches none.
