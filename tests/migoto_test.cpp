@@ -101,9 +101,9 @@ static void customShaders(){
  Engine e;
  e.load({{"","[TextureOverrideT]\nhash = 33333333\nhandling = skip\nrun = CustomShader\\Lib\\Outer\n"
              "draw = from_caller\n"},
-         {"Library.ini","namespace = Lib\n[ResourceA]\n[ResourceB]\n"
+         {"Library.ini","namespace = Lib\n[ResourceA]\n[ResourceB]\n[ResourceUnset]\n"
                         "[CustomShaderOuter]\nps = effect.hlsl\nps-t0 = ref ResourceA\n"
-                        "ps-t0 = ref ps-t1 unless_null\ndraw = 3,0\n"
+                        "ps-t0 = ref ps-t1 unless_null\nps-t0 = ref ResourceUnset unless_null\ndraw = 3,0\n"
                         "pre run = CommandListInner\ndraw = 7,0\npost draw = 9,0\n"
                         "[CommandListInner]\nrun = BuiltInCustomShaderInner\n"
                         "[BuiltInCustomShaderInner]\ncull = none\nps-t0 = ref ResourceB\ndraw = 5,0\n"}},true);

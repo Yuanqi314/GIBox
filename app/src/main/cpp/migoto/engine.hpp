@@ -956,7 +956,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    return;
   }
   if(!resourceVisible(s,r,where))return;
-  if(unlessNull&&(r.kind==Ref::Null||r.kind==Ref::None))return;
+  if(unlessNull&&(r.kind==Ref::None||emptyResource(s.e,r)))return;
   if(live&&outputSlot(to)){
    const auto slot=outputIndex(to);
    const bool setViewport=options=="set_viewport"||options=="set_viewport no_view_cache"||options=="no_view_cache set_viewport";
