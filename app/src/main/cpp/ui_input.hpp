@@ -87,15 +87,16 @@ public:
   if(pointer.width!=width||pointer.height!=height){++viewport;pointer.valid=false;regions.clear();}
   pointer.width=width;pointer.height=height;
  }
- bool motion(float sx,float sy,float x,float y,bool mouse,bool visible){
+ bool motion(float sx,float sy,float x,float y,bool mouse,bool visible,bool requireHit=false){
   if(!std::isfinite(sx)||!std::isfinite(sy)||!std::isfinite(x)||!std::isfinite(y))return false;
   std::lock_guard<std::mutex> lock(mutex);
-  pointer.screenX=sx;pointer.screenY=sy;pointer.x=x;pointer.y=y;
-  pointer.valid=true;pointer.mouse=mouse;pointer.visible=visible;
-  if(!pointer.width||!pointer.height||regions.empty())return false;
-  return std::any_of(regions.begin(),regions.end(),[&](const auto& area){
+  const bool hit=pointer.width&&pointer.height&&std::any_of(regions.begin(),regions.end(),[&](const auto& area){
    return area.contains(x/float(pointer.width),y/float(pointer.height));
   });
+  if(requireHit&&!hit)return false;
+  pointer.screenX=sx;pointer.screenY=sy;pointer.x=x;pointer.y=y;
+  pointer.valid=true;pointer.mouse=mouse;pointer.visible=visible;
+  return hit;
  }
  void reset(){
   std::lock_guard<std::mutex> lock(mutex);

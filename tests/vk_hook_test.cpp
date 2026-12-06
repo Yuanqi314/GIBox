@@ -1802,6 +1802,11 @@ static void defaultLibraryPackTrial(){
  std::cout<<"Vulkan locked library package: PASS (namespace paths and compiled modules)\n";
 }
 static void publicRuntimeTrial(){
+ const std::vector<migoto::IniFile> sources{
+  {"Libraries\\Input.ini","namespace = Shared\\Input\n[Constants]\nglobal $cursor\npersist global $width = 100\n"},
+  {"Libraries\\Menu.ini","namespace = Shared\\Menu\n[Present]\nif $\\Shared\\Input\\cursor < $\\Shared\\Input\\width\nrun = CommandList\\Shared\\Theme\\Apply\nendif\n"}
+ };
+ assert((ms::vkhook::unresolvedPublic(sources,nullptr)==std::set<std::string>{"commandlist\\shared\\theme\\apply"}));
  using ms::vkcap::Profiles;
  auto& tracker=ms::vkcap::tracker();
  const auto device=fake<VkDevice>(9701);

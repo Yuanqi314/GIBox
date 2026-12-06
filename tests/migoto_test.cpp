@@ -1097,6 +1097,8 @@ static void physicalInput(){
  input.position(layout);input.captureIfCurrent(layout,{{0.4f,0.5f,0.7f,0.9f}});
  CHECK(!input.motion(384,294,360,270,false,false));
  CHECK(input.motion(604,444,580,420,false,false));
+ CHECK(!input.motion(24,24,0,0,false,false,true));
+ CHECK_EQ(input.position(layout).x,580.f);
  input.key(1,true);frame(engine,seen,0.04);CHECK_EQ(var(engine,"$drag"),1.f);CHECK_EQ(engine.host["cursor_showing"],0.f);
  CHECK(!input.motion(744,444,720,420,false,false));
  frame(engine,seen,0.045);CHECK_EQ(var(engine,"$slider"),0.75f);

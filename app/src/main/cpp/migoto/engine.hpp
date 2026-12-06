@@ -1205,11 +1205,19 @@ inline float Engine::staticValue(const std::string& text,const std::string& ns,c
  catch(const SyntaxError& ex){warning(where,std::string("无法解析表达式 \"")+text+"\"："+ex.what());}
  ok=false;return 0;}
 
+inline std::pair<std::string,unsigned> globalDeclaration(const Line& line){
+ std::string name=lower(line.hasEquals?line.key:line.raw);
+ unsigned flags=0;
+ for(;;){
+  if(startsWith(name,"global ")){flags|=VarGlobal;name=trim(name.substr(7));}
+  else if(startsWith(name,"persist ")){flags|=VarPersist;name=trim(name.substr(8));}
+  else if(startsWith(name,"locked ")){flags|=VarLocked;name=trim(name.substr(7));}
+  else return {std::move(name),flags};
+ }
+}
 inline void Engine::parseConstantsGlobals(std::vector<Line>& rest){
  const Section* s=ini.find("Constants");if(!s)return;
- for(auto& l:s->lines){std::string name=lower(l.hasEquals?l.key:l.raw);unsigned flags=0;
-  for(;;){if(startsWith(name,"global ")){flags|=VarGlobal;name=trim(name.substr(7));}else if(startsWith(name,"persist ")){flags|=VarPersist;name=trim(name.substr(8));}
-   else if(startsWith(name,"locked ")){flags|=VarLocked;name=trim(name.substr(7));}else break;}
+ for(auto& l:s->lines){auto [name,flags]=globalDeclaration(l);
   if(!(flags&VarGlobal)){rest.push_back(l);continue;}
   if(!validVariableName(name)){warning("[Constants] @ "+l.ns,"全局变量名无效：\""+name+"\"");continue;}
   if(!l.ns.empty())name=namespacedVar(name,l.ns);

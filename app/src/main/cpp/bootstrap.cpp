@@ -24,8 +24,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputWindow(J
  ms::uiInput().window(unsigned(std::max(0,width)),unsigned(std::max(0,height)));
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_com_gibox_tool_NativeBridge_inputMotion(JNIEnv*,jclass,jfloat sx,jfloat sy,jfloat x,jfloat y,
-                                                                                  jboolean mouse,jboolean visible){
- return ms::uiInput().motion(sx,sy,x,y,mouse==JNI_TRUE,visible==JNI_TRUE)?JNI_TRUE:JNI_FALSE;
+                                                                                  jboolean mouse,jboolean visible,jboolean requireHit){
+ return ms::uiInput().motion(sx,sy,x,y,mouse==JNI_TRUE,visible==JNI_TRUE,requireHit==JNI_TRUE)?JNI_TRUE:JNI_FALSE;
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputReset(JNIEnv*,jclass){ms::uiInput().reset();}
 

@@ -10511,12 +10511,9 @@ std::set<std::string> unresolvedPublic(const std::vector<migoto::IniFile>& sourc
  std::set<std::string> variables,missing;
  const auto declarations=[&](const migoto::IniSet& ini){
   if(const auto* constants=ini.find("constants"))for(const auto& line:constants->lines){
-   const auto key=migoto::lower(line.key);
-   if(key.find("global ")==key.npos)continue;
-   const auto dollar=key.find('$');
-   if(dollar==key.npos)continue;
-   const auto variable=migoto::trim(key.substr(dollar));
-   variables.insert(line.ns.empty()||migoto::startsWith(variable,"$\\")?variable:migoto::namespacedVar(variable,line.ns));
+   const auto [variable,flags]=migoto::globalDeclaration(line);
+   if(!(flags&migoto::VarGlobal)||!migoto::validVariableName(variable))continue;
+   variables.insert(line.ns.empty()?variable:migoto::namespacedVar(variable,line.ns));
   }
  };
  declarations(local);
@@ -10726,6 +10723,9 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
  std::vector<std::string> resourceErrors;
  readShaderDeclarations(program->graphicsAssets,program->prepared->resources,resourceErrors);
  for(const auto& error:resourceErrors){program->prepared->diag.add(migoto::Diagnostic::Notice,"[Present]",error);}
+ for(const auto& symbol:unresolvedPublic(program->files,nullptr)){
+  program->prepared->diag.add(migoto::Diagnostic::Notice,"公共库依赖","缺少 "+symbol);
+ }
  for(const auto& [name,section]:program->prepared->ini.sections){
   if(!migoto::customShaderSection(name))continue;
   const auto& path=section.path;

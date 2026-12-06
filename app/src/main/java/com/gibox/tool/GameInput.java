@@ -90,13 +90,13 @@ final class GameInput implements InvocationHandler {
         }
     }
 
-    private boolean position(MotionEvent event, int index, boolean mouse, boolean visible) {
+    private boolean position(MotionEvent event, int index, boolean mouse, boolean visible, boolean requireHit) {
         measure();
         decor.getLocationOnScreen(origin);
         // Indexed raw coordinates are unavailable before API 29. Other pointers share the same window translation.
         float sx = event.getRawX() + event.getX(index) - event.getX();
         float sy = event.getRawY() + event.getY(index) - event.getY();
-        return NativeBridge.inputMotion(sx, sy, sx - origin[0], sy - origin[1], mouse, visible);
+        return NativeBridge.inputMotion(sx, sy, sx - origin[0], sy - origin[1], mouse, visible, requireHit);
     }
 
     private void buttonState() {
@@ -115,7 +115,7 @@ final class GameInput implements InvocationHandler {
         int action = event.getActionMasked();
         if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
             boolean visible = !decor.hasPointerCapture() && action != MotionEvent.ACTION_HOVER_EXIT;
-            boolean inside = position(event, 0, true, visible);
+            boolean inside = position(event, 0, true, visible, false);
             int pressed = action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_UP ? 0 : event.getButtonState();
             if (action == MotionEvent.ACTION_DOWN && pressed == 0) pressed = MotionEvent.BUTTON_PRIMARY;
             boolean owned = mouseButtons != 0 ? mouseOwned : visible && inside && pressed != 0;
@@ -127,10 +127,10 @@ final class GameInput implements InvocationHandler {
         if (!event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) return false;
         if (action == MotionEvent.ACTION_DOWN) {
             touch = event.getPointerId(0);
-            touchOwned = position(event, 0, false, false);
-        } else {
+            touchOwned = position(event, 0, false, false, true);
+        } else if (touchOwned) {
             int pointer = event.findPointerIndex(touch);
-            if (pointer >= 0) position(event, pointer, false, false);
+            if (pointer >= 0) position(event, pointer, false, false, false);
         }
         boolean owned = touchOwned;
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
