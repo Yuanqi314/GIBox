@@ -9687,9 +9687,12 @@ void captureShaderDraw(ShaderPipelines& shaders,VkPipeline pipeline,ms::vkcap::S
  const auto found=shaders.originals.find(pipeline);
  if(found!=shaders.originals.end()){
   const auto& recipe=*found->second;
+  const auto& vertex=recipe.stages[0];
   const auto& fragment=recipe.stages[1];
+  sample.vertexEntry=vertex.entry;
   sample.entry=fragment.entry;
-  sample.fragment={fragment.module,&fragment.module->code};
+  if(vertex.module){sample.vertex={vertex.module,&vertex.module->code};}
+  if(fragment.module){sample.fragment={fragment.module,&fragment.module->code};}
   sample.colorFormats.assign(recipe.attachments.color.begin(),recipe.attachments.color.end());
   sample.subpass=recipe.state.subpass;
   if(recipe.layout){sample.setCount=recipe.layout->sets.size();}

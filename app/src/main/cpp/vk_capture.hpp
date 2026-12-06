@@ -222,6 +222,8 @@ struct ShaderDrawSample {
  std::vector<int32_t> colorFormats;
  uint32_t subpass=0,setCount=0;
  std::shared_ptr<const std::vector<uint32_t>> fragment;
+ std::string vertexEntry;
+ std::shared_ptr<const std::vector<uint32_t>> vertex;
 };
 enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,Total};
 enum class SkinPhase : unsigned {Index,Textures,Association,Pose,FirstDraw,Total};
@@ -1143,7 +1145,8 @@ public:
  void noteShaderDraw(ShaderDrawSample sample){
   constexpr size_t maxBytes=8u<<20;
   std::lock_guard<std::mutex> lock(m);
-  const auto bytes=sample.fragment?sample.fragment->size()*sizeof(uint32_t):0;
+  const auto words=(sample.fragment?sample.fragment->size():0)+(sample.vertex?sample.vertex->size():0);
+  const auto bytes=words*sizeof(uint32_t);
   if(shaderDrawCount>=maxShaderDrawSamples||bytes>maxBytes-shaderDrawBytes)return;
   shaderDrawSamples.push_back(std::move(sample));
   ++shaderDrawCount;shaderDrawBytes+=bytes;

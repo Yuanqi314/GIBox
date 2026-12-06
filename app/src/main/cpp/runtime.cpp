@@ -1282,22 +1282,27 @@ struct Runtime::Impl {
     require(bool(report),"无法打开 ShaderRegex 抓取清单");
     for(size_t i=0;i<samples.size();i++){
      const auto& sample=samples[i];
-     std::string file,hash,formats;
+     std::string formats;
      for(auto format:sample.colorFormats){
       if(!formats.empty()){formats+=',';}
       formats+=std::to_string(format);
      }
-     if(sample.fragment){
-      const auto* data=reinterpret_cast<const uint8_t*>(sample.fragment->data());
-      const auto bytes=sample.fragment->size()*sizeof(uint32_t);
-      hash=hex8(vkcap::crc32c(0,data,bytes));
-      file=std::to_string(first+i)+"-"+hash+".spv";
+     const auto emit=[&](const auto& module,const char* stage)->std::pair<std::string,std::string>{
+      if(!module)return {};
+      const auto* data=reinterpret_cast<const uint8_t*>(module->data());
+      const auto bytes=module->size()*sizeof(uint32_t);
+      const auto hash=hex8(vkcap::crc32c(0,data,bytes));
+      const auto file=std::to_string(first+i)+stage+hash+".spv";
       write(dir+"/"+file,data,bytes);
-     }
+      return {file,hash};
+     };
+     const auto [file,hash]=emit(sample.fragment,"-");
+     const auto [vertexFile,vertexHash]=emit(sample.vertex,"-vs-");
      const auto& draw=sample.draw;
      report<<"{\"mod\":"<<quote(sample.mod)<<",\"ib\":"<<quote(draw.iniHash?hex8(*draw.iniHash):"")
            <<",\"slot\":"<<draw.slot<<",\"firstIndex\":"<<draw.first<<",\"indexCount\":"<<draw.count
            <<",\"entry\":"<<quote(sample.entry)<<",\"fragmentCrc32c\":"<<quote(hash)<<",\"file\":"<<quote(file)
+           <<",\"vertexEntry\":"<<quote(sample.vertexEntry)<<",\"vertexCrc32c\":"<<quote(vertexHash)<<",\"vertexFile\":"<<quote(vertexFile)
            <<",\"subpass\":"<<sample.subpass<<",\"setCount\":"<<sample.setCount<<",\"colorFormats\":["<<formats<<']';
      if(!sample.fragment){report<<",\"reason\":\"缺少可重建的原版图形管线或 SPIR-V 模块\"";}
      report<<"}\n";
