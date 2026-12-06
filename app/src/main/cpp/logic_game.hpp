@@ -368,12 +368,17 @@ public:
  bool input(const LogicSpec::Key& k,KeyInput in,int index=-1){auto* key=keyOf(k);if(!key)return false;
   switch(in){
    case KeyInput::Back:if(!k.back||key->type!="cycle")return false;engine.keyBack(key->name);break;
-   case KeyInput::Select:
-    if(key->type!="cycle"||index<0||size_t(index)>=key->presets.size()||
-       std::any_of(key->presets.begin(),key->presets.end(),[](const auto& preset){
-        return preset.conditional||preset.run||(preset.vars.empty()&&preset.params.empty());
+   case KeyInput::Select:{
+    if(key->type!="cycle"||index<0||size_t(index)>=key->presets.size())return false;
+    const auto& first=key->presets.front();
+    const auto sameTargets=[](const auto& a,const auto& b){
+     return a.size()==b.size()&&std::equal(a.begin(),a.end(),b.begin(),[](const auto& x,const auto& y){return x.first==y.first;});
+    };
+    if(first.vars.empty()&&first.params.empty())return false;
+    if(std::any_of(key->presets.begin(),key->presets.end(),[&](const auto& preset){
+        return preset.conditional||preset.run||!sameTargets(first.vars,preset.vars)||!sameTargets(first.params,preset.params);
        }))return false;
-    engine.keySelect(key->name,index);break;
+    engine.keySelect(key->name,index);break;}
    case KeyInput::HoldDown:if(key->type!="hold")return false;engine.keyDown(key->name);break;
    case KeyInput::HoldUp:if(key->type!="hold")return false;engine.keyUp(key->name);break;
    case KeyInput::Press:if(key->type=="hold")return false;engine.keyDown(key->name);engine.keyUp(key->name);break;}

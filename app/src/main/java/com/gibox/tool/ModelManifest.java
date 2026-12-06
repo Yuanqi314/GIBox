@@ -40,8 +40,13 @@ public final class ModelManifest {
         public final List<String> binds = new ArrayList<>();
         /** What each preset assigns (a cycle: one per position; the other types: one); empty for models before 0.7.73. */
         public final List<Preset> presets = new ArrayList<>();
-        /** A preset may be chosen directly: every preset assigns something and none has a condition or a run. */
-        public boolean selectable() { if (!type.equals("cycle") || presets.size() < 2) return false; for (Preset p : presets) if (p.special || p.values.isEmpty()) return false; return true; }
+        /** Direct selection is safe when each position assigns the same complete set of variables. */
+        public boolean selectable() {
+            if (!type.equals("cycle") || presets.size() < 2 || presets.get(0).values.isEmpty()) return false;
+            for (Preset p : presets)
+                if (p.special || !p.values.keySet().equals(presets.get(0).values.keySet())) return false;
+            return true;
+        }
     }
     /** One preset of a [Key]: variable → value as written, and "special" when it has a condition or a run (or, outside a
      *  cycle, a value that is not a plain number): choosing it directly could differ from stepping to it, so it is only stepped. */

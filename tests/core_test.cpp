@@ -305,9 +305,11 @@ int main(int argc,char**argv){
    k.files={{"", "logic/0.ini","[Constants]\nglobal $other = 0\n[KeyLook]\nkey = O\ntype = cycle\n$other = 0,1\n"},
     {k.mainNs,"logic/1.ini","[Constants]\nglobal persist $look = 0\nglobal persist $trim = 2\nglobal $mode = 0\n"
      "[KeyLook]\nkey = H\ntype = cycle\n$look = 0,1,2\n$trim = 2,3,4\n"
-     "[KeyMode]\nkey = J\ntype = cycle\n$mode = 0,1\n"}};
-   k.keys={{0,"KeyLook","cycle"},{1,"KeyLook","cycle"},{1,"KeyMode","cycle"}};
+     "[KeyMode]\nkey = J\ntype = cycle\n$mode = 0,1\n"
+     "[KeyPartial]\nkey = K\ntype = cycle\n$look = 0,1\n$trim = 2,\n"}};
+   k.keys={{0,"KeyLook","cycle"},{1,"KeyLook","cycle"},{1,"KeyMode","cycle"},{1,"KeyPartial","cycle"}};
    LogicDriver d(k);d.tick(0,0);using In=LogicDriver::KeyInput;
+   assert(!d.input(k.keys[3],In::Select,1));
    assert(d.input(k.keys[1],In::Select,2)&&d.input(k.keys[2],In::Select,1));d.tick(1,1/60.0);
    auto states=d.keyStates();assert(states[0].current==0&&states[1].current==2&&states[2].current==1);
    const auto saved=d.persistent();assert(saved.at("$\\mods\\k\\main.ini\\look")==2&&saved.at("$\\mods\\k\\main.ini\\trim")==4);
