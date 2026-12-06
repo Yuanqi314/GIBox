@@ -7912,6 +7912,13 @@ std::optional<ms::UiRect> presentUiRect(const migoto::IssuedDraw& call,VkExtent2
  if(rect.left>=rect.right||rect.top>=rect.bottom)return {};
  return rect;
 }
+std::optional<ms::UiRect> explicitUiRect(const std::array<float,4>& rect){
+ const auto [x,y,w,h]=rect;
+ ms::UiRect clipped{std::clamp(x,0.f,1.f),std::clamp(y,0.f,1.f),
+                    std::clamp(x+w,0.f,1.f),std::clamp(y+h,0.f,1.f)};
+ if(clipped.left>=clipped.right||clipped.top>=clipped.bottom)return {};
+ return clipped;
+}
 template<class Image>
 bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,const ShaderResourceAssets& assets,Image image,
                            ShaderPipelines::Cached& pipe,std::map<std::string,migoto::Ref>& remaining,
@@ -8242,6 +8249,11 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
      if(auto error=planPresentGraphics(device,dev,*image,assets,planned,batch,pointerMenu?uiElement:nullptr,
                                        engine.resourceOwner,foreignBuffer);!error.empty()){
       reject(std::move(error));return;
+     }
+     if(engine.usesPointerButtons()&&std::any_of(batch.draws.begin(),batch.draws.end(),[](const auto& pass){
+      return std::holds_alternative<TextureExecution::Graphics>(pass);
+     }))for(const auto& declared:planned.pointerRegions){
+      if(const auto area=explicitUiRect(declared)){batch.inputRegions.push_back(*area);}
      }
     }
     pending.batches.push_back(std::move(batch));

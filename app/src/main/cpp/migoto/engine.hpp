@@ -310,6 +310,7 @@ struct DrawResult {
  std::vector<AttachmentClear> clears{};
  std::vector<ResourceCopy> copies{};
  std::vector<AttachmentBinding> outputs{};
+ std::vector<std::array<float,4>> pointerRegions{};
  size_t nextAttachmentOrder()const{return clears.size()+copies.size()+outputs.size();}
 };
 
@@ -955,6 +956,16 @@ struct UnbindOutputs:Command {
  void run(RunState& s)override{
   if(!s.draw||!s.result||!s.draw->attachmentAt){resourceUnsupported(s,where,"需要可跟踪的 Vulkan 附件绑定");return;}
   for(unsigned slot=0;slot<=8;++slot){bindOutput(s,slot,Ref{Ref::Null,0,{}},where);}
+ }
+};
+struct PointerRegion:Command {
+ std::array<Expression,4> bounds;
+ void run(RunState& s)override{
+  if(!s.result||!s.draw||!s.draw->presentGraphics)return;
+  std::array<float,4> rectangle;
+  for(size_t i=0;i<rectangle.size();++i){rectangle[i]=bounds[i](s);}
+  if(s.result->pointerRegions.size()<128&&std::all_of(rectangle.begin(),rectangle.end(),[](float value){return std::isfinite(value);})&&
+     rectangle[2]>0&&rectangle[3]>0){s.result->pointerRegions.push_back(rectangle);}
  }
 };
 inline std::optional<size_t> poolSlot(RunState& s,ResourcePool& pool,float value,bool write){
@@ -1636,6 +1647,17 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    if(close(ls.pre,false,false)&&close(ls.post,true,false)&&scope.levels.size()>1)scope.levels.pop_front();
    return true;}}
  // General commands.
+ if(key=="ui_input_rect"){
+  auto command=std::make_shared<PointerRegion>();command->line=line.raw;
+  size_t start=0;
+  for(size_t i=0;i<command->bounds.size();++i){
+   const auto comma=val.find(',',start);
+   if((comma==val.npos)!=(i+1==command->bounds.size()))return false;
+   command->bounds[i]=expression(val.substr(start,comma==val.npos?comma:comma-start),ns,&scope,true);
+   if(comma!=val.npos){start=comma+1;}
+  }
+  add(command,explicitList,&ls.pre,ls.pre,ls.post);return true;
+ }
  if(key=="checktextureoverride"){auto c=std::make_shared<CheckOverride>();c->slot=val;c->where=where;c->line=line.raw;c->together=explicitList!=nullptr;
   if(!slotName(val)&&val!="this")return false;
   add(c,explicitList,nullptr,ls.pre,ls.post);return true;}

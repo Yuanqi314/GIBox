@@ -1479,11 +1479,35 @@ $order = 99
  e.draw(draw);CHECK_EQ(var(e,"$order"),1212.f);
 }
 
+static void explicitPointerRegions(){
+ Engine e;
+ e.load({{"",R"ini(
+[Constants]
+global $open = 1
+[Present]
+if $open == 1
+    ui_input_rect = 0.1, 0.2, 0.4, 0.3
+    ui_input_rect = 0, 0, -1, 1
+endif
+)ini"}},true);
+ e.start();
+ DrawInfo present;present.presentGraphics=true;
+ {
+  DrawUndo undo;
+  const auto planned=e.planPresentPre(present,undo);
+  CHECK(!planned.unsupported&&planned.pointerRegions.size()==1);
+  if(!planned.pointerRegions.empty()){CHECK_EQ(planned.pointerRegions.front()[2],0.4f);}
+ }
+ e.global("$open","")->value=0;
+ DrawUndo undo;CHECK(e.planPresentPre(present,undo).pointerRegions.empty());
+}
+
 int main(){
  namedPresets();
  resourcePools();
  indirectCommands();
  sampledDescriptionRules();
+ explicitPointerRegions();
  expressions();namespaces();conditions();prePost();customShaders();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
