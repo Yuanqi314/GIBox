@@ -627,40 +627,18 @@ class AppState private constructor(private val context: Context) {
     }
 
     /** Serialize game commands with other preference writes, including repeated taps on the same key. */
-    fun pressKey(mod: Importer.Mod, key: ModelManifest.Key, defaults: Map<String, Int>, back: Boolean = false) {
-        val reported = status.keys[mod.name]?.firstOrNull { it.section == key.section }?.current ?: -1
-        val liveVulkan = !useUnityModels() && status.liveVariables.containsKey(mod.name)
-        savePreference("按键") { pkg ->
-            if (key.selectable() && !liveVulkan) {
-                val stored = Control.load(pkg).optJSONObject("variables")?.optJSONObject(mod.name)
-                val presets = key.presets.indices.map { presetValues(key, it) }
-                val matches = presets.indices.filter { i ->
-                    presets[i].isNotEmpty() && presets[i].all { (name, value) ->
-                        val fallback = defaults[name] ?: 0
-                        (stored?.optInt(name, fallback) ?: fallback) == value
-                    }
-                }
-                val current = matches.singleOrNull() ?: reported.coerceAtLeast(0)
-                val next = (current + (if (back) -1 else 1) + presets.size) % presets.size
-                Control.keyInputWithVariables(pkg, mod.name, key.file, key.section, false, next, null, presets[next])
-            } else Control.pressKey(pkg, mod.name, key.file, key.section, back)
-            AppLog.info(pkg, LOGGER, "key-press ${mod.name} ${key.section}" + if (back) "（上一个）" else "")
-        }
+    fun pressKey(mod: Importer.Mod, key: ModelManifest.Key, back: Boolean = false) = savePreference("按键") { pkg ->
+        Control.pressKey(pkg, mod.name, key.file, key.section, back)
+        AppLog.info(pkg, LOGGER, "key-press ${mod.name} ${key.section}" + if (back) "（上一个）" else "")
     }
     /** A cycle key's preset chosen directly (0-based), activated in the game as if stepped to. */
     fun selectKey(mod: Importer.Mod, key: ModelManifest.Key, index: Int) {
-        val liveVulkan = !useUnityModels() && status.liveVariables.containsKey(mod.name)
+        if (!key.selectable() || index !in key.presets.indices) return
         savePreference("按键") { pkg ->
-            if (liveVulkan) Control.keyInput(pkg, mod.name, key.file, key.section, false, index, null)
-            else Control.keyInputWithVariables(pkg, mod.name, key.file, key.section, false, index, null, presetValues(key, index))
-            AppLog.info(pkg, LOGGER, "key-select ${mod.name} ${key.section}：第 ${index + 1} 个")
+            Control.keyInput(pkg, mod.name, key.file, key.section, false, index, null)
+            AppLog.info(pkg, LOGGER, "key-select ${mod.name} ${key.section} $index")
         }
     }
-    private fun presetValues(key: ModelManifest.Key, index: Int): Map<String, Int> =
-        key.presets[index].values.mapNotNull { (name, text) ->
-            val value = text.toDoubleOrNull()
-            if (value != null && value.isFinite() && value >= Int.MIN_VALUE && value <= Int.MAX_VALUE && value == value.toInt().toDouble() && name.startsWith("$")) name to value.toInt() else null
-        }.toMap()
     /** A hold key held (down) or released (up). */
     fun holdKey(mod: Importer.Mod, key: ModelManifest.Key, down: Boolean) = savePreference("按键") { pkg ->
         Control.keyInput(pkg, mod.name, key.file, key.section, false, -1, if (down) "down" else "up")

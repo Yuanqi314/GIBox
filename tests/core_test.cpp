@@ -295,12 +295,25 @@ int main(int argc,char**argv){
    saved["$\\mods\\k\\a.ini\\armed"]=0;   // not persist: ignored, as upstream ignores it in d3dx_user.ini
    LogicDriver back(k,saved);assert(back.frame()==1&&back.restoredCount()==1&&back.restoredVar("$look")&&!back.restoredVar("$armed")&&!back.persistChanged());
    assert(back.press(k.keys[0]));back.tick(0,0);assert(back.frame()==1);back.tick(1,1/60.0);assert(back.frame()==2);   // no Present on the first tick; smart cycle goes on from the restored 1
-   // The App's panel: a cycle's preset chosen directly (its condition still applies), the state read back, other types refused.
+   // Conditional cycles must be stepped through the original key.
    using In=LogicDriver::KeyInput;
-   assert(back.input(k.keys[0],In::Select,0));back.tick(2,2/60.0);assert(back.frame()==0&&back.keyStates()[0].current==0&&back.keyStates()[0].name=="KeyLook");
+   assert(!back.input(k.keys[0],In::Select,0));assert(back.press(k.keys[0]));back.tick(2,2/60.0);assert(back.frame()==0&&back.keyStates()[0].current==0&&back.keyStates()[0].name=="KeyLook");
    assert(!back.input(k.keys[0],In::Select,3)&&!back.input(k.keys[1],In::Select,0)&&!back.input(k.keys[0],In::Back)&&!back.input(k.keys[0],In::HoldDown));
-   assert(back.set("$armed",0));assert(back.input(k.keys[0],In::Select,2));back.tick(3,3/60.0);assert(back.frame()==0);   // condition not met: as stepping
-   assert(back.set("$armed",1));assert(back.input(k.keys[0],In::Select,2));back.tick(4,4/60.0);assert(back.frame()==2&&back.keyStates()[0].current==2&&!back.keyStates()[1].active);}
+   assert(back.set("$armed",0));assert(back.press(k.keys[0]));back.tick(3,3/60.0);assert(back.frame()==0);
+   assert(back.set("$armed",1));assert(back.press(k.keys[0]));assert(back.press(k.keys[0]));back.tick(4,4/60.0);assert(back.frame()==2&&back.keyStates()[0].current==2&&!back.keyStates()[1].active);}
+  {LogicSpec k;k.mainNs="Mods\\K\\main.ini";
+   k.files={{"", "logic/0.ini","[Constants]\nglobal $other = 0\n[KeyLook]\nkey = O\ntype = cycle\n$other = 0,1\n"},
+    {k.mainNs,"logic/1.ini","[Constants]\nglobal persist $look = 0\nglobal persist $trim = 2\nglobal $mode = 0\n"
+     "[KeyLook]\nkey = H\ntype = cycle\n$look = 0,1,2\n$trim = 2,3,4\n"
+     "[KeyMode]\nkey = J\ntype = cycle\n$mode = 0,1\n"}};
+   k.keys={{0,"KeyLook","cycle"},{1,"KeyLook","cycle"},{1,"KeyMode","cycle"}};
+   LogicDriver d(k);d.tick(0,0);using In=LogicDriver::KeyInput;
+   assert(d.input(k.keys[1],In::Select,2)&&d.input(k.keys[2],In::Select,1));d.tick(1,1/60.0);
+   auto states=d.keyStates();assert(states[0].current==0&&states[1].current==2&&states[2].current==1);
+   const auto saved=d.persistent();assert(saved.at("$\\mods\\k\\main.ini\\look")==2&&saved.at("$\\mods\\k\\main.ini\\trim")==4);
+   assert(d.set("$look",1)&&d.set("$trim",3)&&d.keyStates()[1].current==1);
+   LogicDriver restored(k,saved);assert(restored.keyStates()[1].current==2);
+  }
   // A hold key and an activate key (a MOD's own "1 2 3" keys): held and released, pressed; their states.
   {LogicSpec k;k.mainNs="Mods\\H\\a.ini";k.files.push_back({k.mainNs,"logic/0.ini","[Constants]\nglobal $look = 0\n[KeyHold]\nkey = 1\ntype = hold\n$look = 1\n[KeyTwo]\nkey = 2\n$look = 2\n"
     "[TextureOverridePart]\nhash = aaaa0001\nhandling = skip\nif $look == 0\n ib = ResourceL0\nelif $look == 1\n ib = ResourceL1\nelse\n ib = ResourceL2\nendif\ndrawindexed = auto\n[ResourceL0]\nfilename = l0.ib\n[ResourceL1]\nfilename = l1.ib\n[ResourceL2]\nfilename = l2.ib\n"});

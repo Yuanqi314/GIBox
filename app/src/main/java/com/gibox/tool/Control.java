@@ -180,16 +180,12 @@ public final class Control {
     /** One key input: a press (back: a cycle's back =), "select" a cycle's preset by position (activated as stepping to it
      *  would: its condition, transition and run list), or "hold" "down" / "up" for a hold key. */
     public static synchronized void keyInput(String pkg, String model, int file, String section, boolean back, int select, String hold) throws Exception {
-        keyInputWithVariables(pkg,model,file,section,back,select,hold,java.util.Collections.emptyMap());
-    }
-    public static synchronized void keyInputWithVariables(String pkg, String model, int file, String section, boolean back, int select, String hold, java.util.Map<String,Integer> values) throws Exception {
         JSONObject j = load(pkg); long seq = j.optLong("keySeq", 0) + 1; j.put("keySeq", seq);
         JSONObject all = j.optJSONObject("keys"); if (all == null) all = new JSONObject();
         JSONArray old = all.optJSONArray(model), keep = new JSONArray(); if (old != null) for (int i = Math.max(0, old.length() - 15); i < old.length(); i++) { JSONObject x = old.optJSONObject(i); if (x != null) keep.put(x); }
         JSONObject p = new JSONObject(); p.put("seq", seq); p.put("file", file); p.put("section", section); if (back) p.put("back", true);
         if (select >= 0) p.put("select", select); if (hold != null) p.put("hold", hold); keep.put(p);
         all.put(model, keep); j.put("keys", all);
-        updateVariables(j, model, values);
         save(pkg, j);
     }
     public static int variable(String pkg, String model, String var, int fallback) {

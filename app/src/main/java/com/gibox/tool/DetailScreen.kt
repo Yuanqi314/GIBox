@@ -99,15 +99,19 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
         val variants = modelDetails?.variants
         if (variants != null && (useUnity || manifest?.driven != true)) {
             val choices = state.variantChoices(variants, name)
-            val names = variants.values.keys.filterNot(variants::hidden)
-            if (names.isNotEmpty() || variants.hasSwitch()) Group(title = "款式") {
-                if (variants.hasSwitch()) {
+            val keyVariables = if (showKeyPanel && state.status.keys.containsKey(name)) {
+                keys.filter { it.file == manifest?.mainKeyFile }.flatMap { key -> key.presets.flatMap { it.values.keys } }.toSet()
+            } else emptySet()
+            val names = variants.values.keys.filterNot { variants.hidden(it) || it in keyVariables }
+            val showReplacing = variants.hasSwitch() && manifest?.replaceVars.orEmpty().none { it in keyVariables }
+            if (names.isNotEmpty() || showReplacing) Group(title = "款式") {
+                if (showReplacing) {
                     ToggleRow("显示替换", variants.replacing(choices)) {
                         state.setReplacing(mod, variants, it)
                     }
                 }
                 names.forEachIndexed { i, variable ->
-                    if (i != 0 || variants.hasSwitch()) Divider()
+                    if (i != 0 || showReplacing) Divider()
                     val values = variants.values[variable].orEmpty()
                     val selectedValue = state.pendingVariant(name, variable) ?: choices.getValue(variable)
                     if (Characters.isLoading(mod.id) && variable == "\$skip_ui") {

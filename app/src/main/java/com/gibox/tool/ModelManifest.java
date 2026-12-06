@@ -49,6 +49,7 @@ public final class ModelManifest {
     /** The logic data says the mod's own program picks the outfit (logic.driven): with the logic core on, the 款式 table
      *  is not its input. */
     public boolean driven;
+    public int mainKeyFile = -1;
     /** A texture-only mod (texture.json, TextureMod): no mesh; variants as in version 2. */
     public boolean textureMod;
     public final List<Key> keys = new ArrayList<>();
@@ -127,7 +128,19 @@ public final class ModelManifest {
         // Older models have no keys; a list the runtime would refuse is not offered.
         try {
             Object logic = m.get("logic");
-            if (logic instanceof Map) r.driven = Json.bool(((Map<?, ?>) logic).get("driven"), "logic.driven", false);
+            if (logic instanceof Map) {
+                Map<String, Object> data = Json.obj(logic, "logic");
+                r.driven = Json.bool(data.get("driven"), "logic.driven", false);
+                if (data.get("main") instanceof String && data.get("files") != null) {
+                    List<Object> files = Json.arr(data.get("files"), "logic.files", 1, 64);
+                    for (int i = 0; i < files.size(); i++) {
+                        if (data.get("main").equals(Json.obj(files.get(i), "logic file").get("namespace"))) {
+                            r.mainKeyFile = i;
+                            break;
+                        }
+                    }
+                }
+            }
             if (logic instanceof Map && ((Map<?, ?>) logic).get("keys") != null) for (Object x : Json.arr(((Map<?, ?>) logic).get("keys"), "logic.keys", 0, 256)) {
                 Map<String, Object> e = Json.obj(x, "logic.keys"); Key k = new Key();
                 k.file = (int) Json.integer(e.get("file"), "logic.keys.file", 0, 63); k.section = Json.str(e.get("section"), "logic.keys.section", 256); k.type = Json.str(e.get("type"), "logic.keys.type", 16);
