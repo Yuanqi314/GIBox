@@ -1905,13 +1905,16 @@ static void publicObservationTrial(){
  ms::vkhook::LibraryPacks libraries{};
  libraries[1].stamp="observation";
  libraries[1].files.push_back({"observations",{"Libraries\\Observe.ini",
-  "namespace = Observations\n[Constants]\nglobal $d = 0\nglobal $c = 0\nglobal $missing = 0\n"
-  "[ShaderOverrideRender]\n"+ps+"$d = vertex_count\npost $d = $d + 1\n"
+  "namespace = Observations\n[Constants]\nglobal $d = 0\nglobal $c = 0\nglobal $missing = 0\nglobal $stored = 0\n"
+  "[ResourceObserved]\ntype = StructuredBuffer\narray = 1\ndata = R32_FLOAT 0.375\n"
+  "[ShaderOverrideFilter]\n"+ps+"filter_index = 7\n"
+  "[ShaderOverrideRender]\n"+ps+"if ps == 7\n$d = vertex_count\nendif\npost $d = $d + 1\n"
+  "[TextureOverrideStored]\nhash = 00000001\nmatch_vulkan = ps:"+hash+"\nstore = $stored, ResourceObserved, 0\n"
   "[ShaderOverrideUnavailable]\n"+ps+"$missing = 5\n$missing = cursor_x\n"
   "[ShaderOverrideGpu]\n"+ps+"draw = 3, 0\n"
   "[ShaderOverrideDispatch]\n"+cs+"$c = thread_group_count_x\npost $c = $c + 1\n",true}});
  const auto program=publicIniProgram("fixture/observation-public-libraries",libraries);
- assert(program->observedSections.size()==3);
+ assert(program->observedSections.size()==4);
  auto& dev=tintState().devices[device];
  tintState().commands.emplace(command,std::make_pair(device,TintCmd{}));
  const uint64_t shader=9715,layout=9716;
@@ -1940,6 +1943,7 @@ static void publicObservationTrial(){
  skinOnCmdDispatch(command,4,1,1);
  assert(dev.textureLogic.empty()&&dev.logic.empty());
  assert(dev.publicLogic->global("$d","Observations")->value==7.f&&dev.publicLogic->global("$c","Observations")->value==5.f);
+ assert(dev.publicLogic->global("$stored","Observations")->value==0.375f);
  const auto warnings=tracker.takeTextureEvents();
  assert(std::count_if(warnings.begin(),warnings.end(),[](const auto& event){
   return event.first=="vulkan-public-observation"&&event.second.find("cursor_x")!=std::string::npos;

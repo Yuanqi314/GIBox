@@ -707,10 +707,13 @@ public:
    return resourceHash(command,compute,term.slot,false)==term.hash;
   });
  }
- std::optional<ResourceBinding> boundDrawDescriptor(uintptr_t command,const ResourceSlot& slot){
+ std::optional<uint32_t> observedResource(uintptr_t command,bool compute,const ResourceSlot& slot){
+  std::lock_guard<std::mutex> lock(m);return resourceHash(command,compute,slot,false);
+ }
+ std::optional<ResourceBinding> boundDrawDescriptor(uintptr_t command,const ResourceSlot& slot,bool compute=false){
   std::lock_guard<std::mutex> lock(m);
   const auto cmd=commands.find(command);if(cmd==commands.end())return {};
-  auto ref=descriptorResource(cmd->second.graphics,slot);if(!ref)return {};
+  auto ref=descriptorResource(compute?cmd->second.compute:cmd->second.graphics,slot);if(!ref)return {};
   if(slot.kind==ResourceKind::Texture){
    const auto view=views.find(ref->handle);if(view==views.end()||view->second.id!=ref->generation)return {};
   }else{

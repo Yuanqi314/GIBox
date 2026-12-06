@@ -541,6 +541,8 @@ struct PublicIni {
  struct Observer {
   std::string section;
   std::vector<ms::vkcap::ResourceMatch> terms;
+  std::optional<float> filter{};
+  bool commands=false;
  };
  std::vector<migoto::IniFile> files;
  std::string persistFile;
@@ -4723,18 +4725,22 @@ void describeRenderTarget(migoto::DrawInfo& draw,TintDevice& device,const TintCm
   return std::array<uint32_t,2>{current->imageSize.width,current->imageSize.height};
  };
 }
+void describeDrawBuffers(migoto::DrawInfo& draw,TintDevice& device,const TintCmd& bind,VkCommandBuffer command,
+                         const migoto::Engine& logic,const std::map<std::string,IniGeometryAsset>* packed=nullptr,
+                         bool compute=false,bool observation=false);
 struct PublicPass {
  VkCommandBuffer command{};
  std::shared_ptr<const PublicIni> program;
  std::optional<migoto::DrawInfo> observed;
- bool begun=false;
- PublicPass(VkCommandBuffer cmd,bool compute) noexcept{
+ bool begun=false,compute=false;
+ PublicPass(VkCommandBuffer cmd,bool isCompute) noexcept:compute(isCompute){
   if(!publicObservers)return;
   const auto stages=publicObservers->observerStages[compute];
   if(!stages)return;
   if(std::atomic_load(&T().activeRenderMods)->empty()&&std::atomic_load(&T().activeSkins)->empty())return;
   try{
    command=cmd;
+   std::array<bool,6> ambiguous{};
    const auto hashes=T().observationShaders(gpuHandle(command),compute,stages);
    for(unsigned stage=compute?5:0;stage<(compute?6u:5u);++stage){
     const auto& hash=hashes[stage];
@@ -4745,9 +4751,15 @@ struct PublicPass {
     for(const auto& route:found->second){
      if(route.terms.size()>1&&!T().observationMatches(gpuHandle(command),compute,route.terms))continue;
      if(!observed){observed.emplace();program=publicObservers;}
-     observed->shaderLists.push_back(route.section);
+     if(route.commands){observed->shaderLists.push_back(route.section);}
+     if(route.filter&&!ambiguous[stage]){
+      const auto slot=ms::vkcap::resourceSlotName({ResourceKind::Shader,0,1u<<stage});
+      const auto [existing,inserted]=observed->call.emplace(slot,*route.filter);
+      if(!inserted&&existing->second!=*route.filter){observed->call.erase(existing);ambiguous[stage]=true;}
+     }
     }
    }
+   if(observed&&observed->shaderLists.empty()){observed.reset();}
    if(observed){std::sort(observed->shaderLists.begin(),observed->shaderLists.end());}
   }catch(...){observed.reset();}
  }
@@ -4762,6 +4774,7 @@ struct PublicPass {
    auto& device=state.devices.at(found->second.first);
    describeRenderTarget(*observed,device,found->second.second);
    auto engine=publicLogic(device,program);
+   describeDrawBuffers(*observed,device,found->second.second,command,*engine,&program->graphicsAssets.buffers,compute,true);
    for(auto rule=observed->shaderLists.begin();rule!=observed->shaderLists.end();){
     const auto reason=engine->observe(*rule,*observed,post);
     if(reason.empty()){++rule;continue;}
@@ -7602,9 +7615,10 @@ std::optional<TextureExecution::Dispatch> planComputeDispatch(
  return dispatch;
 }
 void describeDrawBuffers(migoto::DrawInfo& draw,TintDevice& device,const TintCmd& bind,VkCommandBuffer command,
-                         const migoto::Engine& logic,const std::map<std::string,IniGeometryAsset>* packed=nullptr){
+                         const migoto::Engine& logic,const std::map<std::string,IniGeometryAsset>* packed,
+                         bool compute,bool observation){
  const auto usesBuffers=[](const auto& engine){return engine.hasStoreCommands||engine.hasRuntimeResources;};
- if(!usesBuffers(logic)&&!(logic.publicScope&&usesBuffers(*logic.publicScope)))return;
+ if(!observation&&!usesBuffers(logic)&&!(logic.publicScope&&usesBuffers(*logic.publicScope)))return;
  draw.validBuffer=[&device](const migoto::Ref& ref){return bool(iniBufferView(device,ref));};
  draw.allocateBuffer=[&device,&bind](uint64_t scope,const std::string& name,const migoto::Ref& source){
   return requestTemporaryBuffer(device,bind,scope,name,source);
@@ -7637,28 +7651,42 @@ void describeDrawBuffers(migoto::DrawInfo& draw,TintDevice& device,const TintCmd
   return T().recordedBufferValue(id,{ResourceKind::Constant,buffer.handle,buffer.offset,buffer.size,buffer.generation},offset);
  };
  if(!id)return;
- const auto layout=device.shaders.layouts.find(bind.sampledLayout?bind.sampledLayout:bind.layout);
+ const auto layout=device.shaders.layouts.find(compute?bind.computeRestoreLayout:(bind.sampledLayout?bind.sampledLayout:bind.layout));
  if(layout==device.shaders.layouts.end())return;
- draw.bufferAt=[id,layout=layout->second.get()](const std::string& slot)->migoto::Ref{
-  const auto stage=slot.compare(0,5,"ps-cb")==0?VK_SHADER_STAGE_FRAGMENT_BIT:
-                   slot.compare(0,5,"vs-cb")==0?VK_SHADER_STAGE_VERTEX_BIT:VkShaderStageFlagBits(0);
-  if(!stage||slot.size()<=5)return {};
+ const auto descriptor=[compute,layout=layout->second.get()](const std::string& slot,std::string_view suffix,
+                                                              ResourceKind kind)->std::optional<ms::vkcap::ResourceSlot>{
+  const auto stage=compute?(slot.compare(0,3,"cs-")==0?VK_SHADER_STAGE_COMPUTE_BIT:VkShaderStageFlagBits(0)):
+                           slot.compare(0,3,"ps-")==0?VK_SHADER_STAGE_FRAGMENT_BIT:
+                           slot.compare(0,3,"vs-")==0?VK_SHADER_STAGE_VERTEX_BIT:VkShaderStageFlagBits(0);
+  const auto prefix=3+suffix.size();
+  if(!stage||slot.size()<=prefix||slot.compare(3,suffix.size(),suffix)!=0)return {};
   unsigned ordinal=0;
   const auto end=slot.data()+slot.size();
-  const auto number=std::from_chars(slot.data()+5,end,ordinal);
+  const auto number=std::from_chars(slot.data()+prefix,end,ordinal);
   if(number.ec!=std::errc{}||number.ptr!=end)return {};
   const auto set=ordinal>=32?(ordinal-32)/tintBindings:0;
   const auto binding=ordinal>=32?(ordinal-32)%tintBindings:ordinal;
   if((ordinal>=32&&!set)||set>=layout->sets.size())return {};
   const auto& bindings=layout->sets[set]->bindings;
   const auto slotInfo=std::find_if(bindings.begin(),bindings.end(),[&](const auto& item){return item.binding==binding;});
-  if(slotInfo==bindings.end()||slotInfo->descriptorCount!=1||!(slotInfo->stageFlags&stage)||
-     (slotInfo->descriptorType!=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&slotInfo->descriptorType!=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC))return {};
-  const auto resolved=T().boundDrawDescriptor(id,{ResourceKind::Constant,unsigned(set),unsigned(binding)});
+  if(slotInfo==bindings.end()||slotInfo->descriptorCount!=1||!(slotInfo->stageFlags&stage))return {};
+  const auto type=slotInfo->descriptorType;
+  if(kind==ResourceKind::Constant&&type!=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&type!=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)return {};
+  if(kind==ResourceKind::Texture&&type!=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER&&type!=VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)return {};
+  return ms::vkcap::ResourceSlot{kind,unsigned(set),unsigned(binding)};
+ };
+ draw.bufferAt=[id,compute,descriptor](const std::string& name)->migoto::Ref{
+  const auto slot=descriptor(name,"cb",ResourceKind::Constant);
+  const auto resolved=slot?T().boundDrawDescriptor(id,*slot,compute):std::nullopt;
   if(!resolved)return {};
   auto ref=migoto::Ref::game(0);ref.hashKnown=false;ref.buffer=storeBufferRef(*resolved);
   return ref;
  };
+ if(observation){draw.sampledAt=[id,compute,descriptor](const std::string& name)->migoto::Ref{
+  const auto slot=descriptor(name,"t",ResourceKind::Texture);
+  const auto hash=slot?T().observedResource(id,compute,*slot):std::nullopt;
+  return hash?migoto::Ref::game(*hash):migoto::Ref{};
+ };}
 }
 PresentImage* presentImage(VkDevice device,TintDevice& dev,uint32_t family,const VkPresentInfoKHR& info){
  const auto swapchain=info.pSwapchains[0];
@@ -8068,6 +8096,14 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
    };
    const TintCmd outsidePass;
    describeDrawBuffers(input,dev,outsidePass,{},engine,assets.resources?&assets.resources->buffers:nullptr);
+   const auto readLocal=input.readCpuBuffer;
+   input.readCpuBuffer=[&,readLocal](const migoto::Ref& ref,uint64_t offset)->std::optional<float>{
+    if(ref.owner&&ref.owner!=engine.resourceOwner){
+     const auto buffer=foreignBuffer(ref);
+     return buffer?std::optional<float>(migoto::storedFloat(buffer->bytes,offset)):std::nullopt;
+    }
+    return readLocal?readLocal(ref,offset):std::nullopt;
+   };
    if(input.allocateBuffer){input.allocateBuffer=[&](uint64_t scope,const std::string& name,const migoto::Ref& ref){
     if(const auto* image=surface())return requestTemporaryBuffer(dev,image->state,scope,name,ref);
     return migoto::ResourceAllocation{{},"交换链渲染资源尚未就绪"};
@@ -10983,18 +11019,25 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
  }
  if(!cpuBuffers->empty()){program->cpuBuffers=std::move(cpuBuffers);}
  for(const auto& [key,section]:program->prepared->ini.sections){
-  if(!migoto::istarts(key,"ShaderOverride"))continue;
+  const bool shaderOverride=migoto::istarts(key,"ShaderOverride");
+  if(!shaderOverride&&!migoto::istarts(key,"TextureOverride"))continue;
   std::string selector;
   bool specialized=false;
+  std::optional<float> filter;
   for(const auto& line:section.lines){
    const auto name=migoto::lower(line.key);
    if(name=="match_vulkan"){selector=migoto::lower(line.val);}
-   else if(name=="filter_index"||migoto::startsWith(name,"match_")){specialized=true;}
+   else if(name=="filter_index"&&shaderOverride){
+    float value;size_t used=0;
+    const auto number=migoto::trim(line.val);
+    if(migoto::parseFloatToken(number,value,used)&&used==number.size()&&std::isfinite(value)){filter=value;}
+   }else if(migoto::startsWith(name,"match_")&&name!="match_priority"){specialized=true;}
   }
   if(selector.empty()||specialized)continue;
   auto terms=vkcap::resourceMatches(selector);
   const auto* commands=program->prepared->listSection(key,"");
-  if(!terms||!commands||!migoto::observationCommands(*commands))continue;
+  const bool observe=commands&&migoto::observationCommands(*commands);
+  if(!terms||(!observe&&!filter))continue;
   const auto shader=std::find_if(terms->begin(),terms->end(),[](const auto& term){
    return term.slot.kind==ResourceKind::Shader;
   });
@@ -11007,8 +11050,8 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   unsigned stage=0;
   while((1u<<stage)!=shader->slot.binding)++stage;
   program->observerStages[compute]|=shader->slot.binding;
-  program->observers[stage][shader->hash].push_back({section.name,std::move(*terms)});
-  program->observedSections.insert(key);
+  program->observers[stage][shader->hash].push_back({section.name,std::move(*terms),filter,observe});
+  if(observe){program->observedSections.insert(key);}
  }
  try{T().rememberLogic(program->persistFile,{"",ms::readLogicPersist(program->persistFile,"")},false);}catch(const std::exception&){}
  cachedKey=key;cached=program;

@@ -152,6 +152,7 @@ struct DrawInfo {
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
  std::function<std::optional<float>(const Ref&,uint64_t)> readCpuBuffer{};
  std::function<Ref(const std::string&)> bufferAt{};
+ std::function<Ref(const std::string&)> sampledAt{};
  std::function<ResourceAllocation(const Ref&)> resolveBuffer{};
  std::function<ResourceAllocation(uint64_t,const std::string&,const Ref&)> allocateBuffer{};
  std::function<ResourceAllocation(uint64_t,const std::string&,const BufferDeclaration&)> declaredBuffer{};
@@ -821,7 +822,11 @@ inline Ref resolveResource(RunState& s,const std::string& source){
   const auto it=s.bindings->find(slot);
   if(it!=s.bindings->end())return it->second;
   if(s.draw&&s.draw->attachmentAt&&outputSlot(slot))return s.draw->attachmentAt(slot);
-  if(s.draw&&s.draw->bufferAt)return s.draw->bufferAt(slot);
+  if(s.draw&&s.draw->bufferAt){
+   auto ref=s.draw->bufferAt(slot);
+   if(ref.kind!=Ref::None)return ref;
+  }
+  if(s.draw&&s.draw->sampledAt)return s.draw->sampledAt(slot);
   return {};
  }
  auto& refs=s.e.resourceBindings(source);
@@ -870,7 +875,9 @@ struct Store:Command {
     value=decoded;
    }else{
     const auto& source=std::get<Ref>(contents);
-    if(source.kind==Ref::Mod){value=s.e.readPackedBuffer(source.resource,offset);}
+    if(source.kind==Ref::Mod&&(!source.owner||source.owner==s.e.resourceOwner)){
+     value=s.e.readPackedBuffer(source.resource,offset);
+    }
     if(!value&&s.draw&&s.draw->readCpuBuffer){value=s.draw->readCpuBuffer(source,offset);}
    }
   }
@@ -1087,6 +1094,8 @@ inline bool observationCommands(const ListSection& section){
    case Kind::Assign:
     if(static_cast<const Assign&>(*command).param)return false;
     break;
+   case Kind::Store:
+    break;
    case Kind::If:{
     const auto& branch=static_cast<const If&>(*command);
     if(!self(self,branch.truePre)||!self(self,branch.falsePre)||
@@ -1146,7 +1155,7 @@ inline float RunState::slotFilter(const std::string& slot){
  Ref resolved;
  const auto bound=bindings->find(slot);
  const bool output=outputSlot(slot)||backBufferSlot(slot);
- if(output||(bound==bindings->end()&&(named||(draw&&draw->bufferAt)))){resolved=resolveResource(*this,slot);}
+ if(output||(bound==bindings->end()&&(named||(draw&&(draw->bufferAt||draw->sampledAt))))){resolved=resolveResource(*this,slot);}
  const auto& ref=output||bound==bindings->end()?resolved:bound->second;
  if(named?emptyResource(e,ref):ref.kind==Ref::Null)return -0.0f;
  if(ref.kind==Ref::None){
