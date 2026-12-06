@@ -139,11 +139,28 @@ struct ResourceSlot {
 };
 struct ResourceMatch {ResourceSlot slot;uint32_t hash;};
 struct IndexIdentity {uint32_t hash,first,total;};
+struct NativeIndirectDraw {
+ enum Entry {None,Indirect,Count,CountKHR} entry=None;
+ uint64_t arguments=0,offset=0,countBuffer=0,countOffset=0;
+ uint32_t drawCount=0,stride=0;
+};
+struct NativeMultiDraw {
+ // Driver consumes these arrays during the hooked call. A replay never outlives that call.
+ const void* ranges=nullptr;
+ const int32_t* vertexOffset=nullptr;
+ uint32_t drawCount=0,stride=0;
+ bool active=false;
+};
 struct RenderDraw {
  bool indexed=false;
  uint32_t count=0,instances=0,first=0,firstInstance=0;
  int32_t baseVertex=0;
  std::vector<IndexIdentity> indices{};
+ NativeIndirectDraw indirect{};
+ NativeMultiDraw multi{};
+ bool indirectCall()const{return indirect.entry!=NativeIndirectDraw::None;}
+ bool opaque()const{return indirectCall()||multi.active;}
+ bool hasWork()const{return indirectCall()?indirect.drawCount!=0:instances&&(multi.active?multi.drawCount:count);}
 };
 struct ResourceRule {IniSkinRule draw;std::vector<ResourceMatch> all;};
 enum UiTexture : unsigned {AvatarTexture=1,NamecardTexture=2,LoadingTexture=4};
@@ -164,7 +181,12 @@ struct Registration {
 };
 struct ResourceSample {ResourceMatch identity;bool compute=false;uint64_t pass=0;uint32_t first=0,count=0;};
 struct ResourceBinding {ResourceKind kind;uint64_t handle=0,offset=0,size=~0ull,generation=0;};
-struct SampledShape {uint32_t width,height,layers,mips;uint64_t generation;};
+struct SampledShape {
+ uint32_t width,height,layers,mips;uint64_t generation;
+ uint32_t dimensions=2,depth=1,samples=0,format=0,usage=0;
+ bool texture2DView=true;
+};
+struct BufferShape {uint64_t bytes;uint32_t usage;};
 struct SkinInputIdentity {
  uint64_t generation=0,revision=0,bytes=0;
  std::optional<uint32_t> hash;
@@ -378,8 +400,9 @@ private:
  struct Mapping {const uint8_t* base=nullptr;uint64_t offset=0,size=0,version=0;};
  struct IndexBinding {uint64_t buffer,generation,offset;uint32_t width;};
  struct Image {unsigned width,height,mips,layers,blockWidth,blockHeight,blockBytes,format;uint64_t generation;
-  std::map<std::pair<unsigned,unsigned>,uint32_t> hashes{};uint64_t readVersion=0;};
- struct View {uint64_t image,generation,id;unsigned mip,layer;};
+  std::map<std::pair<unsigned,unsigned>,uint32_t> hashes{};uint64_t readVersion=0;
+  unsigned dimensions=2,depth=1,samples=0,usage=0;};
+ struct View {uint64_t image,generation,id;unsigned mip,layer;bool texture2D=true;};
  struct Pipeline {uint64_t layout=0;std::map<unsigned,uint32_t> stages;uint64_t readVersion=0;};
  using DescriptorKey=std::pair<unsigned,unsigned>;
  struct DescriptorLayout {std::vector<DescriptorKey> dynamic;std::map<unsigned,unsigned> counts;};
@@ -548,7 +571,7 @@ private:
   const auto view=views.find(handle);if(view==views.end()||view->second.id!=generation)return {};
   const auto& v=view->second;const auto image=images.find(v.image);
   if(image==images.end()||image->second.generation!=v.generation)return {};
-  return imageHash(command,v.image,image->second,v.mip,v.layer);
+  return v.texture2D&&image->second.blockBytes?imageHash(command,v.image,image->second,v.mip,v.layer):std::nullopt;
  }
  std::optional<ResourceBinding> descriptorResource(const Bindings& bound,const ResourceSlot& slot)const{
   auto p=pipelines.find(bound.pipeline);if(p==pipelines.end()||p->second.layout!=bound.layout)return {};
@@ -692,8 +715,8 @@ public:
   std::pair<Profiles,Profiles> result;
   result.first.swap(skinIndexUploads);result.second.swap(renderIndexUploads);return result;
  }
- std::optional<uint32_t> boundResource(uintptr_t command,const ResourceSlot& slot){
-  std::lock_guard<std::mutex> lock(m);return resourceHash(command,false,slot);
+ std::optional<uint32_t> boundResource(uintptr_t command,const ResourceSlot& slot,bool useMapped=true){
+  std::lock_guard<std::mutex> lock(m);return resourceHash(command,false,slot,useMapped);
  }
  std::array<std::optional<uint32_t>,6> observationShaders(uintptr_t command,bool compute,uint32_t mask){
   std::lock_guard<std::mutex> lock(m);
@@ -735,7 +758,8 @@ public:
   const auto image=images.find(bound->second.image);
   if(image==images.end()||image->second.generation!=bound->second.generation)return {};
   const auto& source=image->second;
-  return SampledShape{source.width,source.height,source.layers,source.mips,bound->second.id};
+  return SampledShape{source.width,source.height,source.layers,source.mips,bound->second.id,
+                      source.dimensions,source.depth,source.samples,source.format,source.usage,bound->second.texture2D};
  }
  std::optional<ResourceBinding> boundDrawVertex(uintptr_t command,unsigned slot){
   std::lock_guard<std::mutex> lock(m);
@@ -764,6 +788,13 @@ public:
      (ordinary&&(!buffer->second.bound||!buffer->second.ordinary))||
      view.offset>=buffer->second.size||!view.size||view.size>buffer->second.size-view.offset)return {};
   return buffer->second.usage;
+ }
+ std::optional<BufferShape> bufferShape(const ResourceBinding& view){
+  std::lock_guard<std::mutex> lock(m);
+  const auto buffer=buffers.find(view.handle);
+  if(buffer==buffers.end()||buffer->second.generation!=view.generation||!buffer->second.ordinary||
+     !buffer->second.bound||!view.size||view.offset>=buffer->second.size||view.size>buffer->second.size-view.offset)return {};
+  return BufferShape{buffer->second.size,buffer->second.usage};
  }
  bool bufferInDraw(uintptr_t command,const ResourceBinding& view){
   std::lock_guard<std::mutex> lock(m);
@@ -883,7 +914,7 @@ public:
     if(!draw.indexed)return false;
     if(std::any_of(draw.indices.begin(),draw.indices.end(),[&](const auto& index){return index.hash==term.hash;}))continue;
    }
-   if(resourceHash(command,false,term.slot)!=term.hash)return false;
+   if(resourceHash(command,false,term.slot,!draw.opaque())!=term.hash)return false;
   }
   return true;
  }
@@ -1270,12 +1301,16 @@ public:
   }
   saveWrite(command,write);
  }
- void imageCreated(uint64_t handle,unsigned width,unsigned height,unsigned mips,unsigned layers,unsigned bw,unsigned bh,unsigned bytes,unsigned format=0){
-  std::lock_guard<std::mutex> l(m);images.insert_or_assign(handle,Image{width,height,mips,layers,bw,bh,bytes,format,++bufferGeneration,{},++resourceVersion});}
+ void imageCreated(uint64_t handle,unsigned width,unsigned height,unsigned mips,unsigned layers,unsigned bw,unsigned bh,unsigned bytes,
+                   unsigned format=0,unsigned dimensions=2,unsigned depth=1,unsigned samples=0,unsigned usage=0){
+  std::lock_guard<std::mutex> l(m);
+  images.insert_or_assign(handle,Image{width,height,mips,layers,bw,bh,bytes,format,++bufferGeneration,{},++resourceVersion,
+                                      dimensions,depth,samples,usage});
+ }
  void imageDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);if(images.erase(handle)){++resourceVersion;}}
- void imageView(uint64_t handle,uint64_t image,unsigned mip,unsigned layer){std::lock_guard<std::mutex> l(m);views.erase(handle);
+ void imageView(uint64_t handle,uint64_t image,unsigned mip,unsigned layer,bool texture2D=true){std::lock_guard<std::mutex> l(m);views.erase(handle);
   ++resourceVersion;
-  auto i=images.find(image);if(i!=images.end()&&mip<i->second.mips&&layer<i->second.layers)views.emplace(handle,View{image,i->second.generation,++bufferGeneration,mip,layer});}
+  auto i=images.find(image);if(i!=images.end()&&mip<i->second.mips&&layer<i->second.layers)views.emplace(handle,View{image,i->second.generation,++bufferGeneration,mip,layer,texture2D});}
  void viewDestroyed(uint64_t handle){std::lock_guard<std::mutex> l(m);if(views.erase(handle)){++resourceVersion;}}
  void imageChanged(uintptr_t command,uint64_t dst,unsigned mip,unsigned levels,unsigned layer,unsigned layers){
   if(!gpuEnabled())return;

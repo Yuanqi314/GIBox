@@ -670,6 +670,34 @@ static void indirectRecordingTrial(){
  assert(dispatch.indirect);
  recordComputeDispatch(cmd,dispatch,{});
  assert(compute==1&&indirectBarriers==1);
+ static unsigned batches=0;
+ const auto oldCount=gpuCmdDrawIndexedIndirectCountKHR.exchange(+[](VkCommandBuffer c,VkBuffer b,VkDeviceSize offset,
+                                      VkBuffer count,VkDeviceSize countOffset,uint32_t maximum,uint32_t stride){
+  assert(c==fake<VkCommandBuffer>(6912)&&b==fake<VkBuffer>(6911)&&count==fake<VkBuffer>(6913));
+  assert(offset==0x100000004ull&&countOffset==12&&maximum==7&&stride==24);++batches;
+ });
+ ms::vkcap::RenderDraw native{true};
+ native.indirect={NativeIndirectDraw::CountKHR,gpuHandle(buffer),0x100000004ull,6913,12,7,24};
+ call.fromCaller=true;
+ const auto replay=replayDraw(call,native);
+ assert(replay&&replay->opaque()&&replay->hasWork()&&!withinCallerGeometry(*replay,native));
+ recordRenderDraw(cmd,*replay);
+ assert(batches==1);
+ gpuCmdDrawIndexedIndirectCountKHR=oldCount;
+ static unsigned multiCalls=0;
+ const auto oldMulti=gpuCmdDrawMultiIndexedEXT.exchange(+[](VkCommandBuffer c,uint32_t count,const VkMultiDrawIndexedInfoEXT* ranges,
+                                                           uint32_t instances,uint32_t firstInstance,uint32_t stride,const int32_t* base){
+  assert(c==fake<VkCommandBuffer>(6912)&&count==2&&ranges[0].firstIndex==9&&ranges[1].indexCount==6);
+  assert(instances==4&&firstInstance==2&&stride==sizeof(*ranges)&&base&&*base==-7);++multiCalls;
+ });
+ const VkMultiDrawIndexedInfoEXT ranges[]={{9,3,0},{15,6,0}};
+ const int32_t base=-7;
+ ms::vkcap::RenderDraw multi{true,0,4,0,2};multi.multi={ranges,&base,2,sizeof(*ranges),true};
+ const auto multiReplay=replayDraw(call,multi);
+ assert(multiReplay&&multiReplay->hasWork()&&multiReplay->opaque()&&!multiReplay->indirectCall());
+ recordRenderDraw(cmd,*multiReplay);
+ assert(multiCalls==1);
+ gpuCmdDrawMultiIndexedEXT=oldMulti;
  gpuCmdDrawIndexedIndirect=oldIndexed;gpuCmdDispatchIndirect=oldDispatch;upCmdPipelineBarrier=oldBarriers;
  gpuCmdEndRenderPass=oldEnd;gpuCmdBeginRenderPass=oldBegin;tintCmdBindPipeline=oldPipeline;
 }
@@ -2072,6 +2100,30 @@ static void publicObservationTrial(){
  assert(dev.publicLogic->global("$region","Observations")->value==0.f);
  {PublicPass pass(command,false);pass.draw({true,6,1,3,0,0,{{0x123456,3,9}}});}
  assert(dev.publicLogic->global("$region","Observations")->value==2.f);
+ publicObservers.reset();
+ auto savedPrograms=std::move(texturePrograms);
+ TextureProgram local;
+ local.original.emplace();
+ local.original->files.push_back({"","[ShaderOverrideLocal]\n"+cs+
+  "if draw_type == 9 && indirect_offset == 16\n handling = skip\n draw = from_caller\nendif\npost draw = from_caller\n"});
+ TextureRoute route;route.terms=*ms::vkcap::resourceMatches(std::string("cs:")+hash);
+ local.original->shaders.emplace_back("ShaderOverrideLocal",std::move(route));
+ texturePrograms.push_back(std::move(local));indexTextureHashes();
+ tintState().commands.at(command).second.compute=compute;
+ static unsigned nativeDispatches=0,nativeBarriers=0;
+ const auto originalIndirect=gpuCmdDispatchIndirect.exchange(+[](VkCommandBuffer cmd,VkBuffer buffer,VkDeviceSize offset){
+  assert(cmd==fake<VkCommandBuffer>(9712)&&buffer==fake<VkBuffer>(9717)&&offset==16);
+  ++nativeDispatches;
+ });
+ const auto originalBarrier=upCmdPipelineBarrier.exchange(+[](VkCommandBuffer,VkPipelineStageFlags source,VkPipelineStageFlags target,
+  VkDependencyFlags,uint32_t count,const VkMemoryBarrier* barriers,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){
+  assert(count==1&&(source&VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)&&(target&VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT));
+  assert(barriers[0].dstAccessMask&VK_ACCESS_INDIRECT_COMMAND_READ_BIT);++nativeBarriers;
+ });
+ resourceOnCmdDispatchIndirect(command,fake<VkBuffer>(9717),16);
+ assert(nativeDispatches==2&&nativeBarriers==1);
+ upCmdPipelineBarrier=originalBarrier;gpuCmdDispatchIndirect=originalIndirect;
+ texturePrograms=std::move(savedPrograms);indexTextureHashes();
  publicObservers=old;
  gpuCmdDraw=oldDraw;upCmdDispatch=oldDispatch;
  tracker.renderTextures=oldRender;tracker.skinnedModel=oldSkin;

@@ -1496,6 +1496,34 @@ ps-t[5:6] = ref PoolItems[0:1]
  CHECK(fetched.bindings.at("ps-t6")==Ref::game(11));
 }
 
+static void nativeComputeReplay(){
+ Engine e;
+ e.load({{"",R"ini(
+[ShaderOverrideCompute]
+hash = 12345678
+if draw_type == 9 && indirect_offset == 16
+    handling = skip
+    draw = from_caller
+    draw = from_caller
+endif
+post draw = from_caller
+[ShaderOverrideUnsafe]
+hash = 87654321
+cs-u0 = null
+draw = from_caller
+)ini"}},true);
+ e.start();
+ const auto& compute=*e.listSection("ShaderOverrideCompute","");
+ CHECK(!observationCommands(compute)&&observationCommands(compute,true));
+ DrawInfo call;call.live=true;call.call={{"draw_type",9},{"indirect_offset",16}};
+ Engine::CallerReplay replay;
+ CHECK(e.observe("ShaderOverrideCompute",call,false,&replay).empty());
+ CHECK(replay.skip&&replay.count==2);
+ CHECK(e.observe("ShaderOverrideCompute",call,true,&replay).empty());
+ CHECK(!replay.skip&&replay.count==1);
+ CHECK(!e.observe("ShaderOverrideUnsafe",call,false,&replay).empty());
+}
+
 static void indirectCommands(){
  Engine e;
  e.load({{"",R"ini(
@@ -1553,6 +1581,21 @@ match_type = Texture2D
 match_width = 128
 match_format = R8_TYPELESS
 $order = 99
+[TextureOverrideFormat]
+match_type = D3D11_RESOURCE_DIMENSION_TEXTURE2D
+match_format = DXGI_FORMAT_R8G8B8A8_UNORM
+match_width = >= 128
+match_height = width / 2
+match_msaa = 4
+match_bind_flags = +shader_resource -render_target
+match_priority = -6
+$order = $order * 10 + 3
+[TextureOverrideBuffer]
+match_type = buffer
+match_byte_width = 64
+match_bind_flags = 0x2 / 0x3
+match_first_index = >= 3
+$order = $order * 10 + 4
 )ini"}},true);
  e.start();
  auto draw=drawOf({{"ps-t0",Ref::game(0x11111111)}},{"ps-t0"});draw.live=true;
@@ -1562,6 +1605,16 @@ $order = 99
  e.draw(draw);CHECK_EQ(var(e,"$order"),121.f);
  draw.sampledShapes["ps-t0"].mips=3;draw.bindings.at("ps-t0").hashKnown=false;
  e.draw(draw);CHECK_EQ(var(e,"$order"),1212.f);
+ draw.sampledShapes["ps-t0"]={128,64,1,3,2,1,4,28,0x08,0x68};
+ e.global("$order","")->value=0;
+ e.draw(draw);CHECK_EQ(var(e,"$order"),32.f);
+ draw.sampledShapes["ps-t0"].bindFlags=0x28;
+ e.draw(draw);CHECK_EQ(var(e,"$order"),322.f);
+ auto indexed=drawOf({{"ib",Ref::game(0)}},{"ib"});indexed.live=true;indexed.bindings["ib"].hashKnown=false;
+ indexed.bufferShapes["ib"]={64,0,2,7};indexed.call["first_index"]=3;
+ e.draw(indexed);CHECK_EQ(var(e,"$order"),3224.f);
+ indexed.call.erase("first_index");
+ e.draw(indexed);CHECK_EQ(var(e,"$order"),3224.f);
 }
 
 static void explicitPointerRegions(){
@@ -1591,6 +1644,7 @@ int main(){
  namedPresets();
  resourcePools();
  poolAliasesAndRanges();
+ nativeComputeReplay();
  indirectCommands();
  sampledDescriptionRules();
  explicitPointerRegions();

@@ -68,12 +68,14 @@ inline const std::vector<std::pair<std::vector<OpName>,bool>>& binaryPasses(){st
 inline const std::vector<const char*>& operatorTokens(){static const std::vector<const char*> v={"===","!==","<<",">>","==","!=","//","<=",">=","&&","||","**",
  "(",")","!","~","&","|","^","*","/","%","+","-","<",">"};return v;}
 
-enum class ResourceProperty {Width,Height,Array,Mips,Size,Offset,Stride,Filter,Index,Identity,Variable};
+enum class ResourceProperty {Width,Height,Depth,Array,Mips,Format,Size,Offset,Stride,Filter,Index,Identity,Variable};
 inline std::optional<ResourceProperty> resourceMember(const std::string& member){
  if(member=="width")return ResourceProperty::Width;
  if(member=="height")return ResourceProperty::Height;
+ if(member=="depth")return ResourceProperty::Depth;
  if(member=="array")return ResourceProperty::Array;
  if(member=="mips")return ResourceProperty::Mips;
+ if(member=="format")return ResourceProperty::Format;
  if(member=="size")return ResourceProperty::Size;
  if(member=="offset")return ResourceProperty::Offset;
  if(member=="stride")return ResourceProperty::Stride;

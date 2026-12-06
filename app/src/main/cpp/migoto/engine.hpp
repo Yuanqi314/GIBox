@@ -46,7 +46,11 @@ struct AttachmentRef {
  explicit operator bool()const{return view&&generation;}
  bool operator==(const AttachmentRef& other)const{return view==other.view&&generation==other.generation;}
 };
-struct ImageDimensions {uint32_t width,height,layers,mips;};
+struct ImageDimensions {
+ uint32_t width=0,height=0,layers=0,mips=0;
+ uint32_t dimensions=2,depth=1,samples=0,format=0,bindFlags=0,knownBindFlags=0;
+};
+struct BufferDescription {uint64_t bytes=0;uint32_t stride=0,bindFlags=0,knownBindFlags=0;};
 struct BufferRef {
  uint64_t handle=0,generation=0,offset=0,size=0;
  uint32_t stride=0; // Only set for managed raw or structured Buffer storage.
@@ -183,6 +187,8 @@ struct DrawInfo {
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
  std::map<std::string,ImageDimensions> sampledShapes{};
+ std::map<std::string,BufferDescription> bufferShapes{};
+ std::function<std::optional<ImageDimensions>(const Ref&)> describeSampled{};
  std::function<std::optional<float>(const Ref&,uint64_t)> readCpuBuffer{};
  std::function<Ref(const std::string&)> bufferAt{};
  std::function<Ref(const std::string&)> sampledAt{};
@@ -352,7 +358,7 @@ struct DrawUndo {
 };
 struct RunState;
 // kind: what a command is, for the parser's endif and the import scan (no RTTI: the Android build may not have it).
-enum class Kind {Other,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Clear,Preset,Unported};
+enum class Kind {Other,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Clear,Preset,Skip,Unported};
 struct Command {std::string line;virtual ~Command()=default;virtual void run(RunState&)=0;virtual Kind kind()const{return Kind::Other;}};
 using CommandPtr=std::shared_ptr<Command>;
 struct CommandList {std::vector<CommandPtr> commands;bool post=false;std::string section,unavailable{};bool captureTexFxDraw=false;};
@@ -362,17 +368,105 @@ struct ListSection {std::string name,ns;CommandList pre,post;std::deque<Var> loc
 
 struct FuzzyNumber {enum Op {Any,Eq,Ne,Lt,Le,Gt,Ge} op=Any;uint32_t value=0;
  bool matches(uint32_t v)const{switch(op){case Any:return true;case Eq:return v==value;case Ne:return v!=value;case Lt:return v<value;case Le:return v<=value;case Gt:return v>value;case Ge:return v>=value;}return false;}};
-inline std::optional<FuzzyNumber> fuzzyNumber(std::string text){
+inline FuzzyNumber::Op fuzzyOperator(std::string& text){
  const std::pair<std::string_view,FuzzyNumber::Op> operators[]={
   {"<=",FuzzyNumber::Le},{">=",FuzzyNumber::Ge},{"==",FuzzyNumber::Eq},{"!=",FuzzyNumber::Ne},
   {"=",FuzzyNumber::Eq},{"!",FuzzyNumber::Ne},{"<",FuzzyNumber::Lt},{">",FuzzyNumber::Gt}};
- FuzzyNumber number;number.op=FuzzyNumber::Eq;
- for(const auto& [token,op]:operators)if(text.compare(0,token.size(),token)==0){number.op=op;text=trim(text.substr(token.size()));break;}
- const auto parsed=std::from_chars(text.data(),text.data()+text.size(),number.value);
- return parsed.ec==std::errc{}&&parsed.ptr==text.data()+text.size()?std::optional(number):std::nullopt;
+ for(const auto& [token,op]:operators)if(text.compare(0,token.size(),token)==0){text=trim(text.substr(token.size()));return op;}
+ return FuzzyNumber::Eq;
 }
+inline std::optional<uint32_t> descriptorNumber(std::string_view text,int base=10){
+ uint32_t value=0;
+ const auto parsed=std::from_chars(text.data(),text.data()+text.size(),value,base);
+ return parsed.ec==std::errc{}&&parsed.ptr==text.data()+text.size()?std::optional(value):std::nullopt;
+}
+inline std::optional<FuzzyNumber> fuzzyNumber(std::string text){
+ const auto op=fuzzyOperator(text);
+ const auto number=descriptorNumber(text);
+ return number?std::optional(FuzzyNumber{op,*number}):std::nullopt;
+}
+enum DescriptionField {DescWidth,DescHeight,DescDepth,DescLayers,DescMips,DescSamples,DescBytes,DescStride,DescTotal};
+using DescriptionValues=std::array<uint64_t,DescTotal>;
+struct DescriptionPredicate {
+ FuzzyNumber cmp;
+ int first=-1,second=-1;
+ uint32_t numerator=1,denominator=1;
+ bool matches(uint64_t lhs,const DescriptionValues& desc)const{
+  if(!lhs||lhs>UINT32_MAX)return false;
+  if(first<0)return cmp.matches(uint32_t(lhs));
+  auto rhs=desc[first];
+  const auto scale=second<0?1:desc[second];
+  if(!rhs||!scale||scale>UINT32_MAX||rhs>UINT32_MAX/scale)return false;
+  rhs*=scale;
+  if(numerator&&rhs>UINT32_MAX/numerator)return false;
+  return FuzzyNumber{cmp.op,uint32_t(rhs*numerator/denominator)}.matches(uint32_t(lhs));
+ }
+};
+inline std::optional<DescriptionPredicate> descriptionPredicate(std::string text){
+ if(const auto literal=fuzzyNumber(text)){return DescriptionPredicate{*literal};}
+ DescriptionPredicate out;out.cmp.op=fuzzyOperator(text);
+ const auto term=[&](std::string_view operators){
+  const auto end=text.find_first_of(operators);
+  auto token=trim(text.substr(0,end));text=end==text.npos?std::string{}:text.substr(end);
+  return token;
+ };
+ const auto field=[](const std::string& name){
+  if(name=="width")return int(DescWidth);
+  if(name=="height")return int(DescHeight);
+  if(name=="depth")return int(DescDepth);
+  if(name=="array")return int(DescLayers);
+  return -1;
+ };
+ out.first=field(term("*/"));
+ if(out.first<0)return {};
+ if(!text.empty()&&text.front()=='*'){
+  text.erase(0,1);const auto rhs=term("*/");
+  if(const auto number=descriptorNumber(rhs)){out.numerator=*number;}
+  else{
+   out.second=field(rhs);
+   if(out.second<0)return {};
+   if(!text.empty()&&text.front()=='*'){
+    text.erase(0,1);const auto number=descriptorNumber(term("/"));
+    if(!number)return {};
+    out.numerator=*number;
+   }
+  }
+ }
+ if(!text.empty()&&text.front()=='/'){
+  const auto number=descriptorNumber(trim(text.substr(1)));
+  if(!number||!*number)return {};
+  out.denominator=*number;text.clear();
+ }
+ return text.empty()?std::optional(out):std::nullopt;
+}
+inline std::optional<uint32_t> resourceFormat(std::string_view name){
+ constexpr std::pair<uint32_t,std::string_view> formats[]={
+  {2,"r32g32b32a32_float"},{10,"r16g16b16a16_float"},{11,"r16g16b16a16_unorm"},{16,"r32g32_float"},
+  {24,"r10g10b10a2_unorm"},{26,"r11g11b10_float"},{28,"r8g8b8a8_unorm"},{29,"r8g8b8a8_unorm_srgb"},
+  {31,"r8g8b8a8_snorm"},{34,"r16g16_float"},{35,"r16g16_unorm"},{40,"d32_float"},{41,"r32_float"},
+  {45,"d24_unorm_s8_uint"},{49,"r8g8_unorm"},{51,"r8g8_snorm"},{54,"r16_float"},{55,"d16_unorm"},
+  {56,"r16_unorm"},{61,"r8_unorm"},{63,"r8_snorm"},{71,"bc1_unorm"},{72,"bc1_unorm_srgb"},
+  {74,"bc2_unorm"},{75,"bc2_unorm_srgb"},{77,"bc3_unorm"},{78,"bc3_unorm_srgb"},
+  {80,"bc4_unorm"},{81,"bc4_snorm"},{83,"bc5_unorm"},{84,"bc5_snorm"},{87,"b8g8r8a8_unorm"},
+  {91,"b8g8r8a8_unorm_srgb"},{95,"bc6h_uf16"},{96,"bc6h_sf16"},{98,"bc7_unorm"},{99,"bc7_unorm_srgb"}
+ };
+ if(name.substr(0,12)=="dxgi_format_"){name.remove_prefix(12);}
+ const auto number=descriptorNumber(name);
+ for(const auto& [code,text]:formats){if(number==code||text==name)return code;}
+ return {};
+}
+struct DescriptionMatch {
+ unsigned dimensions=0;
+ uint32_t format=0,bindFlags=0,bindMask=0;
+ std::array<std::optional<DescriptionPredicate>,DescTotal> fields{};
+ bool matches(const DescriptionValues& desc,uint32_t flags,uint32_t known)const{
+  if((bindMask&known)!=bindMask||(flags&bindMask)!=bindFlags)return false;
+  for(unsigned i=0;i<fields.size();++i){if(fields[i]&&!fields[i]->matches(desc[i],desc))return false;}
+  return true;
+ }
+};
 struct TextureOverride {ListSection* list=nullptr;std::string name;uint32_t hash=0;int priority=0;float filterIndex=FLT_MAX;bool drawMatch=false;std::map<std::string,FuzzyNumber> match;std::string vulkanMatch;
- std::array<FuzzyNumber,3> shape{};  // height, array layers and mip levels, indexed by exact width
+ DescriptionMatch description;
 };
 
 struct Transition {float start=0,target=0;double activation=0;int time=-1;bool cosine=false;};
@@ -434,6 +528,7 @@ public:
  std::shared_ptr<const CpuBuffers> cpuBuffers;
  std::map<uint32_t,std::vector<TextureOverride>> overrides;    // sorted by (match_priority, section name)
  std::map<uint32_t,std::vector<TextureOverride>> sampledOverrides;
+ std::map<uint32_t,std::vector<TextureOverride>> formatOverrides,bufferOverrides;
  std::vector<KeySection> keys;
  std::map<std::string,FramePreset> framePresets;
  Buttons lastPhysical;
@@ -598,16 +693,31 @@ public:
   }
   if(aliases!=d->vulkanSlotMatches.end()){std::sort(out.begin(),out.end(),ordered);}
   // At draw time XXMI runs hash matches first, followed by description matches.
-  if(ref.kind==Ref::Game&&!sampledOverrides.empty()){
+  if(ref.kind==Ref::Game){
+   const auto first=out.size();
+   const auto appendDescription=[&](const auto& source,uint32_t anchor,const DescriptionValues& desc,
+                                    unsigned dimensions,uint32_t format,uint32_t flags,uint32_t known){
+    if(auto rows=source.find(anchor);rows!=source.end())for(const auto& rule:rows->second){
+     const auto& match=rule.description;
+     if((match.dimensions==dimensions||(match.dimensions==4&&dimensions))&&(!match.format||match.format==format)&&
+        match.matches(desc,flags,known)&&matchesDraw(rule,d)){out.push_back(&rule);}
+    }
+   };
    const auto desc=d->sampledShapes.find(slot);
    if(desc!=d->sampledShapes.end()){
     const auto& shape=desc->second;
-    if(const auto rows=sampledOverrides.find(shape.width);rows!=sampledOverrides.end())for(const auto& rule:rows->second){
-     if(rule.shape[0].matches(shape.height)&&rule.shape[1].matches(shape.layers)&&rule.shape[2].matches(shape.mips)&&matchesDraw(rule,d)){
-      out.push_back(&rule);
-     }
+    const DescriptionValues values{shape.width,shape.dimensions>=2?shape.height:0,shape.dimensions==3?shape.depth:0,
+                                   shape.dimensions<3?shape.layers:0,shape.mips,shape.dimensions==2?shape.samples:0,0,0};
+    appendDescription(sampledOverrides,shape.width,values,shape.dimensions,shape.format,shape.bindFlags,shape.knownBindFlags);
+    appendDescription(formatOverrides,shape.format,values,shape.dimensions,shape.format,shape.bindFlags,shape.knownBindFlags);
+   }else if(const auto buffer=d->bufferShapes.find(slot);buffer!=d->bufferShapes.end()){
+    const auto& shape=buffer->second;
+    if(shape.bytes<=UINT32_MAX){
+     const DescriptionValues values{0,0,0,0,0,0,shape.bytes,shape.stride};
+     appendDescription(bufferOverrides,uint32_t(shape.bytes),values,0,0,shape.bindFlags,shape.knownBindFlags);
     }
    }
+   if(out.size()>first+1){std::sort(out.begin()+first,out.end(),ordered);}
   }
   return out;
  }
@@ -667,7 +777,8 @@ public:
  void advanceFrame();
  void finishFrame();
  DrawResult draw(const DrawInfo& d,DrawUndo* undo=nullptr);
- std::string observe(const std::string& name,const DrawInfo& info,bool post);
+ struct CallerReplay {size_t count=0;bool skip=false;};
+ std::string observe(const std::string& name,const DrawInfo& info,bool post,CallerReplay* replay=nullptr);
  void keyDown(const std::string& section){queue(section,Input::Down);}
  void keyUp(const std::string& section){queue(section,Input::Up);}
  void keyBack(const std::string& section){queue(section,Input::Back);}
@@ -881,7 +992,7 @@ struct MaterialCall:Command {
   }
  }
 };
-struct Skip:Command {std::string where;void run(RunState& s)override{s.e.note(Event::Skip,where,"handling = skip");if(s.result)s.result->skip=true;}};
+struct Skip:Command {Kind kind()const override{return Kind::Skip;}std::string where;void run(RunState& s)override{s.e.note(Event::Skip,where,"handling = skip");if(s.result)s.result->skip=true;}};
 struct Abort:Command {std::string where;void run(RunState& s)override{s.e.note(Event::Abort,where,"handling = abort");s.aborted=true;}};
 struct CheckOverride:Command {std::string slot,where;bool together=false;void run(RunState& s)override{s.e.checkSlot(s,slot,together,where);}};
 inline bool customShaderSection(const std::string& name){
@@ -1498,7 +1609,7 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
   s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
 
 // Observation rules can publish state independently of a MOD draw. GPU commands still need a draw plan.
-inline bool observationCommands(const ListSection& section){
+inline bool observationCommands(const ListSection& section,bool nativeCompute=false){
  std::set<const CommandList*> visiting;
  std::set<const CommandList*> accepted;
  const auto allowed=[&](const auto& self,const CommandList& list)->bool{
@@ -1510,6 +1621,12 @@ inline bool observationCommands(const ListSection& section){
     break;
    case Kind::Store:
    case Kind::Preset:
+    break;
+   case Kind::Skip:
+    if(!nativeCompute)return false;
+    break;
+   case Kind::Draw:
+    if(!nativeCompute||!static_cast<const DrawCmd&>(*command).fromCaller)return false;
     break;
    case Kind::If:{
     const auto& branch=static_cast<const If&>(*command);
@@ -1590,6 +1707,30 @@ inline float RunState::slotFilter(const std::string& slot){
 inline float RunState::resourceProperty(const std::string& slot,ResourceProperty member){
  auto ref=resolveResource(*this,slot);
  if(emptyResource(e,ref))return -2.f;
+ const auto image=[&](const ImageDimensions& dimensions)->std::optional<float>{
+  switch(member){
+   case ResourceProperty::Width:return float(dimensions.width);
+   case ResourceProperty::Height:return dimensions.dimensions>=2?float(dimensions.height):-4.f;
+   case ResourceProperty::Depth:return dimensions.dimensions==3?float(dimensions.depth):-4.f;
+   case ResourceProperty::Array:return dimensions.dimensions<3?float(dimensions.layers):-4.f;
+   case ResourceProperty::Mips:return float(dimensions.mips);
+   case ResourceProperty::Format:if(dimensions.format)return float(dimensions.format);break;
+   case ResourceProperty::Size:return -3.f;
+   default:break;
+  }
+  return {};
+ };
+ const auto key=slot=="this"?thisSlot:slot;
+ if(draw&&ref.kind==Ref::Game){
+  if(draw->describeSampled){
+   if(const auto shape=draw->describeSampled(ref)){if(const auto value=image(*shape)){return *value;}}
+  }
+  const auto prior=draw->bindings.find(key);
+  const auto shape=draw->sampledShapes.find(key);
+  if(prior!=draw->bindings.end()&&prior->second==ref&&shape!=draw->sampledShapes.end()){
+   if(const auto value=image(shape->second)){return *value;}
+  }
+ }
  const bool bufferProperty=member==ResourceProperty::Size||member==ResourceProperty::Offset||member==ResourceProperty::Stride;
  if(bufferProperty&&ref.kind==Ref::Mod&&!ref.buffer&&draw&&draw->resolveBuffer){
   const auto buffer=draw->resolveBuffer(ref);
@@ -1604,16 +1745,11 @@ inline float RunState::resourceProperty(const std::string& slot,ResourceProperty
   return -4.f;
  }
  if(ref.kind==Ref::Attachment&&draw&&draw->describeAttachment){
-  if(const auto dimensions=draw->describeAttachment(ref.attachment))switch(member){
-   case ResourceProperty::Width:return float(dimensions->width);
-   case ResourceProperty::Height:return float(dimensions->height);
-   case ResourceProperty::Array:return float(dimensions->layers);
-   case ResourceProperty::Mips:return float(dimensions->mips);
-   case ResourceProperty::Size:return -3.f;
-   default:break;
+  if(const auto dimensions=draw->describeAttachment(ref.attachment)){
+   if(const auto value=image(*dimensions)){return *value;}
   }
  }
- resourceUnsupported(*this,slot,"当前资源缺少可验证的 Vulkan 图像描述");
+ resourceUnsupported(*this,member==ResourceProperty::Format?slot+"->format":slot,"当前资源缺少可验证的 Vulkan 图像描述");
  return -1.f;
 }
 inline float RunState::poolValue(const std::string& name,std::optional<float> value,ResourceProperty member){
@@ -2039,18 +2175,67 @@ inline void Engine::parseTextureOverride(const Section& s,ListSection& ls){
   if(!value){limitation("["+s.name+"]","match_"+std::string(m)+" = "+it->second+"：不支持该字段表达式");return;}
   t.match[m]=*value;t.drawMatch=true;}
  if(hashed){overrides[t.hash].push_back(std::move(t));return;}
- const auto width=fuzzyNumber(kv["match_width"]);
- if(!referenceOnly||kv["match_type"]!="texture2d"||!width||width->op!=FuzzyNumber::Eq||!width->value){
-  limitation(s.name,"无 hash 的 Vulkan 采样纹理规则需要 Texture2D 类型和精确宽度");return;
- }
+ if(!referenceOnly){limitation(s.name,"无 hash 的匹配需要 Vulkan 资源描述");return;}
+ auto type=kv["match_type"];
+ if(startsWith(type,"d3d11_resource_dimension_")){type.erase(0,25);}
+ auto& desc=t.description;
+ if(type=="buffer"||(type.empty()&&kv.count("match_byte_width"))){desc.dimensions=0;}
+ else if(type=="texture1d"){desc.dimensions=1;}
+ else if(type=="texture2d"){desc.dimensions=2;}
+ else if(type=="texture3d"){desc.dimensions=3;}
+ else if(type.empty()){desc.dimensions=4;}
+ else{limitation(s.name,"无法验证 Vulkan 资源类型 "+type);return;}
+ const auto flags=[&](std::string_view value){
+  // Masked binding capabilities map to Vulkan create flags. D3D lifetime and unqualified exact masks do not.
+  constexpr std::pair<std::string_view,uint32_t> named[]={
+   {"vertex_buffer",0x01},{"index_buffer",0x02},{"constant_buffer",0x04},
+   {"shader_resource",0x08},{"render_target",0x20},{"depth_stencil",0x40}
+  };
+  const uint32_t known=desc.dimensions?0x68:0x07;
+  if(value.substr(0,2)=="0x"){
+   const auto slash=value.find('/');
+   if(slash==value.npos)return false;
+   auto mask=trim(std::string(value.substr(slash+1)));
+   const auto bits=descriptorNumber(trim(std::string(value.substr(2,slash-2))),16);
+   const auto masked=startsWith(mask,"0x")?descriptorNumber(mask.substr(2),16):std::nullopt;
+   if(!bits||!masked||!*masked||(*masked&~known)||(*bits&~*masked))return false;
+   desc.bindFlags=*bits;desc.bindMask=*masked;return true;
+  }
+  std::istringstream input{std::string(value)};
+  std::string token;bool masked=false;
+  while(input>>token){
+   const bool sign=token.front()=='+'||token.front()=='-';
+   const bool clear=token.front()=='-';masked|=sign;
+   auto name=std::string_view(token).substr(sign);
+   if(name.substr(0,11)=="d3d11_bind_"){name.remove_prefix(11);}
+   const auto flag=std::find_if(std::begin(named),std::end(named),[&](const auto& n){return n.first==name;});
+   if(flag==std::end(named)||!(flag->second&known)||(desc.bindMask&flag->second))return false;
+   desc.bindMask|=flag->second;
+   if(!clear){desc.bindFlags|=flag->second;}
+  }
+  return masked&&desc.bindMask;
+ };
+ const std::map<std::string_view,DescriptionField> fields={{"match_width",DescWidth},{"match_height",DescHeight},
+  {"match_depth",DescDepth},{"match_array",DescLayers},{"match_mips",DescMips},{"match_msaa",DescSamples},
+  {"match_byte_width",DescBytes},{"match_stride",DescStride}};
  for(const auto& [key,value]:kv){
-  if(!startsWith(key,"match_")||key=="match_type"||key=="match_width"||key=="match_priority"||t.match.count(key.substr(6)))continue;
-  const auto field=key=="match_height"?0u:key=="match_array"?1u:key=="match_mips"?2u:3u;
-  const auto match=fuzzyNumber(value);
-  if(field>=t.shape.size()||!match){limitation(s.name,"无法验证 Vulkan 资源描述条件 "+key);return;}
-  t.shape[field]=*match;
+  if(!startsWith(key,"match_")||key=="match_type"||key=="match_priority"||t.match.count(key.substr(6)))continue;
+  if(key=="match_format"&&desc.dimensions){
+   if(const auto format=resourceFormat(value)){desc.format=*format;continue;}
+  }else if(key=="match_bind_flags"&&flags(value)){continue;}
+  else if(const auto field=fields.find(key);field!=fields.end()&&field->second!=DescStride&&
+          ((field->second<DescBytes)==bool(desc.dimensions))){
+   if(const auto match=descriptionPredicate(value)){desc.fields[field->second]=*match;continue;}
+  }
+  limitation(s.name,"无法验证 Vulkan 资源描述条件 "+key+" = "+value);return;
  }
- sampledOverrides[width->value].push_back(std::move(t));
+ const auto& anchor=desc.fields[desc.dimensions?DescWidth:DescBytes];
+ if(anchor&&anchor->first<0&&anchor->cmp.op==FuzzyNumber::Eq&&anchor->cmp.value){
+  auto& index=desc.dimensions?sampledOverrides:bufferOverrides;
+  index[anchor->cmp.value].push_back(std::move(t));return;
+ }
+ if(desc.format){formatOverrides[desc.format].push_back(std::move(t));return;}
+ limitation(s.name,"无 hash 规则需要可索引的精确宽度、图像格式或 Buffer 字节数");
 }
 
 inline void Engine::parsePool(const Section& s){
@@ -2278,7 +2463,7 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
    }
   }
  }
- for(auto* rules:{&overrides,&sampledOverrides})for(auto& kv:*rules){
+ for(auto* rules:{&overrides,&sampledOverrides,&formatOverrides,&bufferOverrides})for(auto& kv:*rules){
   std::stable_sort(kv.second.begin(),kv.second.end(),[](const TextureOverride& a,const TextureOverride& b){return std::tie(a.priority,a.name)<std::tie(b.priority,b.name);});
  }
  if(!libraryPaths.empty())if(const auto* present=ini.find("present")){
@@ -2422,7 +2607,8 @@ inline void Engine::finishFrame(){
  RunState s(*this);s.post=true;s.bindings=&contextBindings;if(present!=lists.end())runList(present->second->post,s);
 }
 
-inline std::string Engine::observe(const std::string& name,const DrawInfo& info,bool post){
+inline std::string Engine::observe(const std::string& name,const DrawInfo& info,bool post,CallerReplay* replay){
+ if(replay){*replay={};}
  auto* list=listSection(name,"");
  if(!list)return "找不到公共命令列表";
  DrawResult result;auto bindings=info.bindings;
@@ -2432,8 +2618,12 @@ inline std::string Engine::observe(const std::string& name,const DrawInfo& info,
  runList(post?list->post:list->pre,state);
  if(!result.unsupportedCommands.empty())return result.unsupportedCommands.front();
  if(result.unsupported)return "当前 Vulkan 观测未提供命令需要的资源或状态";
- if(result.skip||!result.draws.empty()||!result.shaderCalls.empty()||!result.customShaders.empty()||!result.clears.empty()||!result.copies.empty()||!result.outputs.empty()||
+ const bool nativeOnly=replay&&std::all_of(result.draws.begin(),result.draws.end(),[&](const auto& draw){
+  return draw.fromCaller&&draw.bindings==info.bindings&&draw.shaderStack.empty();
+ });
+ if((!nativeOnly&&(result.skip||!result.draws.empty()))||!result.shaderCalls.empty()||!result.customShaders.empty()||!result.clears.empty()||!result.copies.empty()||!result.outputs.empty()||
     !undo.params.empty()||!undo.resources.empty()||bindings!=info.bindings)return "命令需要可执行的 Vulkan GPU 计划";
+ if(nativeOnly){replay->count=result.draws.size();replay->skip=result.skip&&!post;}
  undo.commit();
  return {};
 }
