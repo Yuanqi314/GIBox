@@ -1,5 +1,6 @@
 #include "portable_synthesis.hpp"
 #include <array>
+#include <utility>
 #include "runtime.hpp"
 #include "ui_input.hpp"
 #include "uid_hide.hpp"
@@ -1266,8 +1267,15 @@ struct Runtime::Impl {
  std::vector<vkcap::Blob> ibBlobs;uint64_t ibAt=0,ibSince=0,ibReported=0,ibFileLines=0;std::string ibWantedKey;std::set<std::string> ibWanted;bool devMapRelevant=false;uint64_t ibReportAt=0;bool ibSaidNothing=false,ibFileStarted=false;std::set<std::string> ibSaid;
  static std::string hex8(uint32_t v){char b[12];std::snprintf(b,sizeof b,"%08x",v);return b;}
  std::string shaderCaptureDir;
+ std::string evidenceLabel;
  size_t shaderCaptureCount=0;
  void shaderCaptureTick(vkcap::Tracker& gpu){
+  std::ifstream trigger(shared+"/vulkan-evidence.txt");
+  std::array<char,97> label{};
+  if(trigger.getline(label.data(),label.size())&&label[0]&&evidenceLabel!=label.data()){
+   evidenceLabel=label.data();
+   if(gpu.startEvidence(evidenceLabel)){gpu.noteTextureEvent("vulkan-evidence-window",evidenceLabel);}
+  }
   auto samples=gpu.takeShaderDraws();
   if(samples.empty())return;
   if(shaderCaptureDir.empty()){
@@ -1292,8 +1300,9 @@ struct Runtime::Impl {
       const auto* data=reinterpret_cast<const uint8_t*>(module->data());
       const auto bytes=module->size()*sizeof(uint32_t);
       const auto hash=hex8(vkcap::crc32c(0,data,bytes));
-      const auto file=std::to_string(first+i)+stage+hash+".spv";
-      write(dir+"/"+file,data,bytes);
+      const auto file=(sample.evidence?"native":std::to_string(first+i))+stage+hash+".spv";
+      const auto path=dir+"/"+file;
+      if(!std::filesystem::exists(path)){write(path,data,bytes);}
       return {file,hash};
      };
      const auto [file,hash]=emit(sample.fragment,"-");
@@ -1304,7 +1313,45 @@ struct Runtime::Impl {
            <<",\"entry\":"<<quote(sample.entry)<<",\"fragmentCrc32c\":"<<quote(hash)<<",\"file\":"<<quote(file)
            <<",\"vertexEntry\":"<<quote(sample.vertexEntry)<<",\"vertexCrc32c\":"<<quote(vertexHash)<<",\"vertexFile\":"<<quote(vertexFile)
            <<",\"subpass\":"<<sample.subpass<<",\"setCount\":"<<sample.setCount<<",\"colorFormats\":["<<formats<<']';
-     if(!sample.fragment){report<<",\"reason\":\"缺少可重建的原版图形管线或 SPIR-V 模块\"";}
+     if(const auto& evidence=sample.evidence){
+      const auto [computeFile,computeHash]=emit(sample.compute,"-cs-");
+      constexpr const char* names[]={"draw","drawindexed","drawindirect","drawindexedindirect","dispatch","dispatchindirect",
+                                    "drawmulti","drawmultiindexed"};
+      report<<",\"label\":"<<quote(evidence->window->label)<<",\"windowStartUs\":"<<evidence->window->startUs
+            <<",\"timeUs\":"<<evidence->atUs<<",\"command\":"<<quote(hex(evidence->command))<<",\"pipeline\":"<<quote(hex(evidence->pipeline))
+            <<",\"kind\":"<<quote(names[evidence->kind])<<",\"indirectEntry\":"<<evidence->indirectEntry
+            <<",\"computeEntry\":"<<quote(sample.computeEntry)<<",\"computeCrc32c\":"<<quote(computeHash)
+            <<",\"computeFile\":"<<quote(computeFile)<<",\"arguments\":[";
+      for(size_t j=0;j<evidence->arguments.size();++j){
+       if(j)report<<',';
+       if(evidence->kind==vkcap::EvidenceCall::DrawIndexed&&j==3){report<<int32_t(evidence->arguments[j]);}
+       else{report<<evidence->arguments[j];}
+      }
+      report<<"],\"bindings\":[";
+      bool comma=false;
+      for(const auto& item:evidence->bindings){
+       if(std::exchange(comma,true))report<<',';
+       report<<"{\"slot\":"<<quote(vkcap::resourceSlotName(item.slot))<<",\"handle\":"<<quote(hex(item.resource.handle))
+             <<",\"generation\":"<<item.resource.generation<<",\"offset\":"<<item.resource.offset<<",\"size\":";
+       if(item.resource.size==UINT64_MAX){report<<"null";}else{report<<item.resource.size;}
+       report<<",\"hash\":"<<quote(item.hash?hex8(*item.hash):"");
+       if(item.slot.kind==vkcap::ResourceKind::Constant){
+        report<<",\"words\":";
+        if(item.words.empty()){report<<"null";}
+        else{
+         report<<'[';
+         for(size_t j=0;j<item.words.size();++j){
+          if(j)report<<',';
+          if(item.words[j]){report<<quote(hex8(*item.words[j]));}else{report<<"null";}
+         }
+         report<<']';
+        }
+       }
+       report<<'}';
+      }
+      report<<']';
+     }
+     if(!sample.fragment&&!sample.compute){report<<",\"reason\":\"缺少已留存的原版 SPIR-V 模块\"";}
      report<<"}\n";
     }
     report.flush();

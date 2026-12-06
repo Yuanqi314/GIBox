@@ -239,6 +239,20 @@ inline std::optional<std::vector<ResourceMatch>> resourceMatches(std::string_vie
  return std::nullopt;
 }
 struct SkinLayoutMiss {unsigned profile;uintptr_t pipeline;std::string details;};
+struct EvidenceBinding {
+ ResourceSlot slot;ResourceBinding resource;
+ std::optional<uint32_t> hash;
+ std::vector<std::optional<uint32_t>> words;
+};
+struct EvidenceWindow {std::string label;uint64_t startUs,endUs;};
+struct EvidenceCall {
+ enum Kind {Draw,DrawIndexed,DrawIndirect,DrawIndexedIndirect,Dispatch,DispatchIndirect,DrawMulti,DrawMultiIndexed} kind;
+ uint64_t command=0,pipeline=0,atUs=0;
+ std::array<uint64_t,6> arguments{};
+ uint32_t indirectEntry=0;
+ std::shared_ptr<const EvidenceWindow> window;
+ std::vector<EvidenceBinding> bindings;
+};
 struct ShaderDrawSample {
  std::string mod,entry;
  SkinHit draw;
@@ -247,6 +261,9 @@ struct ShaderDrawSample {
  std::shared_ptr<const std::vector<uint32_t>> fragment;
  std::string vertexEntry;
  std::shared_ptr<const std::vector<uint32_t>> vertex;
+ std::string computeEntry{};
+ std::shared_ptr<const std::vector<uint32_t>> compute{};
+ std::optional<EvidenceCall> evidence{};
 };
 enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,Total};
 enum class SkinPhase : unsigned {Index,Textures,Association,Pose,FirstDraw,Total};
@@ -464,6 +481,11 @@ private:
  std::vector<SkinLayoutMiss> skinLayoutMisses;
  std::vector<ShaderDrawSample> shaderDrawSamples;
  size_t shaderDrawCount=0,shaderDrawBytes=0;
+ std::shared_ptr<const EvidenceWindow> evidenceWindow;
+ std::atomic<uint64_t> evidenceUntil{0};
+ std::array<std::unordered_set<uint64_t>,2> evidencePipelines;
+ std::set<std::shared_ptr<const std::vector<uint32_t>>,std::owner_less<std::shared_ptr<const std::vector<uint32_t>>>> evidenceModules;
+ size_t evidenceBytes=0,evidenceWindows=0;
  std::unordered_set<uint64_t> pcIndexBytes16,pcIndexBytes32;
  uint64_t bufferGeneration=0;
  uint64_t graphicsEpoch=1,resourceVersion=0;
@@ -886,26 +908,115 @@ public:
   }
   state.observed=result;state.observedAt=graphicsEpoch;
  }
- std::optional<float> recordedBufferValue(uintptr_t command,const ResourceBinding& ref,uint64_t relative){
-  std::lock_guard<std::mutex> lock(m);
+private:
+ std::optional<uint32_t> recordedBufferWord(uintptr_t command,const ResourceBinding& ref,uint64_t relative){
   if(!ref.generation||pendingOverflow.count(command))return {};
   const auto found=buffers.find(ref.handle);
   if(found==buffers.end()||found->second.generation!=ref.generation||ref.offset>=found->second.size)return {};
   const auto range=found->second.size-ref.offset;
   if(!ref.size||ref.size>range)return {};
-  if(relative>ref.size||sizeof(float)>ref.size-relative)return 0.f;
+  if(relative>ref.size||sizeof(uint32_t)>ref.size-relative)return 0u;
   if(!canReadShadow(ref.handle,found->second))return {};
   const auto offset=ref.offset+relative;
   const auto* writer=latestWrite(command,false,ref.handle,[&](const auto& write){
-   return write.generation==ref.generation&&overlaps(offset,sizeof(float),write.offset,write.size);
+   return write.generation==ref.generation&&overlaps(offset,sizeof(uint32_t),write.offset,write.size);
   });
-  if(!writer||offset<writer->offset||offset-writer->offset>writer->size||sizeof(float)>writer->size-(offset-writer->offset))return {};
+  if(!writer||offset<writer->offset||offset-writer->offset>writer->size||sizeof(uint32_t)>writer->size-(offset-writer->offset))return {};
   const auto inWrite=offset-writer->offset;
-  float value;
+  uint32_t value;
   if(writer->bytes){std::memcpy(&value,writer->bytes->data()+inWrite,sizeof(value));}
   else if(writer->word&&inWrite%sizeof(value)==0){std::memcpy(&value,&*writer->word,sizeof(value));}
   else{return {};}
   return value;
+ }
+public:
+ std::optional<float> recordedBufferValue(uintptr_t command,const ResourceBinding& ref,uint64_t relative){
+  std::lock_guard<std::mutex> lock(m);
+  const auto word=recordedBufferWord(command,ref,relative);
+  if(!word)return {};
+  float value;std::memcpy(&value,&*word,sizeof(value));return value;
+ }
+ static uint64_t evidenceNow(){
+  return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+ }
+ bool startEvidence(std::string label){
+  std::lock_guard<std::mutex> lock(m);
+  if(!inspectShaders||label.empty()||label.size()>96||evidenceWindows>=24)return false;
+  if(evidenceWindow&&label==evidenceWindow->label)return false;
+  const auto now=evidenceNow();
+  evidenceWindow=std::make_shared<const EvidenceWindow>(EvidenceWindow{std::move(label),now,now+4000000});
+  evidenceUntil.store(evidenceWindow->endUs,std::memory_order_relaxed);
+  for(auto& pipelines:evidencePipelines){pipelines.clear();}
+  ++evidenceWindows;return true;
+ }
+ bool evidenceActive()const{
+  const auto until=evidenceUntil.load(std::memory_order_relaxed);
+  return until&&evidenceNow()<until;
+ }
+ bool captureEvidence(EvidenceCall& call,bool compute){
+  std::lock_guard<std::mutex> lock(m);
+  if(!evidenceWindow||!call.pipeline)return false;
+  const auto now=evidenceNow();
+  auto& seen=evidencePipelines[compute];
+  if(now>=evidenceWindow->endUs||seen.size()>=(compute?24u:64u)||!seen.insert(call.pipeline).second)return false;
+  call.window=evidenceWindow;call.atUs=now;
+  call.bindings.clear();
+  const auto found=commands.find(call.command);
+  if(found==commands.end())return true;
+  const auto& state=found->second;
+  const auto add=[&](const ResourceSlot& slot,ResourceBinding binding){
+   if(binding.kind==ResourceKind::Constant||binding.kind==ResourceKind::Storage||binding.kind==ResourceKind::Vertex){
+    const auto buffer=buffers.find(binding.handle);
+    if(buffer==buffers.end()||buffer->second.generation!=binding.generation||binding.offset>=buffer->second.size)return;
+    const auto available=buffer->second.size-binding.offset;
+    if(binding.size==~0ull){binding.size=available;}
+    if(binding.size>available)return;
+   }
+   EvidenceBinding item{slot,binding,resourceHash(call.command,compute,slot,false),{}};
+   if(slot.kind==ResourceKind::Constant){
+    const auto max=std::min<uint64_t>(binding.size/4,256);
+    for(uint64_t i=0;i<max;++i){item.words.push_back(recordedBufferWord(call.command,binding,4*i));}
+    if(std::none_of(item.words.begin(),item.words.end(),[](const auto& word){return word.has_value();})){item.words.clear();}
+   }
+   call.bindings.push_back(std::move(item));
+  };
+  if(!compute){
+   if(auto index=drawBindings.find(call.command);index!=drawBindings.end()){
+    const auto& ib=index->second;
+    if(auto buffer=buffers.find(ib.buffer);buffer!=buffers.end()&&buffer->second.generation==ib.generation&&ib.offset<buffer->second.size){
+     add({ResourceKind::Index},{ResourceKind::Index,ib.buffer,ib.offset,buffer->second.size-ib.offset,ib.generation});
+    }
+   }
+   for(unsigned i=0;i<state.vertices.size();++i){if(state.vertices[i].generation){add({ResourceKind::Vertex,0,i},state.vertices[i]);}}
+  }
+  const auto& sets=compute?state.compute:state.graphics;
+  if(const auto pipeline=pipelines.find(sets.pipeline);pipeline!=pipelines.end()){
+   for(const auto& [stage,hash]:pipeline->second.stages){
+    call.bindings.push_back({{ResourceKind::Shader,0,stage},{ResourceKind::Shader},hash,{}});
+   }
+  }
+  for(unsigned i=0;i<sets.sets.size()&&call.bindings.size()<32;++i){
+   const auto& bound=sets.sets[i];
+   const auto descriptorsAt=descriptors.find(bound.handle);
+   if(descriptorsAt==descriptors.end()||descriptorsAt->second.generation!=bound.generation)continue;
+   for(const auto& [key,binding]:descriptorsAt->second.slots){
+    const ResourceSlot slot{binding.kind,i,key.first,key.second};
+    if(const auto resource=descriptorResource(sets,slot)){add(slot,*resource);}
+    if(call.bindings.size()>=32)break;
+   }
+  }
+  return true;
+ }
+ void noteEvidence(ShaderDrawSample sample){
+  std::lock_guard<std::mutex> lock(m);
+  constexpr size_t maxBytes=32u<<20;
+  for(auto* module:{&sample.vertex,&sample.fragment,&sample.compute}){
+   if(!*module||evidenceModules.count(*module))continue;
+   const auto bytes=(*module)->size()*sizeof(uint32_t);
+   if(bytes>maxBytes-evidenceBytes){module->reset();continue;}
+   evidenceModules.insert(*module);evidenceBytes+=bytes;
+  }
+  shaderDrawSamples.push_back(std::move(sample));
  }
  bool renderMatches(uintptr_t command,const RenderDraw& draw,const std::vector<ResourceMatch>& terms){
   std::lock_guard<std::mutex> lock(m);

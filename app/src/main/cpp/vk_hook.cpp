@@ -1153,6 +1153,8 @@ struct ShaderPipelines {
  bool parameterImagesUnsupported=false;
  std::map<VkRenderPass,std::vector<customShader::Attachments>> attachments;
  std::map<VkPipeline,std::shared_ptr<customShader::Graphics>> originals;
+ struct EvidenceStage {customShader::StagePtr module;std::string entry;};
+ std::map<VkPipeline,std::array<EvidenceStage,3>> evidenceStages;
  std::map<VkPipeline,SceneShader> sceneShaders;
  std::unordered_set<VkPipeline> dynamicFragmentRate;
  std::set<std::tuple<VkPipeline,unsigned,unsigned>> reportedDraws;
@@ -3439,7 +3441,7 @@ std::array<uint8_t,32> skinSemantics(const uint32_t* code,size_t n){
  if(r==VK_SUCCESS&&p&&out)tintObserve([&](auto& s){auto& dev=s.devices[d];auto& modules=dev.materialShaders;modules.erase(*out);
   auto& capture=dev.shaders;
   capture.modules.erase(*out);
-  if((T().renderTextures||T().allSkins)&&p->pCode&&!p->pNext&&!p->flags&&p->codeSize>=20&&p->codeSize%4==0&&
+  if((T().renderTextures||T().allSkins||T().inspectShaders)&&p->pCode&&!p->pNext&&!p->flags&&p->codeSize>=20&&p->codeSize%4==0&&
      p->codeSize<=customShader::maxModuleBytes&&
      capture.capturedBytes->load(std::memory_order_relaxed)+p->codeSize<=ShaderPipelines::maxCapturedBytes){
    auto stage=std::make_shared<customShader::Stage>();
@@ -4061,6 +4063,20 @@ std::string skinLayoutDescription(const VkGraphicsPipelineCreateInfo& p){
  }
  return result;
 }
+void captureEvidenceStage(ShaderPipelines& shaders,VkPipeline pipeline,const VkPipelineShaderStageCreateInfo& stage){
+ if(!T().inspectShaders||!stage.pName)return;
+ const unsigned index=stage.stage==VK_SHADER_STAGE_VERTEX_BIT?0:stage.stage==VK_SHADER_STAGE_FRAGMENT_BIT?1:
+                      stage.stage==VK_SHADER_STAGE_COMPUTE_BIT?2:3;
+ if(index==3)return;
+ auto found=shaders.evidenceStages.find(pipeline);
+ if(found==shaders.evidenceStages.end()){
+  if(shaders.evidenceStages.size()>=ShaderPipelines::maxRecipes)return;
+  found=shaders.evidenceStages.try_emplace(pipeline).first;
+ }
+ if(const auto module=shaders.modules.find(stage.module);module!=shaders.modules.end()){
+  found->second[index]={module->second,stage.pName};
+ }
+}
 ::VkResult tintOnCreateGraphicsPipelines(VkDevice d,VkPipelineCache c,uint32_t n,const VkGraphicsPipelineCreateInfo* p,const VkAllocationCallbacks* a,VkPipeline* out){
  auto r=tintCreateGraphicsPipelines.load()(d,c,n,p,a,out);
  if(T().gpuEnabled()&&p&&out)for(uint32_t i=0;i<n;i++)if(out[i]){
@@ -4070,6 +4086,7 @@ std::string skinLayoutDescription(const VkGraphicsPipelineCreateInfo& p){
  }
  if(r==VK_SUCCESS&&p&&out)tintObserve([&](auto& s){auto& dev=s.devices[d];for(uint32_t i=0;i<n;i++)if(out[i]){
   dev.pipelines.erase(out[i]);dev.textureSlots.erase(out[i]);dev.vertexFormats.erase(out[i]);dev.skin.graphics.erase(out[i]);
+  dev.shaders.evidenceStages.erase(out[i]);
   dev.shaders.sceneShaders.erase(out[i]);
   if(T().renderTextures){
    dev.pipelines[out[i]]=p[i].layout;
@@ -4096,6 +4113,7 @@ std::string skinLayoutDescription(const VkGraphicsPipelineCreateInfo& p){
   }
   dev.skin.drawLayouts.erase(out[i]);dev.skin.rejectedLayouts.erase(out[i]);dev.skin.layoutSamples.erase(out[i]);
   for(uint32_t j=0;p[i].pStages&&j<p[i].stageCount;j++){const auto& stage=p[i].pStages[j];
+   if(T().inspectShaders){captureEvidenceStage(dev.shaders,out[i],stage);}
    if(stage.stage==VK_SHADER_STAGE_FRAGMENT_BIT){auto images=dev.materialShaders.find(stage.module);
     if(images!=dev.materialShaders.end()){
      dev.textureSlots[out[i]]=images->second;
@@ -4121,6 +4139,7 @@ void tintOnDestroyPipeline(VkDevice d,VkPipeline pipeline,const VkAllocationCall
  if(T().gpuEnabled())T().pipelineDestroyed(gpuHandle(pipeline));
  tintObserve([&](auto& s){auto& dev=s.devices[d];dev.pipelines.erase(pipeline);dev.textureSlots.erase(pipeline);dev.vertexFormats.erase(pipeline);dev.skin.graphics.erase(pipeline);
   dev.shaders.sceneShaders.erase(pipeline);
+  dev.shaders.evidenceStages.erase(pipeline);
   dev.shaders.dynamicFragmentRate.erase(pipeline);
   if(auto recipe=dev.shaders.originals.find(pipeline);recipe!=dev.shaders.originals.end()){
    recipe->second->alive.store(false,std::memory_order_release);dev.shaders.originals.erase(recipe);
@@ -4134,6 +4153,7 @@ void tintOnDestroyPipeline(VkDevice d,VkPipeline pipeline,const VkAllocationCall
   T().pipelineCreated(gpuHandle(out[i]),gpuHandle(p[i].layout),{{p[i].stage.stage,gpuHandle(p[i].stage.module)}});
  if(r==VK_SUCCESS&&p&&out)tintObserve([&](auto& s){auto& dev=s.devices[d];auto& skin=dev.skin;for(uint32_t i=0;i<n;i++)if(out[i]){
   skin.compute.erase(out[i]);const auto& stage=p[i].stage;
+  if(T().inspectShaders){dev.shaders.evidenceStages.erase(out[i]);captureEvidenceStage(dev.shaders,out[i],stage);}
   if(!p[i].pNext&&!stage.pNext&&!stage.pSpecializationInfo&&stage.pName&&std::strcmp(stage.pName,"main")==0&&skin.layouts.count(p[i].layout)&&skin.kernels.count(stage.module))skin.compute[out[i]]=p[i].layout;
  }});
  return r;
@@ -4843,6 +4863,48 @@ void describeDrawBuffers(migoto::DrawInfo& draw,TintDevice& device,const TintCmd
                          const migoto::Engine& logic,const std::map<std::string,IniGeometryAsset>* packed=nullptr,
                          bool compute=false,bool observation=false);
 void syncTextureLogic(TintDevice& device,TintDevice::TextureLogic& logic,const TextureProgram& program,unsigned profile,bool original);
+void captureNativeEvidence(VkCommandBuffer command,ms::vkcap::EvidenceCall call,bool compute){
+ tintObserve([&](auto& state){
+  const auto at=state.commands.find(command);
+  if(at==state.commands.end())return;
+  const auto& bind=at->second.second;
+  const auto pipeline=compute?bind.compute:bind.pipeline;
+  call.command=gpuHandle(command);call.pipeline=gpuHandle(pipeline);
+  if(!T().captureEvidence(call,compute))return;
+  const auto& shaders=state.devices.at(at->second.first).shaders;
+  ms::vkcap::ShaderDrawSample sample;
+  if(const auto stages=shaders.evidenceStages.find(pipeline);stages!=shaders.evidenceStages.end()){
+   const auto load=[&](unsigned index,std::string& entry,std::shared_ptr<const std::vector<uint32_t>>& code){
+    const auto& stage=stages->second[index];
+    if(stage.module){entry=stage.entry;code={stage.module,&stage.module->code};}
+   };
+   load(0,sample.vertexEntry,sample.vertex);load(1,sample.entry,sample.fragment);load(2,sample.computeEntry,sample.compute);
+  }
+  if(const auto recipe=shaders.originals.find(pipeline);recipe!=shaders.originals.end()){
+   sample.colorFormats.assign(recipe->second->attachments.color.begin(),recipe->second->attachments.color.end());
+   sample.subpass=recipe->second->state.subpass;
+  }else{sample.subpass=bind.targets.subpass;}
+  sample.evidence=std::move(call);
+  T().noteEvidence(std::move(sample));
+ });
+}
+void captureNativeEvidence(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw){
+ using Call=ms::vkcap::EvidenceCall;
+ Call call{};
+ if(draw.indirectCall()){
+  call.kind=draw.indexed?Call::DrawIndexedIndirect:Call::DrawIndirect;
+  const auto& args=draw.indirect;
+  call.arguments={args.arguments,args.offset,args.countBuffer,args.countOffset,args.drawCount,args.stride};
+  call.indirectEntry=args.entry;
+ }else if(draw.multi.active){
+  call.kind=draw.indexed?Call::DrawMultiIndexed:Call::DrawMulti;
+  call.arguments={draw.multi.drawCount,draw.instances,draw.firstInstance,draw.multi.stride};
+ }else{
+  call.kind=draw.indexed?Call::DrawIndexed:Call::Draw;
+  call.arguments={draw.count,draw.instances,draw.first,uint32_t(draw.baseVertex),draw.firstInstance,0};
+ }
+ captureNativeEvidence(command,std::move(call),false);
+}
 struct PublicPass {
  VkCommandBuffer command{};
  std::shared_ptr<const PublicIni> program;
@@ -4994,6 +5056,10 @@ struct PublicPass {
 };
 void resourceOnCmdDispatchIndirect(VkCommandBuffer command,VkBuffer buffer,VkDeviceSize offset){
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
+ if(T().inspectShaders&&T().evidenceActive()){
+  ms::vkcap::EvidenceCall call{};call.kind=ms::vkcap::EvidenceCall::DispatchIndirect;
+  call.arguments={gpuHandle(buffer),offset};captureNativeEvidence(command,std::move(call),true);
+ }
  PublicPass observation(command,true);observation.dispatch(buffer,offset);
  if(T().inspectResources){T().observeResources(gpuHandle(command),true);}
  if(observation.skipNative)return;
@@ -5294,6 +5360,7 @@ void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,ui
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
  if(T().inspectResources)T().observeResources(gpuHandle(c),false);
  const ms::vkcap::RenderDraw draw{false,n,i,first,instance,0};
+ if(T().inspectShaders&&T().evidenceActive()){captureNativeEvidence(c,draw);}
  DeferredNativeCall scene{c};
  PublicPass observation(c,false);observation.draw(draw);
  if(T().renderTextures&&renderTextureDraw(c,draw))return;
@@ -5655,6 +5722,10 @@ void sharedSkinDispatch(VkDevice device,VkCommandBuffer cmd,TintCmd& state,TintD
 void skinOnCmdDispatch(VkCommandBuffer cmd,uint32_t x,uint32_t y,uint32_t z){
  auto dispatch=upCmdDispatch.load();
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
+ if(T().inspectShaders&&T().evidenceActive()){
+  ms::vkcap::EvidenceCall call{};call.kind=ms::vkcap::EvidenceCall::Dispatch;
+  call.arguments={x,y,z};captureNativeEvidence(cmd,std::move(call),true);
+ }
  PublicPass observation(cmd,true);observation.dispatch(x,y,z);
  bool issued=observation.skipNative;
  auto original=[&]{
@@ -9905,6 +9976,7 @@ void resourceBatchedDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& dr
  if(!draw.hasWork()){recordRenderDraw(command,draw);return;}
  invalidateSceneCommands(command);
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
+ if(T().inspectShaders&&T().evidenceActive()){captureNativeEvidence(command,draw);}
  if(T().inspectResources){T().observeResources(gpuHandle(command),false);}
  PublicPass observation(command,false);observation.draw(draw);
  if(T().renderTextures&&renderTextureDraw(command,draw))return;
@@ -10711,6 +10783,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
 #ifdef GIBOX_VK_TINT
  const auto command=static_cast<VkCommandBuffer>(c);
  DeferredNativeCall scene{command};
+ if(T().inspectShaders&&T().evidenceActive()){captureNativeEvidence(command,render);}
  PublicPass observation(command,false);observation.draw(render);
  const auto texture=T().renderTextures?planTextureDraw(command,render):std::nullopt;
  if(texture&&texture->passthrough){scene.native(render);draw(c,count,instances,first,baseVertex,firstInstance);return;}

@@ -286,6 +286,15 @@ int main(){
   std::array<float,4> input{1,2,3,4};
   recorded.updated(first,buffer,4,sizeof(input),input.data());
   input.fill(9);
+  assert(!recorded.startEvidence("disabled"));
+  recorded.inspectShaders=true;
+  assert(recorded.startEvidence("before_health_change")&&!recorded.startEvidence("before_health_change"));
+  EvidenceCall observation{};
+  observation.command=first;observation.pipeline=81;
+  assert(recorded.captureEvidence(observation,false)&&!recorded.captureEvidence(observation,false));
+  assert(observation.window->label=="before_health_change"&&observation.bindings.size()==1);
+  assert(observation.bindings[0].resource.offset==8&&observation.bindings[0].words.size()==3);
+  assert(observation.bindings[0].words[0]==0x40000000u&&observation.bindings[0].words[2]==0x40800000u);
   assert(recorded.recordedBufferValue(first,*view,0)==2.f&&recorded.recordedBufferValue(first,*view,8)==4.f);
   assert(recorded.recordedBufferValue(first,*view,12)==0.f);
   const float fill=7.f;
@@ -300,6 +309,8 @@ int main(){
   const Copy overwrite{0,8,4};
   recorded.copied(source,buffer,&overwrite,1,first);
   assert(!recorded.recordedBufferValue(first,*view,0)&&recorded.recordedBufferValue(first,*view,4)==7.f);
+  assert(recorded.startEvidence("after_health_change")&&recorded.captureEvidence(observation,false));
+  assert(observation.bindings.size()==1&&!observation.bindings[0].words[0]);
   recorded.submitted(first);
   assert(!recorded.recordedBufferValue(72,*view,4));
   recorded.beginCommands(first);
