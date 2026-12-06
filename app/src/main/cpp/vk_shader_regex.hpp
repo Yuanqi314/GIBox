@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
+#include <iterator>
 #include <map>
 #include <stdexcept>
 #include <string_view>
@@ -42,36 +43,151 @@ struct Instruction {
  }
 };
 
-struct Patch {
+// Shared reader and edit emitter for a single SPIR-V stage. Specific patches
+// must prove their input/output semantics before choosing an instruction site.
+struct Module {
  const std::vector<uint32_t>& source;
  std::vector<Instruction> instructions;
- std::map<uint32_t,Instruction> variables,pointers,constants;
- std::map<uint32_t,std::map<unsigned,uint32_t>> decorations;
- std::map<std::pair<uint32_t,unsigned>,std::string_view> members;
- uint32_t main=0,glsl=0,voidType=0,floatType=0,boolType=0,vec4=0,vec3=0,vec2=0;
- uint32_t mainTex=0,output=0,colorOutput=0,integer=0,zero=0,one=0,zeroFloat=0,oneFloat=0;
- size_t types=0,function=0,sample=0;
- bool earlyTests=false;
- uint32_t bounds;
- std::vector<uint32_t> annotations,declarations,functions;
- std::map<size_t,std::vector<uint32_t>> after;
- std::map<size_t,std::pair<unsigned,uint32_t>> replace;
-
- explicit Patch(const std::vector<uint32_t>& code,std::string_view entry):source(code),bounds(code.size()>3?code[3]:0){
+ uint32_t main=0,bounds=0;
+ size_t types=0,function=0;
+ unsigned entries=0;
+ using Insertions=std::map<size_t,std::vector<uint32_t>>;
+ using Replacements=std::map<std::pair<size_t,unsigned>,uint32_t>;
+ Module(const std::vector<uint32_t>& code,std::string_view entry,SpvExecutionModel stage):source(code),bounds(code.size()>3?code[3]:0){
   if(code.size()<5||code[0]!=0x07230203u||code[1]>=0x00010400u||!bounds||bounds>1u<<21)
    throw std::runtime_error("ShaderRegex 需要可验证的 SPIR-V 1.0–1.3 模块");
   for(size_t at=5;at<code.size();){
    const auto count=code[at]>>16;
    if(!count||count>code.size()-at)throw std::runtime_error("ShaderRegex SPIR-V 指令长度无效");
-   instructions.push_back({code.data()+at,count});at+=count;
-  }
-  unsigned entries=0;
-  for(size_t i=0;i<instructions.size();i++){
-   const auto& x=instructions[i];
-   if((x[0]&0xffff)==SpvOpEntryPoint){
+   const Instruction x{code.data()+at,count};
+   const auto op=x[0]&0xffff;
+   if(op==SpvOpEntryPoint){
     ++entries;
-    if(x[1]==SpvExecutionModelFragment&&x.name(3)==entry)main=x[2];
+    if(x[1]==unsigned(stage)&&x.name(3)==entry){
+     if(main)throw std::runtime_error("ShaderRegex SPIR-V 入口重复");
+     main=x[2];
+    }
    }
+   if(!types&&op>=SpvOpTypeVoid&&op<=SpvOpTypeForwardPointer){types=instructions.size();}
+   if(!function&&x.is(SpvOpFunction,5)){function=instructions.size();}
+   instructions.push_back(x);at+=count;
+  }
+  if(!main||main>=bounds||!types||!function){throw std::runtime_error("ShaderRegex 缺少可识别的阶段入口或类型");}
+ }
+ bool dominates(size_t definition,uint32_t target)const{
+  std::map<uint32_t,size_t> blocks;
+  uint32_t entry=0,current=0,excluded=0;
+  const auto fn=std::find_if(instructions.begin()+function,instructions.end(),[&](const auto& op){
+   return op.is(SpvOpFunction,5)&&op[2]==main;
+  });
+  if(fn==instructions.end())return false;
+  for(auto it=std::next(fn);it!=instructions.end()&&!it->is(SpvOpFunctionEnd,1);++it){
+   const auto i=size_t(it-instructions.begin());
+   if(it->is(SpvOpLabel,2)){
+    current=(*it)[1];
+    if(!entry){entry=current;}
+    blocks.emplace(current,i);
+   }
+   if(i==definition){excluded=current;}
+  }
+  const auto destination=blocks.find(target);
+  if(!entry||!excluded||destination==blocks.end())return false;
+  if(target==excluded)return false;
+  blocks.erase(excluded);
+  std::vector<uint32_t> successors{entry};
+  while(!successors.empty()){
+   const auto block=successors.back();successors.pop_back();
+   if(block==target)return false;
+   const auto begin=blocks.find(block);
+   if(begin==blocks.end())continue;
+   const auto first=begin->second+1;
+   blocks.erase(begin);
+   for(size_t i=first;i<instructions.size();++i){
+    const auto& op=instructions[i];
+    if(op.is(SpvOpLabel,2)||op.is(SpvOpFunctionEnd,1))break;
+    if((op[0]&0xffff)==SpvOpSwitch)return false;
+    if(op.is(SpvOpBranch,2)){successors.push_back(op[1]);break;}
+    if((op[0]&0xffff)==SpvOpBranchConditional){successors.push_back(op[2]);successors.push_back(op[3]);break;}
+   }
+  }
+  return true;
+ }
+ std::vector<size_t> builtinStores(SpvBuiltIn builtin)const{
+  std::map<uint32_t,uint32_t> outputPointers,variables,constants;
+  std::vector<uint32_t> direct;
+  std::map<std::pair<uint32_t,uint32_t>,uint32_t> members;
+  for(const auto& op:instructions){
+   if(op.is(SpvOpDecorate,4)&&op[2]==SpvDecorationBuiltIn&&op[3]==unsigned(builtin)){direct.push_back(op[1]);}
+   if(op.is(SpvOpMemberDecorate,5)&&op[3]==SpvDecorationBuiltIn&&op[4]==unsigned(builtin)){members[{op[1],op[2]}]=op[4];}
+   if(op.is(SpvOpTypePointer,4)&&op[2]==SpvStorageClassOutput){outputPointers[op[1]]=op[3];}
+   if((op.is(SpvOpVariable,4)||op.is(SpvOpVariable,5))&&op[3]==SpvStorageClassOutput){variables[op[2]]=op[1];}
+   if(op.is(SpvOpConstant,4)){constants[op[2]]=op[3];}
+  }
+  const auto entry=std::find_if(instructions.begin()+function,instructions.end(),[&](const auto& op){return op.is(SpvOpFunction,5)&&op[2]==main;});
+  if(entry==instructions.end())return {};
+  std::vector<size_t> stores;
+  for(auto it=std::next(entry);it!=instructions.end()&&!it->is(SpvOpFunctionEnd,1);++it){
+   const auto& op=*it;
+   if(op.is(SpvOpAccessChain,5)){
+    const auto base=variables.find(op[3]),index=constants.find(op[4]);
+    if(base!=variables.end()&&index!=constants.end()){
+     const auto pointer=outputPointers.find(base->second);
+     if(pointer!=outputPointers.end()&&members.count({pointer->second,index->second})){direct.push_back(op[2]);}
+    }
+   }
+   if(op.is(SpvOpStore,3)&&std::find(direct.begin(),direct.end(),op[1])!=direct.end()){
+    stores.push_back(size_t(it-instructions.begin()));
+   }
+  }
+  return stores;
+ }
+ std::vector<uint32_t> rewrite(const std::vector<uint32_t>& annotations,const std::vector<uint32_t>& declarations,
+                               const std::vector<uint32_t>& functions,const Insertions& after,
+                               const Replacements& replace,uint32_t output=0)const{
+  std::vector<uint32_t> code(source.begin(),source.begin()+5);
+  code[3]=bounds;
+  for(size_t i=0;i<instructions.size();++i){
+   if(i==types){code.insert(code.end(),annotations.begin(),annotations.end());}
+   if(i==function){code.insert(code.end(),declarations.begin(),declarations.end());}
+   const auto& x=instructions[i];const auto begin=code.size();
+   code.insert(code.end(),x.words,x.words+x.length);
+   if(output&&(x[0]&0xffff)==SpvOpEntryPoint&&x[2]==main){
+    code[begin]+=1u<<16;code.push_back(output);
+   }
+   for(auto edit=replace.lower_bound({i,0});edit!=replace.end()&&edit->first.first==i;++edit){
+    const auto operand=edit->first.second;
+    if(!operand||operand>=x.length){throw std::runtime_error("ShaderRegex 修改的操作数越界");}
+    code[begin+operand]=edit->second;
+   }
+   if(const auto tail=after.find(i);tail!=after.end()){code.insert(code.end(),tail->second.begin(),tail->second.end());}
+  }
+  code.insert(code.end(),functions.begin(),functions.end());
+#ifdef GIBOX_VK_SPIRV_VALIDATION
+  spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
+  if(!validator.Validate(code))throw std::runtime_error("修改后的 ShaderRegex SPIR-V 未通过 Vulkan 校验");
+#endif
+  return code;
+ }
+};
+
+struct Patch : Module {
+ std::map<uint32_t,Instruction> variables,pointers,constants;
+ std::map<uint32_t,std::map<unsigned,uint32_t>> decorations;
+ std::map<std::pair<uint32_t,unsigned>,std::string_view> members;
+ uint32_t glsl=0,voidType=0,floatType=0,boolType=0,vec4=0,vec3=0,vec2=0;
+ uint32_t mainTex=0,output=0,colorOutput=0,integer=0,zero=0,one=0,zeroFloat=0,oneFloat=0;
+ size_t sample=0;
+ bool earlyTests=false;
+ std::vector<uint32_t> annotations,declarations,functions;
+ Insertions after;
+ Replacements replace;
+ void replaceAt(size_t instruction,unsigned operand,uint32_t value){
+  const auto [at,inserted]=replace.emplace(std::make_pair(instruction,operand),value);
+  if(!inserted&&at->second!=value){throw std::runtime_error("ShaderRegex 补丁修改同一操作数且结果冲突");}
+ }
+
+ explicit Patch(const std::vector<uint32_t>& code,std::string_view entry):Module(code,entry,SpvExecutionModelFragment){
+  for(const auto& x:instructions){
    if(x.is(SpvOpExecutionMode,3)&&(x[2]==SpvExecutionModeEarlyFragmentTests||
                                  x[2]==SpvExecutionModeEarlyAndLateFragmentTestsAMD)){earlyTests=true;}
    if(x.is(SpvOpTypeVoid,2)){voidType=x[1];}
@@ -85,9 +201,6 @@ struct Patch {
    if(x.is(SpvOpTypePointer,4))pointers.emplace(x[1],x);
    if(x.is(SpvOpConstant,4))constants.emplace(x[2],x);
    if(x.is(SpvOpVariable,4)||x.is(SpvOpVariable,5))variables.emplace(x[2],x);
-   const auto op=x[0]&0xffff;
-   if(!types&&op>=SpvOpTypeVoid&&op<=SpvOpTypeForwardPointer)types=i;
-   if(!function&&x.is(SpvOpFunction,5))function=i;
   }
   if(entries!=1||!main||!types||!function||!glsl||!floatType||!integer||!mainTex)
    throw std::runtime_error("ShaderRegex 找不到唯一片元入口、纹理或标量类型");
@@ -407,7 +520,7 @@ struct Patch {
   emit(code,SpvOpVectorTimesScalar,{vec3,removed,site.nativeDifference,decrease});
   emit(code,SpvOpFAdd,{vec3,change,added,removed});
   emit(code,SpvOpFAdd,{vec3,color,instructions[site.selected][2],change});
-  replace.emplace(site.outputWrite,std::make_pair(site.operand,color));
+  replaceAt(site.outputWrite,site.operand,color);
  }
 
  bool materialCutoutSample()const{
@@ -669,7 +782,7 @@ struct Patch {
   // Keep the original result ID (including its precision decorations) on the
   // selected RGBA value, so every material consumer reads it with the same layout.
   const auto original=id();
-  replace.emplace(sample,std::make_pair(2,original));
+  replaceAt(sample,2,original);
   emit(after[sample],SpvOpFunctionCall,{vec4,instructions[sample][2],transform,original,pixel,tune});
  }
 
@@ -718,44 +831,7 @@ struct Patch {
   }
   return 0;
  }
- bool sampleDominates(uint32_t target)const{
-  // If the join is reachable while skipping the sample's block, its result
-  // isn't defined on all paths to the join. Keep the original match then.
-  std::map<uint32_t,size_t> blocks;
-  uint32_t entry=0,current=0;
-  for(size_t i=function+1;i<instructions.size();i++){
-   const auto& op=instructions[i];
-   if(op.is(SpvOpFunctionEnd,1))break;
-   if(op.is(SpvOpLabel,2)){
-    current=op[1];
-    if(!entry)entry=current;
-    blocks.emplace(current,i);
-   }
-   if(i==sample)blocks.erase(current);
-  }
-  std::vector<uint32_t> successors{entry};
-  while(!successors.empty()){
-   const auto block=successors.back();
-   successors.pop_back();
-   if(block==target)return false;
-   const auto it=blocks.find(block);
-   if(it==blocks.end())continue;
-   const size_t begin=it->second+1;
-   blocks.erase(it);
-   for(size_t i=begin;i<instructions.size();i++){
-    const auto& op=instructions[i];
-    if(op.is(SpvOpLabel,2)||op.is(SpvOpFunctionEnd,1))break;
-    if((op[0]&0xffff)==SpvOpSwitch)return false;
-    if(op.is(SpvOpBranch,2)){successors.push_back(op[1]);break;}
-    if((op[0]&0xffff)==SpvOpBranchConditional){
-     successors.push_back(op[2]);
-     successors.push_back(op[3]);
-     break;
-    }
-   }
-  }
-  return true;
- }
+ bool sampleDominates(uint32_t target)const{return dominates(sample,target);}
 
  struct OutlineSite {size_t at=0;uint32_t mergedColor=0;};
  OutlineSite outlineSite()const{
@@ -867,7 +943,7 @@ struct Patch {
    const auto pixel=sampleTexture(outlineBinding,offset);
    emit(sampling,SpvOpVectorShuffle,{vec3,color,pixel,pixel,0,1,2});
    if(outline.mergedColor){emit(after[outline.at],SpvOpStore,{outline.mergedColor,color});}
-   else{replace.emplace(outline.at,std::make_pair(2,color));}
+   else{replaceAt(outline.at,2,color);}
   }
   if(lighting||cutout){
    const auto pixel=mask?sampleTexture(maskBinding):0;
@@ -934,28 +1010,10 @@ struct Patch {
     const auto& original=instructions[clamp];
     emit(after[clamp],SpvOpFAdd,{floatType,sum,original[2],delta});
     emit(after[clamp],SpvOpExtInst,{floatType,clamped,glsl,clampOp,sum,original[6],original[7]});
-    replace.emplace(store,std::make_pair(2,clamped));
+    replaceAt(store,2,clamped);
    }
   }
-  std::vector<uint32_t> code(source.begin(),source.begin()+5);
-  code[3]=bounds;
-  for(size_t i=0;i<instructions.size();i++){
-   if(i==types){code.insert(code.end(),annotations.begin(),annotations.end());}
-   if(i==function){code.insert(code.end(),declarations.begin(),declarations.end());}
-   const auto& x=instructions[i];const auto begin=code.size();
-   code.insert(code.end(),x.words,x.words+x.length);
-   if(layerOutput&&(x[0]&0xffff)==SpvOpEntryPoint){
-    code[begin]+=1u<<16;
-    code.push_back(layerOutput);
-   }
-   if(const auto edit=replace.find(i);edit!=replace.end()){code[begin+edit->second.first]=edit->second.second;}
-   if(const auto tail=after.find(i);tail!=after.end()){code.insert(code.end(),tail->second.begin(),tail->second.end());}
-  }
-  code.insert(code.end(),functions.begin(),functions.end());
-#ifdef GIBOX_VK_SPIRV_VALIDATION
-  spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_1);
-  if(!validator.Validate(code))throw std::runtime_error("修改后的 ShaderRegex SPIR-V 未通过 Vulkan 校验");
-#endif
+  auto code=rewrite(annotations,declarations,functions,after,replace,layerOutput);
   if(channels){*channels=lighting&&emission.selected?emissiveChannel:0;}
   if(channels&&lighting&&!deferred.empty()){*channels=emissiveChannel|bloomChannel;}
   if(channels&&hsv){*channels|=hsvChannel;}

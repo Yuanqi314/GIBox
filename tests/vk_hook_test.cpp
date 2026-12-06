@@ -16,6 +16,45 @@ static uintptr_t target(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFF
 #ifdef GIBOX_VK_TINT
 template<class H>static H fake(uintptr_t id){return reinterpret_cast<H>(id);}
 #ifdef GIBOX_VK_SPIRV_VALIDATION
+static void vertexRegexModuleTrial(){
+ using namespace ms::vkshader::regex;
+ spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+ std::vector<uint32_t> code;
+ assert(tools.Assemble(R"spv(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %position
+OpDecorate %position BuiltIn Position
+%void = OpTypeVoid
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%type = OpTypePointer Output %vec
+%fn = OpTypeFunction %void
+%zero = OpConstant %float 0
+%one = OpConstant %float 1
+%original = OpConstantComposite %vec %zero %zero %zero %one
+%modified = OpConstantComposite %vec %one %zero %zero %one
+%position = OpVariable %type Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpBranch %write
+%write = OpLabel
+OpStore %position %original
+OpReturn
+OpFunctionEnd
+)spv",&code)&&tools.Validate(code));
+ Module module(code,"main",SpvExecutionModelVertex);
+ const auto stores=module.builtinStores(SpvBuiltInPosition);
+ assert(stores.size()==1&&module.builtinStores(SpvBuiltInPointSize).empty());
+ const auto from=module.instructions[stores.front()][2];
+ const auto replacement=std::find_if(module.instructions.begin(),module.instructions.end(),[&](const auto& op){
+  return op.is(SpvOpConstantComposite,7)&&op[2]!=from;
+ });
+ assert(replacement!=module.instructions.end());
+ const auto patched=module.rewrite({},{},{},{},{{{stores.front(),2},(*replacement)[2]}});
+ const Module rebuilt(patched,"main",SpvExecutionModelVertex);
+ assert(rebuilt.instructions[rebuilt.builtinStores(SpvBuiltInPosition).front()][2]!=from&&tools.Validate(patched));
+}
 static void materialCutoutTrial(){
  using namespace customShader::regex;
  const std::string fragment=R"spv(
@@ -3675,6 +3714,7 @@ int main(){
  std::cout<<"Vulkan stub redirect: PASS (landing pad kept, direct b to our page and back, both ready before writing, other shapes refused)\n";
 #ifdef GIBOX_VK_TINT
 #ifdef GIBOX_VK_SPIRV_VALIDATION
+ vertexRegexModuleTrial();
  materialCutoutTrial();
 #endif
  texFxOutlineLayerTrial();
