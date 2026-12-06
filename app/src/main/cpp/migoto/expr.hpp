@@ -69,6 +69,16 @@ inline const std::vector<const char*>& operatorTokens(){static const std::vector
  "(",")","!","~","&","|","^","*","/","%","+","-","<",">"};return v;}
 
 enum class ResourceProperty {Width,Height,Array,Mips,Size,Offset,Stride,Filter,Index,Identity,Variable};
+inline std::optional<ResourceProperty> resourceMember(const std::string& member){
+ if(member=="width")return ResourceProperty::Width;
+ if(member=="height")return ResourceProperty::Height;
+ if(member=="array")return ResourceProperty::Array;
+ if(member=="mips")return ResourceProperty::Mips;
+ if(member=="size")return ResourceProperty::Size;
+ if(member=="offset")return ResourceProperty::Offset;
+ if(member=="stride")return ResourceProperty::Stride;
+ return {};
+}
 
 struct Node {
  enum Kind {Value,Variable,Param,Key,Slot,Property,Pool,Unary,Binary} kind=Value;
@@ -207,8 +217,8 @@ inline Expression parseExpression(const std::string& text,const Resolver& resolv
     const auto start=len+=2;
     while(len<rest.size()&&identifierChar(rest[len]))++len;
     const auto member=rest.substr(start,len-start);
-    if(member=="size"){node->property=ResourceProperty::Size;}
-    else if(member=="index"){node->property=ResourceProperty::Index;}
+    if(member=="index"){node->property=ResourceProperty::Index;}
+    else if(const auto property=resourceMember(member);property&&(node->rhs||member=="size")){node->property=*property;}
     else throw ResourceSyntaxError("未支持的 Pool 属性 "+member,pos+start);
    }
    if(!node->rhs&&(node->property==ResourceProperty::Filter||node->property==ResourceProperty::Variable)){
@@ -241,13 +251,7 @@ inline Expression parseExpression(const std::string& text,const Resolver& resolv
     while(len<rest.size()&&identifierChar(rest[len]))++len;
     const auto member=rest.substr(begin,len-begin);
     if(resource&&slotName(node->slot)){node->slot=resource(node->slot);}
-    if(member=="width"){node->property=ResourceProperty::Width;}
-    else if(member=="height"){node->property=ResourceProperty::Height;}
-    else if(member=="array"){node->property=ResourceProperty::Array;}
-    else if(member=="mips"){node->property=ResourceProperty::Mips;}
-    else if(member=="size"){node->property=ResourceProperty::Size;}
-    else if(member=="offset"){node->property=ResourceProperty::Offset;}
-    else if(member=="stride"){node->property=ResourceProperty::Stride;}
+    if(const auto property=resourceMember(member)){node->property=*property;}
     else{throw ResourceSyntaxError("未支持的资源属性："+node->slot+"->"+member,pos+begin);}
     node->kind=Node::Property;
    }

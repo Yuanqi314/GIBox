@@ -93,8 +93,8 @@ inline std::string drawsJson(const std::string& request){
   }
   e.start();
   const auto globals0=e.globals;const auto params0=e.params;const auto context0=e.contextBindings;const auto custom0=e.customResources;const auto notes0=e.diag.list;
-  std::map<std::string,migoto::PoolState> pools0;
-  for(const auto& [name,pool]:e.pools){pools0.emplace(name,pool.state);}
+  std::map<std::string,migoto::ResourcePool> pools0;
+  for(const auto& [name,pool]:e.pools){pools0.emplace(name,*pool);}
   const auto encodeDraw=[&](const migoto::IssuedDraw& x){
    std::string out="{\"kind\":"+quote(x.kind)+",\"auto\":"+(x.automatic?"true":"false")+(x.fromCaller?",\"fromCaller\":true":"")+
     (x.scopedNonIndexed()?",\"scopedNonIndexed\":true":"")+",\"args\":[";
@@ -106,7 +106,7 @@ inline std::string drawsJson(const std::string& request){
    e.params=params0;e.contextBindings=context0;e.customResources=custom0;e.varTransitions.clear();e.paramTransitions.clear();
    e.globalSaves.clear();e.globalParamSaves.clear();e.pendingPost.clear();e.queued.clear();e.persistDirty=false;e.diag.list=notes0;
    e.resetFramePresets();
-   for(auto& [name,pool]:e.pools){pool.state=pools0.at(name);}
+   for(auto& [name,pool]:e.pools){*pool=pools0.at(name);}
    if(vars.type==Json::Object)for(auto& kv:vars.object){require(kv.second.type==Json::Number&&std::isfinite(kv.second.number),"绘制请求：变量值无效 "+kv.first);
     if(migoto::Var* v=e.global(migoto::lower(kv.first),main.string))v->value=float(kv.second.number);}
    std::string out="{\"passes\":[";

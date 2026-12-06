@@ -1416,6 +1416,86 @@ PoolRing[1] = ref ResourceFirst
  CHECK_EQ(e.persistent().at("$poolring[1]"),3.f);
 }
 
+static void poolAliasesAndRanges(){
+ Engine e;
+ e.load({{"",R"ini(
+[PoolItems]
+pool_size = 2
+pool_persist_variables = 1
+[PoolAlias]
+pool_size = 1
+[PoolCopy]
+pool_size = 1
+[ResourceFirst]
+[ResourceSecond]
+[Constants]
+global $same = 0
+global $size = 0
+global $value = 0
+[TextureOverrideSetup]
+hash = a1111111
+PoolCopy[0] = ref ResourceSecond
+PoolAlias = ref PoolItems
+$PoolAlias[*] = 7
+PoolAlias[1] = ref ResourceFirst
+[TextureOverrideRead]
+hash = a2222222
+ps-t[3:4] = ref PoolAlias[-1:0] unless_null
+$same = @PoolAlias === @PoolItems
+$size = PoolAlias->size
+$value = $PoolAlias[0]
+[TextureOverrideCopy]
+hash = a3333333
+PoolCopy = copy_desc PoolItems
+ps-t0 = ref PoolCopy[0]
+ps-t1 = ref PoolItems[1]
+$size = #PoolCopy
+[TextureOverrideClear]
+hash = a4444444
+PoolAlias[*] = null
+ps-t0 = ref PoolItems[1] unless_null
+$value = $PoolAlias[0]
+$PoolAlias[*] = null
+PoolAlias = null
+$same = @PoolAlias === @PoolItems
+[TextureOverrideFailed]
+hash = a5555555
+PoolCopy = copy_desc PoolAlias
+PoolItems[1] = ref ResourceFirst
+dump = ps-t1
+[TextureOverrideFetch]
+hash = a6666666
+PoolAlias = ref PoolItems
+PoolAlias[0:1] = ref ps-t[3:4] unless_null
+ps-t[5:6] = ref PoolItems[0:1]
+)ini"}},true);
+ e.start();
+ const auto draw=[&](uint32_t hash){
+  auto info=drawOf({{"ib",Ref::game(hash)},{"ps-t0",Ref::game(9)},
+                    {"ps-t3",Ref::game(10)},{"ps-t4",Ref::game(11)}},{"ib"});
+  info.live=true;return e.draw(info);
+ };
+ CHECK(!draw(0xa1111111).unsupported);
+ auto read=draw(0xa2222222);
+ CHECK_EQ(read.bindings.at("ps-t3").resource,"resourcefirst");
+ CHECK(read.bindings.at("ps-t4")==Ref::game(11));
+ CHECK_EQ(var(e,"$same"),1.f);CHECK_EQ(var(e,"$size"),2.f);CHECK_EQ(var(e,"$value"),7.f);
+ CHECK_EQ(e.persistent().at("$poolitems[0]"),7.f);
+ auto copy=draw(0xa3333333);
+ CHECK_EQ(copy.bindings.at("ps-t0").resource,"resourcesecond");
+ CHECK_EQ(copy.bindings.at("ps-t1").resource,"resourcefirst");
+ CHECK_EQ(var(e,"$size"),2.f);
+ CHECK(draw(0xa4444444).bindings.at("ps-t0")==Ref::game(9));
+ CHECK_EQ(var(e,"$value"),7.f);CHECK_EQ(var(e,"$same"),0.f);
+ CHECK_EQ(e.persistent().at("$poolitems[0]"),0.f);
+ CHECK(draw(0xa5555555).unsupported);
+ CHECK_EQ(e.pool("poolcopy","")->state.size,2u);
+ CHECK(e.resourceBindings("poolitems").count(e.pool("poolitems","")->key(1))==0);
+ const auto fetched=draw(0xa6666666);
+ CHECK(fetched.bindings.at("ps-t5")==Ref::game(10));
+ CHECK(fetched.bindings.at("ps-t6")==Ref::game(11));
+}
+
 static void indirectCommands(){
  Engine e;
  e.load({{"",R"ini(
@@ -1510,6 +1590,7 @@ endif
 int main(){
  namedPresets();
  resourcePools();
+ poolAliasesAndRanges();
  indirectCommands();
  sampledDescriptionRules();
  explicitPointerRegions();
