@@ -26,3 +26,6 @@ Thumbs.db
 __pycache__/
 *.pyc
 *.log
+
+# Local documentation
+/README.local.md
