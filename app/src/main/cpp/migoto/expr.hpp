@@ -68,7 +68,7 @@ inline const std::vector<std::pair<std::vector<OpName>,bool>>& binaryPasses(){st
 inline const std::vector<const char*>& operatorTokens(){static const std::vector<const char*> v={"===","!==","<<",">>","==","!=","//","<=",">=","&&","||","**",
  "(",")","!","~","&","|","^","*","/","%","+","-","<",">"};return v;}
 
-enum class ResourceProperty {Width,Height,Array,Mips,Size,Filter,Index,Identity,Variable};
+enum class ResourceProperty {Width,Height,Array,Mips,Size,Offset,Stride,Filter,Index,Identity,Variable};
 
 struct Node {
  enum Kind {Value,Variable,Param,Key,Slot,Property,Pool,Unary,Binary} kind=Value;
@@ -246,6 +246,8 @@ inline Expression parseExpression(const std::string& text,const Resolver& resolv
     else if(member=="array"){node->property=ResourceProperty::Array;}
     else if(member=="mips"){node->property=ResourceProperty::Mips;}
     else if(member=="size"){node->property=ResourceProperty::Size;}
+    else if(member=="offset"){node->property=ResourceProperty::Offset;}
+    else if(member=="stride"){node->property=ResourceProperty::Stride;}
     else{throw ResourceSyntaxError("未支持的资源属性："+node->slot+"->"+member,pos+begin);}
     node->kind=Node::Property;
    }

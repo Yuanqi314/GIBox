@@ -1447,10 +1447,43 @@ drawinstancedindirect = ResourceArguments, 6
  CHECK(e.draw(draw).unsupported);
 }
 
+static void sampledDescriptionRules(){
+ Engine e;
+ e.load({{"",R"ini(
+[Constants]
+global $order = 0
+[TextureOverrideHash]
+hash = 11111111
+$order = $order * 10 + 1
+[TextureOverrideDescription]
+match_type = Texture2D
+match_width = 128
+match_height = >= 64
+match_array = 1
+match_mips = != 1
+match_priority = -5
+$order = $order * 10 + 2
+[TextureOverrideUnverified]
+match_type = Texture2D
+match_width = 128
+match_format = R8_TYPELESS
+$order = 99
+)ini"}},true);
+ e.start();
+ auto draw=drawOf({{"ps-t0",Ref::game(0x11111111)}},{"ps-t0"});draw.live=true;
+ draw.sampledShapes["ps-t0"]={128,64,1,3};
+ e.draw(draw);CHECK_EQ(var(e,"$order"),12.f);
+ draw.sampledShapes["ps-t0"].mips=1;
+ e.draw(draw);CHECK_EQ(var(e,"$order"),121.f);
+ draw.sampledShapes["ps-t0"].mips=3;draw.bindings.at("ps-t0").hashKnown=false;
+ e.draw(draw);CHECK_EQ(var(e,"$order"),1212.f);
+}
+
 int main(){
  namedPresets();
  resourcePools();
  indirectCommands();
+ sampledDescriptionRules();
  expressions();namespaces();conditions();prePost();customShaders();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "

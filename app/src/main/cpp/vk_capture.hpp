@@ -164,6 +164,7 @@ struct Registration {
 };
 struct ResourceSample {ResourceMatch identity;bool compute=false;uint64_t pass=0;uint32_t first=0,count=0;};
 struct ResourceBinding {ResourceKind kind;uint64_t handle=0,offset=0,size=~0ull,generation=0;};
+struct SampledShape {uint32_t width,height,layers,mips;uint64_t generation;};
 struct SkinInputIdentity {
  uint64_t generation=0,revision=0,bytes=0;
  std::optional<uint32_t> hash;
@@ -726,6 +727,15 @@ public:
    if(!ref->size||ref->size>available)return {};
   }
   return ref;
+ }
+ std::optional<SampledShape> sampledShape(uint64_t view){
+  std::lock_guard<std::mutex> lock(m);
+  const auto bound=views.find(view);
+  if(bound==views.end())return {};
+  const auto image=images.find(bound->second.image);
+  if(image==images.end()||image->second.generation!=bound->second.generation)return {};
+  const auto& source=image->second;
+  return SampledShape{source.width,source.height,source.layers,source.mips,bound->second.id};
  }
  std::optional<ResourceBinding> boundDrawVertex(uintptr_t command,unsigned slot){
   std::lock_guard<std::mutex> lock(m);

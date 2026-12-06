@@ -175,6 +175,7 @@ struct DrawInfo {
  std::string vulkanMatch{};
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
+ std::map<std::string,ImageDimensions> sampledShapes{};
  std::function<std::optional<float>(const Ref&,uint64_t)> readCpuBuffer{};
  std::function<Ref(const std::string&)> bufferAt{};
  std::function<Ref(const std::string&)> sampledAt{};
@@ -352,7 +353,18 @@ struct ListSection {std::string name,ns;CommandList pre,post;std::deque<Var> loc
 
 struct FuzzyNumber {enum Op {Any,Eq,Ne,Lt,Le,Gt,Ge} op=Any;uint32_t value=0;
  bool matches(uint32_t v)const{switch(op){case Any:return true;case Eq:return v==value;case Ne:return v!=value;case Lt:return v<value;case Le:return v<=value;case Gt:return v>value;case Ge:return v>=value;}return false;}};
-struct TextureOverride {ListSection* list=nullptr;std::string name;uint32_t hash=0;int priority=0;float filterIndex=FLT_MAX;bool drawMatch=false;std::map<std::string,FuzzyNumber> match;std::string vulkanMatch;};
+inline std::optional<FuzzyNumber> fuzzyNumber(std::string text){
+ const std::pair<std::string_view,FuzzyNumber::Op> operators[]={
+  {"<=",FuzzyNumber::Le},{">=",FuzzyNumber::Ge},{"==",FuzzyNumber::Eq},{"!=",FuzzyNumber::Ne},
+  {"=",FuzzyNumber::Eq},{"!",FuzzyNumber::Ne},{"<",FuzzyNumber::Lt},{">",FuzzyNumber::Gt}};
+ FuzzyNumber number;number.op=FuzzyNumber::Eq;
+ for(const auto& [token,op]:operators)if(text.compare(0,token.size(),token)==0){number.op=op;text=trim(text.substr(token.size()));break;}
+ const auto parsed=std::from_chars(text.data(),text.data()+text.size(),number.value);
+ return parsed.ec==std::errc{}&&parsed.ptr==text.data()+text.size()?std::optional(number):std::nullopt;
+}
+struct TextureOverride {ListSection* list=nullptr;std::string name;uint32_t hash=0;int priority=0;float filterIndex=FLT_MAX;bool drawMatch=false;std::map<std::string,FuzzyNumber> match;std::string vulkanMatch;
+ std::array<FuzzyNumber,3> shape{};  // height, array layers and mip levels, indexed by exact width
+};
 
 struct Transition {float start=0,target=0;double activation=0;int time=-1;bool cosine=false;};
 struct Preset {
@@ -412,6 +424,7 @@ public:
  std::map<std::string,ResourcePool> pools;
  std::shared_ptr<const CpuBuffers> cpuBuffers;
  std::map<uint32_t,std::vector<TextureOverride>> overrides;    // sorted by (match_priority, section name)
+ std::map<uint32_t,std::vector<TextureOverride>> sampledOverrides;
  std::vector<KeySection> keys;
  std::map<std::string,FramePreset> framePresets;
  Buttons lastPhysical;
@@ -536,15 +549,20 @@ public:
   if(publicScope&&!resources.count(key))return publicScope->readPackedBuffer(key,offset);
   return {};
  }
+ bool matchesDraw(const TextureOverride& t,const DrawInfo* d){
+  if(d&&d->live&&!t.vulkanMatch.empty()&&t.vulkanMatch!=d->vulkanMatch)return false;
+  if(!t.drawMatch)return true;
+  if(!d)return false;
+  for(const auto& m:t.match){
+   const auto c=d->call.find(m.first);
+   if(c==d->call.end()){limitation(t.name,"match_"+m.first+" 需要绘制调用的 "+m.first+"，但适配层未提供");return false;}
+   const double value=c->second;
+   if(!(value>=0&&value<=UINT32_MAX&&m.second.matches(uint32_t(value))))return false;
+  }
+  return true;
+ }
  std::vector<const TextureOverride*> matches(uint32_t hash,const DrawInfo* d){std::vector<const TextureOverride*> out;auto it=overrides.find(hash);if(it==overrides.end())return out;
-  for(auto& t:it->second){
-   if(d&&d->live&&!t.vulkanMatch.empty()&&t.vulkanMatch!=d->vulkanMatch)continue;
-   if(t.drawMatch){if(!d)continue;bool ok=true;for(auto& m:t.match){auto c=d->call.find(m.first);
-     if(c==d->call.end()){limitation(t.name,"match_"+m.first+" 需要绘制调用的 "+m.first+"，但适配层未提供");ok=false;break;}
-     const double value=c->second;
-     ok=ok&&value>=0&&value<=0xffffffffu&&m.second.matches(uint32_t(value));}
-    if(!ok)continue;}
-   out.push_back(&t);}
+  for(auto& t:it->second){if(matchesDraw(t,d)){out.push_back(&t);}}
   return out;}
  std::vector<const TextureOverride*> boundMatches(const Ref& ref,const DrawInfo* d,const std::string& slot){
   auto out=ref.hashKnown?matches(ref.hash,d):std::vector<const TextureOverride*>{};
@@ -554,11 +572,11 @@ public:
    for(auto* rule:publicScope->matches(ref.hash,d)){if(publicOverrides.count(rule->name)){out.push_back(rule);}}
    if(out.size()!=local){std::sort(out.begin(),out.end(),ordered);}
   }
-  if(!d||d->vulkanSlotMatches.empty())return out;
-  const auto aliases=d->vulkanSlotMatches.find(slot);
+  if(!d)return out;
   const auto prior=d->bindings.find(slot);
-  if(aliases==d->vulkanSlotMatches.end()||prior==d->bindings.end()||!(prior->second==ref))return out;
-  for(const auto& alias:aliases->second){
+  if(prior==d->bindings.end()||prior->second!=ref)return out;
+  const auto aliases=d->vulkanSlotMatches.find(slot);
+  if(aliases!=d->vulkanSlotMatches.end())for(const auto& alias:aliases->second){
    const auto append=[&](const auto& source){
     if(auto rules=source.find(alias.first);rules!=source.end())for(const auto& rule:rules->second){
      // The Vulkan adapter already verified the selector and draw range for this slot.
@@ -568,7 +586,19 @@ public:
    append(overrides);
    if(publicScope&&publicOverrides.count(alias.second)){append(publicScope->overrides);}
   }
-  std::sort(out.begin(),out.end(),ordered);
+  if(aliases!=d->vulkanSlotMatches.end()){std::sort(out.begin(),out.end(),ordered);}
+  // At draw time XXMI runs hash matches first, followed by description matches.
+  if(ref.kind==Ref::Game&&!sampledOverrides.empty()){
+   const auto desc=d->sampledShapes.find(slot);
+   if(desc!=d->sampledShapes.end()){
+    const auto& shape=desc->second;
+    if(const auto rows=sampledOverrides.find(shape.width);rows!=sampledOverrides.end())for(const auto& rule:rows->second){
+     if(rule.shape[0].matches(shape.height)&&rule.shape[1].matches(shape.layers)&&rule.shape[2].matches(shape.mips)&&matchesDraw(rule,d)){
+      out.push_back(&rule);
+     }
+    }
+   }
+  }
   return out;
  }
 
@@ -1451,14 +1481,18 @@ inline float RunState::slotFilter(const std::string& slot){
 inline float RunState::resourceProperty(const std::string& slot,ResourceProperty member){
  auto ref=resolveResource(*this,slot);
  if(emptyResource(e,ref))return -2.f;
- if(member==ResourceProperty::Size&&ref.kind==Ref::Mod&&!ref.buffer&&draw&&draw->resolveBuffer){
+ const bool bufferProperty=member==ResourceProperty::Size||member==ResourceProperty::Offset||member==ResourceProperty::Stride;
+ if(bufferProperty&&ref.kind==Ref::Mod&&!ref.buffer&&draw&&draw->resolveBuffer){
   const auto buffer=draw->resolveBuffer(ref);
   if(buffer.error){resourceUnsupported(*this,slot,buffer.error);return -1.f;}
   if(buffer.ref.buffer){ref=buffer.ref;}
  }
  if(ref.buffer){
   if(!resourceVisible(*this,ref,slot))return -1.f;
-  return member==ResourceProperty::Size?float(ref.buffer.size):-4.f;
+  if(member==ResourceProperty::Size)return float(ref.buffer.size);
+  if(member==ResourceProperty::Offset)return float(ref.buffer.offset);
+  if(member==ResourceProperty::Stride)return ref.buffer.stride?float(ref.buffer.stride):-1.f;
+  return -4.f;
  }
  if(ref.kind==Ref::Attachment&&draw&&draw->describeAttachment){
   if(const auto dimensions=draw->describeAttachment(ref.attachment))switch(member){
@@ -1799,21 +1833,30 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
 inline void Engine::parseTextureOverride(const Section& s,ListSection& ls){
  std::map<std::string,std::string> kv;for(auto& l:s.lines)if(l.hasEquals&&overrideKeys().count(lower(l.key))){std::string k=lower(l.key);
   if(kv.count(k))warning("["+s.name+"]","非命令列表键重复："+k);else kv[k]=lower(l.val);}
- if(!kv.count("hash")){for(auto& f:kv)if(startsWith(f.first,"match_")&&f.first.find("_first_")==std::string::npos&&f.first.find("_count")==std::string::npos){
-   limitation("["+s.name+"]","模糊资源匹配（无 hash）需要 D3D 资源描述，未移植");return;}
-  warning("["+s.name+"]","TextureOverride 缺少 hash");return;}
- TextureOverride t;t.list=&ls;t.name=s.name;t.hash=uint32_t(std::strtoul(kv["hash"].c_str(),nullptr,16));
+ const bool hashed=kv.count("hash");
+ TextureOverride t;t.list=&ls;t.name=s.name;
+ if(hashed){t.hash=uint32_t(std::strtoul(kv["hash"].c_str(),nullptr,16));}
  if(auto gpu=kv.find("match_vulkan");gpu!=kv.end()){t.vulkanMatch=trim(gpu->second);}
  if(kv.count("match_priority"))t.priority=std::atoi(kv["match_priority"].c_str());
  if(kv.count("filter_index")){bool ok;float f=staticValue(kv["filter_index"],s.ns,"["+s.name+"] filter_index",ok);if(ok)t.filterIndex=f;}
  for(const char* m:{"first_vertex","first_index","first_instance","vertex_count","index_count","instance_count"}){auto it=kv.find(std::string("match_")+m);if(it==kv.end())continue;
-  FuzzyNumber f;std::string v=it->second;size_t p=0;
-  if(startsWith(v,"<=")){f.op=FuzzyNumber::Le;p=2;}else if(startsWith(v,">=")){f.op=FuzzyNumber::Ge;p=2;}else if(startsWith(v,"=")){f.op=FuzzyNumber::Eq;p=1;}
-  else if(startsWith(v,"!")){f.op=FuzzyNumber::Ne;p=1;}else if(startsWith(v,"<")){f.op=FuzzyNumber::Lt;p=1;}else if(startsWith(v,">")){f.op=FuzzyNumber::Gt;p=1;}else f.op=FuzzyNumber::Eq;
-  v=trim(v.substr(p));char* end=nullptr;unsigned long n=std::strtoul(v.c_str(),&end,10);
-  if(v.empty()||*end){limitation("["+s.name+"]","match_"+std::string(m)+" = "+it->second+"：字段表达式未移植");continue;}
-  f.value=uint32_t(n);t.match[m]=f;t.drawMatch=true;}
- overrides[t.hash].push_back(t);}
+  const auto value=fuzzyNumber(it->second);
+  if(!value){limitation("["+s.name+"]","match_"+std::string(m)+" = "+it->second+"：不支持该字段表达式");return;}
+  t.match[m]=*value;t.drawMatch=true;}
+ if(hashed){overrides[t.hash].push_back(std::move(t));return;}
+ const auto width=fuzzyNumber(kv["match_width"]);
+ if(!referenceOnly||kv["match_type"]!="texture2d"||!width||width->op!=FuzzyNumber::Eq||!width->value){
+  limitation(s.name,"无 hash 的 Vulkan 采样纹理规则需要 Texture2D 类型和精确宽度");return;
+ }
+ for(const auto& [key,value]:kv){
+  if(!startsWith(key,"match_")||key=="match_type"||key=="match_width"||key=="match_priority"||t.match.count(key.substr(6)))continue;
+  const auto field=key=="match_height"?0u:key=="match_array"?1u:key=="match_mips"?2u:3u;
+  const auto match=fuzzyNumber(value);
+  if(field>=t.shape.size()||!match){limitation(s.name,"无法验证 Vulkan 资源描述条件 "+key);return;}
+  t.shape[field]=*match;
+ }
+ sampledOverrides[width->value].push_back(std::move(t));
+}
 
 inline void Engine::parsePool(const Section& s){
  ResourcePool entry;
@@ -2034,7 +2077,9 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
    }
   }
  }
- for(auto& kv:overrides)std::stable_sort(kv.second.begin(),kv.second.end(),[](const TextureOverride& a,const TextureOverride& b){return a.priority!=b.priority?a.priority<b.priority:a.name<b.name;});
+ for(auto* rules:{&overrides,&sampledOverrides})for(auto& kv:*rules){
+  std::stable_sort(kv.second.begin(),kv.second.end(),[](const TextureOverride& a,const TextureOverride& b){return std::tie(a.priority,a.name)<std::tie(b.priority,b.name);});
+ }
  if(!libraryPaths.empty())if(const auto* present=ini.find("present")){
   // A library that only publishes observations can still update when another library's GPU work cannot be recorded.
   for(size_t start=0;start<present->lines.size();){
