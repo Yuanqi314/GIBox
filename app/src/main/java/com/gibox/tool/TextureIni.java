@@ -53,7 +53,7 @@ final class TextureIni {
             String value=line.substring(eq+1);
             int comment=value.indexOf(';');
             if(comment>=0)value=value.substring(0,comment);
-            if(value.trim().equalsIgnoreCase("buffer"))declared.add(section);
+            if(value.trim().equalsIgnoreCase("buffer")||value.trim().equalsIgnoreCase("structuredbuffer"))declared.add(section);
             section="";
         }
         return declared;
@@ -302,7 +302,9 @@ final class TextureIni {
         for(int i=0;i<inis.size();i++){
             String ns=namespaces.get(i);
             String section="";
-            for(String raw:sources.get(i).split("\\R")){
+            String[] lines=sources.get(i).split("\\R");
+            Set<String> declaredBuffers=fileBufferSections(lines);
+            for(String raw:lines){
                 String line=ModelConverter.clean(raw);
                 if(line.startsWith("[")){
                     int end=line.indexOf(']');
@@ -311,9 +313,22 @@ final class TextureIni {
                 }
                 int eq=line.indexOf('=');
                 if(eq>=0&&shaderSection(section))program.shaderLine(inis.get(i),ns,section,line,eq);
+                if(eq<0||!declaredBuffers.contains(section)||!line.substring(0,eq).trim().equalsIgnoreCase("filename"))continue;
+                String path=line.substring(eq+1).replace("\"","").trim();
+                if(lower(path).matches(".*\\.(ib|vb[0-9]*)"))continue;
+                try{
+                    File source=program.resolve(inis.get(i),path);
+                    if(source.isFile()&&source.length()>0&&source.length()<=(64L<<10)){
+                        String key=ns.isEmpty()?section:"resource\\"+lower(ns)+"\\"+section.substring(8);
+                        program.buffers.putIfAbsent(key,source);
+                    }
+                }catch(IllegalArgumentException error){
+                    log.append("模型 INI Buffer：").append(error.getMessage()).append('\n');
+                }
             }
         }
         if(!program.shaders.isEmpty()||!program.shaderErrors.isEmpty())program.writeShaders(out,manifest,log);
+        program.writeBuffers(out,manifest,log);
     }
 
     private void writeShaders(File dir,Map<String,Object> manifest,StringBuilder log) throws Exception {

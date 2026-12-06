@@ -20,8 +20,8 @@
 extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputKey(JNIEnv*,jclass,jint code,jboolean down){
  ms::uiInput().key(unsigned(code),down==JNI_TRUE);
 }
-extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputWindow(JNIEnv*,jclass,jint width,jint height){
- ms::uiInput().window(unsigned(std::max(0,width)),unsigned(std::max(0,height)));
+extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputWindow(JNIEnv*,jclass,jint width,jint height,jint dpi){
+ ms::uiInput().window(unsigned(std::max(0,width)),unsigned(std::max(0,height)),unsigned(std::max(0,dpi)));
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_com_gibox_tool_NativeBridge_inputMotion(JNIEnv*,jclass,jfloat sx,jfloat sy,jfloat x,jfloat y,
                                                                                   jboolean mouse,jboolean visible,jboolean requireHit){

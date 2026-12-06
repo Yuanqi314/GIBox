@@ -1908,12 +1908,12 @@ static void publicObservationTrial(){
   "namespace = Observations\n[Constants]\nglobal $d = 0\nglobal $c = 0\nglobal $missing = 0\nglobal $stored = 0\nglobal $region = 0\n"
   "[ResourceObserved]\ntype = StructuredBuffer\narray = 1\ndata = R32_FLOAT 0.375\n"
   "[ShaderOverrideFilter]\n"+ps+"filter_index = 7\n"
-  "[ShaderOverrideRender]\n"+ps+"if ps == 7\n$d = vertex_count\nendif\npost $d = $d + 1\n"
+  "[ShaderOverrideRender]\n"+ps+"if ps == 7 && draw_type == 1\n$d = vertex_count\nendif\npost $d = $d + 1\n"
   "[TextureOverrideStored]\nhash = 00000001\nmatch_vulkan = ps:"+hash+"\nstore = $stored, ResourceObserved, 0\n"
   "[TextureOverrideIndexed]\nhash = 00000002\nmatch_vulkan = ib:00123456\nmatch_first_index = 3\nmatch_index_count = 6\n$region = 2\n"
   "[ShaderOverrideUnavailable]\n"+ps+"$missing = 5\n$missing = cursor_x\n"
   "[ShaderOverrideGpu]\n"+ps+"draw = 3, 0\n"
-  "[ShaderOverrideDispatch]\n"+cs+"$c = thread_group_count_x\npost $c = $c + 1\n",true}});
+  "[ShaderOverrideDispatch]\n"+cs+"if draw_type == 8\n$c = thread_group_count_x\nendif\npost $c = $c + 1\n",true}});
  const auto program=publicIniProgram("fixture/observation-public-libraries",libraries);
  assert(program->observedSections.size()==5&&program->indexObservers.count(0x123456));
  auto& dev=tintState().devices[device];

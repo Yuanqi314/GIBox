@@ -783,9 +783,23 @@ public final class CompatibilityTest {
            "Component uses a real draw replay with the default converter: "+log);
         ok(new ProcessBuilder(nativeChecker,componentLoop.getAbsolutePath()).inheritIO().start().waitFor()==0,"native animated Component model");
     }
+    private static void modelTextBuffers(File base)throws Exception {
+        File source=new File(base,"text-source"),output=new File(base,"text-output");
+        ok(source.mkdir()&&output.mkdir(),"create text fixture");
+        byte[] text="Shared text\r\nSecond line".getBytes(StandardCharsets.UTF_8);
+        File ini=new File(source,"Example.ini");
+        GimiPatternsTest.put(source,"guide.md",text);
+        Map<String,Object> logic=new LinkedHashMap<>();
+        TextureIni.writeModelStages(source,null,null,Collections.singletonList(ini),
+            Collections.singletonList("[ResourceGuide]\ntype = Buffer\nformat = R8_UINT\nfilename = guide.md\n"),
+            Collections.singletonList("mymod"),output,logic,new StringBuilder());
+        Map<String,Object> buffer=Json.obj(Json.arr(logic.get("gpuBuffers"),"gpuBuffers",1,1).get(0),"buffer");
+        ok(buffer.get("resource").equals("resource\\mymod\\guide"),"text buffer's original namespace");
+        ok(Arrays.equals(text,Files.readAllBytes(new File(output,(String)buffer.get("file")).toPath())),"text buffer bytes");
+    }
     public static void main(String[] args)throws Exception{
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{logicKeys();legacy(base);materialSnapshots(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space)");}
+        try{logicKeys();legacy(base);materialSnapshots(base);modelTextBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}
     }
 }

@@ -4816,13 +4816,14 @@ struct PublicPass {
    }catch(...){observed.reset();}
   }
   if(!observed)return;
+  observed->callerGeometry=migoto::DrawArguments{draw.indexed,draw.count,draw.instances,draw.first,draw.firstInstance,draw.baseVertex};
   run(false,{{draw.indexed?"index_count":"vertex_count",float(draw.count)},
              {draw.indexed?"first_index":"first_vertex",float(draw.first)},
              {"instance_count",float(draw.instances)},{"first_instance",float(draw.firstInstance)}});
  }
  void dispatch(uint32_t x,uint32_t y,uint32_t z) noexcept{
   if(!observed)return;
-  run(false,{{"thread_group_count_x",float(x)},{"thread_group_count_y",float(y)},{"thread_group_count_z",float(z)}});
+  run(false,{{"draw_type",8.f},{"thread_group_count_x",float(x)},{"thread_group_count_y",float(y)},{"thread_group_count_z",float(z)}});
  }
  ~PublicPass(){if(begun){run(true);}}
 };
@@ -8659,6 +8660,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
    observed.call={{draw.indexed?"index_count":"vertex_count",float(draw.count)},
                   {draw.indexed?"first_index":"first_vertex",float(first)},
                   {"instance_count",float(draw.instances)},{"first_instance",float(draw.firstInstance)}};
+   observed.callerGeometry=migoto::DrawArguments{draw.indexed,draw.count,draw.instances,draw.first,draw.firstInstance,draw.baseVertex};
    auto& logic=device.textureLogic[{textureKey(profile),original}];
    if(!original){
     syncTextureLogic(device,logic,program,profile,false);
@@ -9619,7 +9621,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  }
  migoto::DrawInfo draw;draw.live=true;draw.shaderRegex=bool(profile.effectLibraries);draw.packedMaterials=true;
  draw.checks=match.pass->checks;draw.vulkanMatch=match.gpu;
- if(draw.shaderRegex){draw.callerGeometry=callerGeometry;}
+ draw.callerGeometry=callerGeometry;
  draw.shaderParams=bool(profile.shaderAssets);
  if(profile.shaderAssets){
   draw.skinShaderResources=[&profile](const auto& stack){
@@ -10836,6 +10838,51 @@ void readInlineBuffers(ShaderResourceAssets& assets,const std::map<std::string,m
   if(!asset->bytes.empty()){assets.buffers.emplace(name,std::move(asset));}
  }
 }
+void readModelBuffers(ShaderResourceAssets& assets,const std::map<std::string,migoto::ResourceDef>& resources,
+                      const Json& manifest,const std::string& dir,std::vector<std::string>& errors){
+ const auto& packed=manifest.at("gpuBuffers");
+ if(packed.type!=Json::Array||packed.array.size()>128)return;
+ for(size_t i=0;i<packed.array.size();++i){
+  const auto& row=packed.array[i];
+  const auto name=migoto::lower(texdiag::str(row,"resource"));
+  const auto definition=resources.find(name);
+  if(definition==resources.end()||assets.buffers.count(name))continue;
+  const auto& fields=definition->second.values;
+  const auto value=[&](const char* key){
+   const auto at=fields.find(key);
+   return at==fields.end()?std::string{}:migoto::lower(migoto::trim(at->second));
+  };
+  const auto number=[&](const char* key)->unsigned{
+   const auto source=value(key);
+   if(source.empty())return 0;
+   unsigned result=0;
+   const auto parsed=std::from_chars(source.data(),source.data()+source.size(),result);
+   ms::require(parsed.ec==std::errc{}&&parsed.ptr==source.data()+source.size()&&result,key+std::string(" 无效"));
+   return result;
+  };
+  try{
+   const auto type=value("type");
+   ms::require((type=="buffer"||type=="structuredbuffer")&&!value("filename").empty()&&value("data").empty(),"不是只读文件 Buffer");
+   const auto size=texdiag::num(row,"bytes",0);
+   const auto file="buffers/"+std::to_string(i)+".bin";
+   ms::require(size>0&&size<=65536&&texdiag::str(row,"file")==file,"Buffer 文件或大小无效");
+   auto geometry=std::make_shared<IniGeometry>();
+   auto format=value("format");
+   if(migoto::startsWith(format,"dxgi_format_")){format.erase(0,12);}
+   geometry->typedFormat=iniTypedFormat(format);
+   ms::require(format.empty()||format=="unknown"||geometry->typedFormat!=VK_FORMAT_UNDEFINED,"Buffer 格式不支持");
+   geometry->stride=number("stride");
+   const auto count=number("array"),element=vertexFormatBytes(geometry->typedFormat);
+   if(!geometry->stride){geometry->stride=element?element:count&&size%count==0?unsigned(size/count):0;}
+   ms::require(!geometry->stride||size%geometry->stride==0,"Buffer 长度和 stride 不相符");
+   ms::require(!count||!geometry->stride||uint64_t(count)*geometry->stride==uint64_t(size),"Buffer 的元素数不匹配");
+   geometry->texels=geometry->stride&&geometry->stride==element;
+   geometry->bytes=read(dir+"/"+file,size_t(size));
+   ms::require(geometry->bytes.size()==size_t(size),"Buffer 数据不完整");
+   assets.buffers.emplace(name,std::move(geometry));
+  }catch(const std::exception& error){errors.push_back(name+"："+error.what());}
+ }
+}
 customShader::ShaderPtr parseCustomShader(const std::string& name,const migoto::Section& section,const GraphicsStages* assets,
                                           bool boundedTextLayout=false,bool cpuText=false){
  auto shader=std::make_shared<customShader::Shader>();
@@ -11911,6 +11958,9 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
   }
   if(shaderAssets){
    readInlineBuffers(*shaderAssets,definitions.resources);
+   const auto manifest=JsonParser(manifestText(dir)).parse();
+   require(jstr(manifest,"generation",64)==model.generation,"模型 Buffer 清单已更新，等待重新加载");
+   readModelBuffers(*shaderAssets,definitions.resources,manifest.at("logic"),dir,shaderErrors);
    shaderAssets->computeImages=(modelStates&&usesWritableImages(*modelStates))||(publicIni&&usesWritableImages(publicIni->modelStates));
    for(const auto& [name,ref]:model.presentTextures){
     const bool linear=ref.linear(false);

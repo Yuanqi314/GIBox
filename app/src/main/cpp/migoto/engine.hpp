@@ -130,6 +130,10 @@ struct DrawArguments {
  bool indexed=false;
  uint32_t count=0,instances=1,first=0,firstInstance=0;
  int32_t baseVertex=0;
+ // XXMI DrawCallInfo.h exposes Draw through DrawIndexedInstanced as values 1 to 4.
+ float drawType()const{
+  return float(1+unsigned(indexed)+2*unsigned(instances!=1||firstInstance!=0));
+ }
 };
 
 // One draw as the adapter sees it: what the game bound, the draw arguments it knows, and the order in which the
@@ -1122,6 +1126,8 @@ inline RunState::RunState(Engine& engine):e(engine){}
 inline float RunState::keywordValue(const Keyword& k){std::string n=k.name;
  if(k.scope==Scope::Frame){if(n=="time")return float(e.nowSeconds);if(n=="frame_time")return e.frameTime;if(n=="fps")return e.fps;return float(e.frameNumber);}
  if(k.scope==Scope::Draw){if(!draw)return 0;auto it=draw->call.find(n);if(it!=draw->call.end())return it->second;
+  if(n=="draw_type"&&draw->callerGeometry){return draw->callerGeometry->drawType();}
+  if((n=="draw_type"&&draw->presentGraphics)||(n=="indirect_offset"&&draw->callerGeometry))return 0;
   if(result){
    result->unsupported=true;
    if(n=="vs"||n=="ps"){result->unsupportedCommands.push_back(n+" 缺少经 Vulkan Shader hash 验证的 filter_index");}

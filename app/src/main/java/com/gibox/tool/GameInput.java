@@ -52,7 +52,9 @@ final class GameInput implements InvocationHandler {
     }
 
     private void measure() {
-        if (NativeBridge.inputReady()) NativeBridge.inputWindow(decor.getWidth(), decor.getHeight());
+        if (NativeBridge.inputReady()) {
+            NativeBridge.inputWindow(decor.getWidth(), decor.getHeight(), decor.getResources().getDisplayMetrics().densityDpi);
+        }
     }
 
     @Override public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {

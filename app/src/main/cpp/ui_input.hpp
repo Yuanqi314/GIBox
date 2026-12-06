@@ -14,6 +14,7 @@ namespace ms {
 
 struct UiPointer {
  unsigned width=0,height=0;
+ unsigned dpi=96;
  float screenX=0,screenY=0,x=0,y=0;
  bool valid=false,mouse=false,visible=false;
 
@@ -21,6 +22,8 @@ struct UiPointer {
   auto& host=engine.host;
   if(renderWidth&&renderHeight){host["res_width"]=float(renderWidth);host["res_height"]=float(renderHeight);}
   host["window_width"]=float(width?width:renderWidth);host["window_height"]=float(height?height:renderHeight);
+  host["effective_dpi"]=float(dpi);
+  host["cursor_hotspot_x"]=0;host["cursor_hotspot_y"]=0;
   host["cursor_showing"]=valid&&mouse&&visible?1.f:0.f;
   if(valid&&width&&height){
    host["cursor_screen_x"]=screenX;host["cursor_screen_y"]=screenY;
@@ -82,10 +85,11 @@ public:
   std::lock_guard<std::mutex> lock(mutex);
   if(buttons[code]!=pressed){buttons[code]=pressed;remember();}
  }
- void window(unsigned width,unsigned height){
+ void window(unsigned width,unsigned height,unsigned dpi=96){
   std::lock_guard<std::mutex> lock(mutex);
   if(pointer.width!=width||pointer.height!=height){++viewport;pointer.valid=false;regions.clear();}
   pointer.width=width;pointer.height=height;
+  pointer.dpi=dpi?dpi:96;
  }
  bool motion(float sx,float sy,float x,float y,bool mouse,bool visible,bool requireHit=false){
   if(!std::isfinite(sx)||!std::isfinite(sy)||!std::isfinite(x)||!std::isfinite(y))return false;
