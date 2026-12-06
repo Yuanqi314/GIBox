@@ -14,6 +14,8 @@ import zlib
 
 
 ROOT = Path(__file__).resolve().parents[1] / "third_party/gimi-libraries"
+TEXT_BACKEND = Path(__file__).resolve().parent / "shaders/gimi_text.hlsl"
+TEXT_RENDER = "customshader\\gimiv8\\rendertext"
 
 
 def digest(data):
@@ -88,6 +90,28 @@ def sections(root, inis):
 
 def qualified(prefix, namespace, section):
     return f"{prefix}\\{namespace}\\{section[len(prefix):]}" if namespace else section
+
+
+def android_ini(ini):
+    source = ini.read_text(encoding="utf-8-sig")
+    namespace, section, output = "", "", []
+    for line in source.splitlines(keepends=True):
+        code = line.strip().lower()
+        if code.startswith("["):
+            section = code[1:].partition("]")[0]
+        key, equals, value = (part.strip() for part in code.partition("="))
+        if not section and key == "namespace":
+            namespace = value
+        if namespace == "gimiv8" and equals:
+            if section == "commandlistrendertext" and (key, value) == ("run", "customshaderformattext"):
+                continue
+            if section == "customshaderrendertext":
+                if key in ("depth_clip_enable", "gs-t112"):
+                    continue
+                if key in ("gs", "topology"):
+                    line = "gs = null\n" if key == "gs" else "topology = triangle_list\n"
+        output.append(line)
+    return "".join(output)
 
 
 def dependency(root, parent, value, locked):
@@ -211,15 +235,19 @@ def package(output):
         for i, ini in enumerate(inis):
             name = f"source-{i}.ini"
             path = ini.relative_to(ROOT).as_posix().replace("/", "\\")
-            shutil.copyfile(ini, pack / name)
+            (pack / name).write_text(android_ini(ini), encoding="utf-8")
             includes.append({"file": name, "path": path})
 
         modules, shader_sources = [], []
         stages = {"vs": ("vert", "VERTEX_SHADER"), "ps": ("frag", "PIXEL_SHADER"),
                   "cs": ("comp", "COMPUTE_SHADER")}
         for section, stage, source, deps in shaders(ROOT, entries, locked):
+            original_source = source.relative_to(ROOT).as_posix()
+            android_text = section == TEXT_RENDER and stage in ("vs", "ps")
+            if android_text:
+                source, deps = TEXT_BACKEND, []
             shader_sources.append({"section": section, "stage": stage,
-                                   "source": source.relative_to(ROOT).as_posix(), "includes": deps,
+                                   "source": original_source, "includes": deps,
                                    "status": "spirv" if stage in stages else "source-only"})
             if stage not in stages:
                 continue
@@ -256,6 +284,7 @@ def package(output):
                      "character": 10000000, "rules": [], "resources": [], "variables": []},
             "gpuComponent": 2, "gpuIncludes": includes, "gpuShaderVersion": 1, "gpuShaders": modules,
             "gpuShaderSources": shader_sources,
+            "giboxCpuText": 1,
             "gpuPublicAssets": assets, "gpuUnavailableResources": unavailable,
             "librarySignature": generation, "upstream": lock["commit"], "components": lock["components"],
         })

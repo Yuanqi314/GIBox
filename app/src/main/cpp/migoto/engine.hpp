@@ -157,6 +157,7 @@ struct DrawInfo {
  std::function<ResourceAllocation(uint64_t,const std::string&,const BufferDeclaration&)> declaredBuffer{};
  std::function<const char*(const Ref&)> checkBufferCopy{};
  std::function<bool(const Ref&)> validBuffer{};
+ std::function<bool(const Ref&)> foreignBuffer{};
  std::function<std::optional<std::array<uint32_t,2>>()> renderTargetSize{};
  std::function<Ref(const std::string&)> attachmentAt{};
  std::function<Ref()> backBufferAt{};
@@ -703,6 +704,7 @@ inline bool resourceVisible(RunState& s,const Ref& ref,const std::string& line){
   return false;
  }
  if(!ref.owner||ref.owner==s.e.resourceOwner)return true;
+ if(ref.kind==Ref::Mod&&s.draw&&s.draw->foreignBuffer&&s.draw->foreignBuffer(ref))return true;
  resourceUnsupported(s,line,"公共资源引用来自另一个 MOD 或旧转换版本，当前 Vulkan 无法跨包绑定");
  return false;
 }

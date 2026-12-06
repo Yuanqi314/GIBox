@@ -231,6 +231,7 @@ struct Shader {
  unsigned regexEffect=0;
  bool guardedCoverage=false;
  bool boundedTextLayout=false;
+ bool cpuText=false;
 };
 using ShaderPtr=std::shared_ptr<const Shader>;
 inline bool boolValue(const std::string& value){

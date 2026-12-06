@@ -1786,6 +1786,18 @@ static void defaultLibraryPackTrial(){
   assert(font.ref.w==256&&font.ref.h==96&&font.ref.mips==1&&font.ref.len==98304);
   const auto& rgba=pixels[0].first->pixels;
   assert(rgba[4*(84*256+241)]==9&&rgba[4*(84*256+247)]==11&&rgba[4*(88*256+249)]==4);
+  if(pack.manifest.at("giboxCpuText").number==1){
+   const auto& text=program->modelStates.at("customshader\\gimiv8\\rendertext");
+   assert(text->cpuText&&text->reason.empty()&&text->vertex&&text->fragment);
+   const auto& glyphBuffer=text->vertex->bindings.resources.at({0,112});
+   assert(glyphBuffer.readOnly&&glyphBuffer.structureStride==sizeof(ms::gimiText::Quad));
+   std::vector<ms::gimiText::Quad> glyphs,scaled;
+   assert(ms::gimiText::layout({'A','\r','\n','A'},params->bytes,rgba,256,96,1920,1080,96,glyphs));
+   assert(ms::gimiText::layout({'A','\n','A'},params->bytes,rgba,256,96,1920,1080,240,scaled));
+   assert(glyphs.size()==3&&scaled.size()==3&&glyphs[0].texels[0]==-1);
+   assert(glyphs[1].rect[0]==glyphs[2].rect[0]&&glyphs[1].rect[3]==glyphs[2].rect[1]);
+   assert(scaled[1].rect[2]-scaled[1].rect[0]>glyphs[1].rect[2]-glyphs[1].rect[0]);
+  }
   assert(program->cpuBuffers->at("resource\\gimiv8\\userguideparams").get()==&params->bytes);
   TintDevice device;
   auto engine=publicLogic(device,program);
