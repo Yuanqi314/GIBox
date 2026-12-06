@@ -230,6 +230,9 @@ def package(output):
             dest = pack / "sources" / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, dest)
+        android_source = pack / "sources/android/gimi_text.hlsl"
+        android_source.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(TEXT_BACKEND, android_source)
 
         includes = []
         for i, ini in enumerate(inis):
@@ -246,9 +249,12 @@ def package(output):
             android_text = section == TEXT_RENDER and stage in ("vs", "ps")
             if android_text:
                 source, deps = TEXT_BACKEND, []
-            shader_sources.append({"section": section, "stage": stage,
-                                   "source": original_source, "includes": deps,
-                                   "status": "spirv" if stage in stages else "source-only"})
+            entry = {"section": section, "stage": stage,
+                     "source": original_source, "includes": deps,
+                     "status": "spirv" if stage in stages else "source-only"}
+            if android_text:
+                entry["androidSource"] = android_source.relative_to(pack).as_posix()
+            shader_sources.append(entry)
             if stage not in stages:
                 continue
             name = f"shaders/{len(modules)}.spv"

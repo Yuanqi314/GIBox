@@ -3423,6 +3423,19 @@ static void gpuLifetimeTrial(){
  evictImages(device,dev,{},0,128,true);assert(upload.images[0].view==held);
  evictImages(device,dev,{},64,64);
  assert((destroyedViews==std::vector<VkImageView>{idle,held})&&freed==1&&destroyedBuffers==1&&upload.imageBytes==0);
+ const auto textBuffer=fake<VkBuffer>(8018);
+ {
+  auto asset=std::make_shared<IniGeometry>();
+  dev.textLayouts.push_back({{},asset,1});
+  dev.iniBuffers.emplace(asset,SkinBuffer{textBuffer,{},48,48});
+ }
+ dev.renderFrame=301;
+ CommandPins textInFlight;
+ textInFlight.buffers.insert(textBuffer);
+ collectGpuResources(device,dev,textInFlight);
+ assert(dev.textLayouts.empty()&&dev.iniBuffers.size()==1&&destroyedBuffers==1);
+ collectGpuResources(device,dev,{});
+ assert(dev.iniBuffers.empty()&&destroyedBuffers==2);
  state.commands.erase(parent);state.commands.erase(child);state.devices.erase(device);
  std::cout<<"Vulkan lifetimes: PASS (upload fence, secondary command pins, LRU, clone and geometry retirement)\n";
 }

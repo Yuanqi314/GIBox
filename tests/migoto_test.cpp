@@ -106,9 +106,11 @@ static void customShaders(){
                         "ps-t0 = ref ps-t1 unless_null\nps-t0 = ref ResourceUnset unless_null\ndraw = 3,0\n"
                         "pre run = CommandListInner\ndraw = 7,0\npost draw = 9,0\n"
                         "[CommandListInner]\nrun = BuiltInCustomShaderInner\n"
-                        "[BuiltInCustomShaderInner]\ncull = none\nps-t0 = ref ResourceB\ndraw = 5,0\n"}},true);
+                        "[BuiltInCustomShaderInner]\ncull = none\nps-t0 = ref ResourceB unless_null\ndraw = 5,0\n"}},true);
  e.start();
- const auto result=e.draw(drawOf({{"ib",Ref::game(0x33333333)}},{"ib"}));
+ auto info=drawOf({{"ib",Ref::game(0x33333333)}},{"ib"});
+ info.hasModAsset=[](const Ref& ref){return ref.resource=="resource\\lib\\a"||ref.resource=="resource\\lib\\b";};
+ const auto result=e.draw(info);
  CHECK(!result.unsupported&&result.skip&&result.customShaders.empty());
  CHECK_EQ(result.draws.size(),size_t(5));
  CHECK_EQ(result.preDraws,size_t(5));
@@ -1084,7 +1086,7 @@ static void physicalInput(){
   const auto current=input.frame(revision);
   current.pointer.apply(e,1920,1080);current.dispatch(e);e.frame(seconds);
  };
- input.window(960,540);
+ input.window(960,540,240);
  input.motion(384,294,360,270,true,true);
  input.key(164,true);input.key('H',true);input.key('H',true);input.key('H',false);input.key(164,false);
  frame(engine,seen,0);frame(unity,unitySeen,0);
@@ -1092,6 +1094,7 @@ static void physicalInput(){
  CHECK_EQ(engine.host["cursor_x"],0.375f);CHECK_EQ(engine.host["cursor_y"],0.5f);
  CHECK_EQ(engine.host["cursor_screen_x"],384.f);CHECK_EQ(engine.host["cursor_window_x"],360.f);
  CHECK_EQ(engine.host["res_width"],1920.f);CHECK_EQ(engine.host["cursor_showing"],1.f);
+ CHECK_EQ(engine.host["effective_dpi"],240.f);
  input.key('H',true);frame(engine,seen,0.01);frame(engine,seen,0.02);CHECK_EQ(var(engine,"$style"),1.f);
  input.key('H',false);input.key(5,true);input.key(5,false);frame(engine,seen,0.03);CHECK_EQ(var(engine,"$style"),0.f);
  input.position(layout);input.captureIfCurrent(layout,{{0.4f,0.5f,0.7f,0.9f}});

@@ -14,9 +14,9 @@ namespace ms {
 
 struct UiPointer {
  unsigned width=0,height=0;
- unsigned dpi=96;
  float screenX=0,screenY=0,x=0,y=0;
  bool valid=false,mouse=false,visible=false;
+ unsigned dpi=96;
 
  void apply(migoto::Engine& engine,unsigned renderWidth,unsigned renderHeight)const{
   auto& host=engine.host;

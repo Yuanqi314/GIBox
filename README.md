@@ -84,6 +84,40 @@ TexFx 可从角色材质的原版颜色图采样和 Alpha 阈值数据流独立�
 - [x] 随身合成台(不支持传参)
 - [x] 关闭角色渐隐
 
+## GIMI / XXMI 兼容矩阵
+
+“手机离屏”使用 Android Vulkan 交换链和实际组件资源。“游戏内验证”指原神进程中的复测，括号标示已有证据对应的版本。
+
+| 功能 | 已打包 | 已解析 | 已执行 | 手机离屏 | 游戏内验证 |
+| --- | --- | --- | --- | --- | --- |
+| 第三方公共库与游戏内菜单 | 按需安装 | 命名空间、外部调用、只读 Buffer | Present、按键组合、鼠标。触摸热区覆盖现有 NuraThings 矩形参数，其他布局仍需验证 | 原始 NuraThings 菜单显示、点击换款、菜单外放行 | 国服 `4c3d3fa` 日志存在无跳帧统计窗口 |
+| GIMIv8 文字、Help、通知 | 是 | 原版公开 INI | CPU 排版与 Vulkan 实例化绘制，使用作者的颜色、背景、边框、对齐、锚点和缩放。第三方可调用同一公共接口 | 内置通知与跨 MOD 的旧版 Help 通知显示，超时消失 | 待复测 |
+| Mouse 软件光标 | 是 | Color、Mask、PassWindowInfo 和绘制状态 | 公共着色器与输入路径。需要调用方提供光标资源 | 待测 | 待测 |
+| 公共 ShaderOverride / TextureOverride 观测 | 是 | 上游 INI 与明确的 `match_vulkan` | Shader 过滤、索引范围筛选及当前录制 Buffer 的 `store`。主机合成用例通过 | 待测 | 待复测 |
+| Tracking、Region、HealthBar | 是 | 公开变量、命令列表、Present、Region 持久化 | 观测后端可执行验证后的规则。默认 Android 识别规则仍缺失 | 合成规则由主机验证 | 无可确认的状态采集样本 |
+| Offset | 是 | 公开 INI 及参数 | 已补齐顶点模块抓取。待验证顶点变换位置 | 待测 | 待取证 |
+| ORFix / ORFixAPI / NNFix | 是 | 原始资源声明及调用 | 材质引用快照和空引用保护。Shader 家族的额外材质与光照修正仍需验证 | 本轮使用主机回归 | 本轮待复测 |
+| TexFx | 是 | 图形、Compute、资源和组件入口 | 自发光、辉光、HSV、描边、裁切、透明与 Component 保留各自的已验证范围及回退 | 本轮使用主机回归 | 本轮待复测 |
+| 自定义绘制、动态资源、实时 INI | 随转换包 | 多次绘制、变量与纹理、Buffer、图像引用 | 已覆盖的图形和 Compute、复制、附件、变量保存、动画和热重载 | Present 图形和资源生命周期覆盖 | 本轮待复测 |
+| 其余 XXMI 扩展 | 原文随相应组件或 MOD | 部分 | 直接 `draw_type` 与已有按键延迟可执行。通用 Preset、Pool、GPU 间接参数、任意 ShaderRegex、部分资源描述谓词仍有限制 | 待测 | 待测 |
+
+已有转换包可以直接使用更新后的菜单、内置文字和公共观测。依赖 MOD 自带文字文件或独立文件 Buffer 的旧模型包，需重新转换一次以保存原始字节。默认组件随新版 App 部署。
+
+### 补充 Android 状态与顶点证据
+
+在「设置 → hash 模式」选择「完整诊断」并重启游戏。Offset 需要开启一个已有模型 MOD，在主体、描边、阴影和 LOD 都出现的场景采样。状态库各采一组有明确对照的帧，例如满血与受伤、岸上与游泳、晴天与下雨，以及已知地区。帧导出包含对应 Draw/Dispatch、ShaderModule、绑定纹理和索引数据。血条样本同时导出所绑定的常量 Buffer 字节，标记当前角色和血量。采完可关闭诊断模式。
+
+国服 Termux 可用以下命令打包最新一组顶点与片元模块及状态日志。
+
+```sh
+gibox=/storage/emulated/0/Android/media/com.miHoYo.Yuanshen/GIBox
+latest=$(ls -td "$gibox"/shader-regex/*/ 2>/dev/null | head -n 1)
+if [ -n "$latest" ]; then
+  tar -czf /storage/emulated/0/Download/gibox-vulkan-evidence.tar.gz \
+    -C "$gibox" "shader-regex/$(basename "$latest")" 'GIBox Log.txt'
+fi
+```
+
 ## 鸣谢
 
 - [XXMI-Launcher](https://github.com/SpectrumQT/XXMI-Launcher)

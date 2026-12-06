@@ -163,6 +163,7 @@ struct DrawInfo {
  std::function<const char*(const Ref&)> checkBufferCopy{};
  std::function<bool(const Ref&)> validBuffer{};
  std::function<bool(const Ref&)> foreignBuffer{};
+ std::function<bool(const Ref&)> hasModAsset{};
  std::function<std::optional<std::array<uint32_t,2>>()> renderTargetSize{};
  std::function<Ref(const std::string&)> attachmentAt{};
  std::function<Ref()> backBufferAt{};
@@ -960,7 +961,12 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    return;
   }
   if(!resourceVisible(s,r,where))return;
-  if(unlessNull&&(r.kind==Ref::None||emptyResource(s.e,r)))return;
+  if(unlessNull){
+   if(r.kind==Ref::None||r.kind==Ref::Null)return;
+   // A bare INI section may be backed by an asset in the converted package.
+   if(r.kind==Ref::Mod&&(!r.owner||r.owner==s.e.resourceOwner)&&s.draw&&s.draw->hasModAsset&&
+      emptyResource(s.e,r)&&!s.draw->hasModAsset(r))return;
+  }
   if(live&&outputSlot(to)){
    const auto slot=outputIndex(to);
    const bool setViewport=options=="set_viewport"||options=="set_viewport no_view_cache"||options=="no_view_cache set_viewport";

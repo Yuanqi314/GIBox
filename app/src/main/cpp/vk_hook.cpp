@@ -1133,7 +1133,8 @@ struct TintDevice {
  mutable uint64_t measuredGeometryRevision=0,geometryBytes=0;
  std::map<IniGeometryAsset,SkinBuffer> iniBuffers;
  using TextLayoutKey=std::tuple<IniGeometryAsset,IniGeometryAsset,std::shared_ptr<const ms::Texture>,float,float,float>;
- std::vector<std::pair<TextLayoutKey,IniGeometryAsset>> textLayouts;
+ struct TextLayout {TextLayoutKey key;IniGeometryAsset geometry;uint64_t used;};
+ std::vector<TextLayout> textLayouts;
  std::vector<std::shared_ptr<CompositionUniform>> compositionUniforms;
  bool compositionRequested=false;
  std::set<IniGeometryAsset> pendingTexelViews;
@@ -2730,6 +2731,8 @@ void serviceStagedCatalog(VkDevice device,TintDevice& dev){
 }
 void collectGpuResources(VkDevice device,TintDevice& dev,const CommandPins& pins){
  auto& skin=dev.skin;
+ auto& text=dev.textLayouts;
+ text.erase(std::remove_if(text.begin(),text.end(),[&](const auto& layout){return dev.renderFrame-layout.used>=300;}),text.end());
  for(auto it=dev.shaders.parameters.begin();it!=dev.shaders.parameters.end();){
   if(dev.upload.clock-it->second.used>120){it=dev.shaders.parameters.erase(it);}
   else{++it;}
@@ -4610,6 +4613,7 @@ std::shared_ptr<migoto::Engine> publicLogic(TintDevice& device,const std::shared
  if(!program)return {};
  if(program!=device.publicIni){
   savePublicLogic(device);
+  device.textLayouts.clear();
   auto replacement=std::atomic_exchange(&program->prepared,std::shared_ptr<migoto::Engine>{});
   if(!replacement){
    replacement=std::make_shared<migoto::Engine>();
@@ -7822,10 +7826,11 @@ std::optional<IniGeometryAsset> presentText(TintDevice& dev,const ShaderResource
  if(!std::isfinite(w)||!std::isfinite(h)||!std::isfinite(dpi)){reason="GIMIv8 窗口参数无效";return {};}
  auto& cache=dev.textLayouts;
  const TintDevice::TextLayoutKey key{text->second,params->second,font,w,h,dpi};
- const auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& row){return row.first==key;});
+ const auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& row){return row.key==key;});
  if(found!=cache.end()){
+  found->used=dev.renderFrame;
   std::rotate(found,std::next(found),cache.end());
-  return cache.back().second;
+  return cache.back().geometry;
  }
  std::vector<ms::gimiText::Quad> quads;
  if(!ms::gimiText::layout(text->second->bytes,params->second->bytes,font->pixels,font->w,font->h,w,h,dpi,quads)){
@@ -7837,7 +7842,7 @@ std::optional<IniGeometryAsset> presentText(TintDevice& dev,const ShaderResource
  geometry->bytes.resize(quads.size()*geometry->stride);
  std::memcpy(geometry->bytes.data(),quads.data(),geometry->bytes.size());
  if(cache.size()>=8){cache.erase(cache.begin());}
- cache.emplace_back(key,geometry);
+ cache.push_back({key,geometry,dev.renderFrame});
  return geometry;
 }
 std::optional<ms::UiRect> presentUiRect(const migoto::IssuedDraw& call,VkExtent2D extent){
@@ -8099,6 +8104,11 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
    migoto::DrawInfo input;
    input.live=true;input.presentGraphics=true;input.shaderParams=true;
    input.foreignBuffer=[&](const auto& ref){return bool(foreignBuffer(ref));};
+   if(assets.resources&&assets.image){
+    input.hasModAsset=[&assets](const auto& ref){
+     return assets.resources->buffers.count(ref.resource)||assets.image(ref.resource).has_value();
+    };
+   }
    input.attachmentClears=true;
    input.attachmentAt=[](const std::string&){return migoto::Ref{migoto::Ref::Null,0,{}};};
    input.backBufferAt=[&]{
@@ -8398,6 +8408,9 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
  describeRenderTarget(observed,device,bind,original.computeImages);
  if(observed.shaderRegex){observed.shaderRegexOutline=texFxOutline(device,bind.pipeline);}
  describeDrawBuffers(observed,device,bind,command,logic.engine,&original.buffers);
+ observed.hasModAsset=[&original](const auto& ref){
+  return original.buffers.count(ref.resource)||original.images.count(ref.resource);
+ };
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
  auto selected=logic.engine.draw(observed,&undo);
  if(selected.unsupported){

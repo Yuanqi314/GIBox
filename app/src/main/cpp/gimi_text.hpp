@@ -49,7 +49,9 @@ inline bool layout(const std::vector<uint8_t>& source,const std::vector<uint8_t>
   else if(c=='\t'){text.insert(text.end(),4,uint8_t(' '));}
   else if((c&0xc0)!=0x80){text.push_back('?');}
  }
+ if(text.size()>maximumTextBytes)return false;
  if(text.empty())return true;
+ quads.reserve(text.size()+1);
 
  const float scale=p.scale*std::max(1.f,dpi/120.f);
  const float xScale=2.f*scale/width,yStep=2.f*scale*cellHeight/height;
