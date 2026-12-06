@@ -1295,7 +1295,65 @@ static void rehearsal(){
   CHECK(!r.ok&&says(r,"绘制过程中修改了 CommandList\\Mods\\R\\r.ini\\Pick local $f"));}   // a local of a list the draws run
  {auto r=rehearse("[Constants]\nglobal $f = 0\n[Present]\nif $f < 99\n $f = $f + 1\nelse\n $f = 0\nendif\n"+draws);CHECK(!r.ok&&says(r,"不同的帧超过 64 个"));}}
 
+static void namedPresets(){
+ Engine e;
+ e.load({{"mod.ini",R"ini(namespace = Mod
+[Constants]
+global $value = 1
+global $trace = 0
+global $allow = 0
+[KeyAllow]
+key = h
+$allow = 1
+[PresetA]
+condition = $allow == 1
+unique_triggers_required = 2
+$value = 7
+x105 = 2
+run = CommandListLife
+[PresetB]
+$value = 9
+release_transition = 1000
+[CommandListLife]
+$trace = $trace * 10 + 1
+post $trace = $trace * 10 + 2
+[TextureOverrideA]
+hash = a1111111
+preset = A
+[TextureOverrideB]
+hash = a2222222
+post preset = PresetA
+[TextureOverrideC]
+hash = a3333333
+preset = B
+[TextureOverrideD]
+hash = a4444444
+exclude_preset = A
+[ShaderOverrideMissing]
+post preset = PresetB
+dump = ps-t0
+)ini"}},true);
+ e.start();
+ const auto lookup=[&](const char* name){return e.global(name,"Mod")->value;};
+ const auto draw=[&](uint32_t hash){return e.draw(drawOf({{"ib",Ref::game(hash)}},{"ib"}));};
+ draw(0xa1111111);draw(0xa2222222);e.frame(0);
+ CHECK_EQ(lookup("$value"),1.f);
+ e.keyDown("KeyAllow");draw(0xa1111111);draw(0xa1111111);e.frame(0.1);
+ CHECK_EQ(lookup("$value"),1.f);
+ draw(0xa1111111);draw(0xa2222222);draw(0xa4444444);e.frame(0.2);
+ CHECK_EQ(lookup("$value"),1.f);
+ draw(0xa1111111);draw(0xa2222222);draw(0xa3333333);e.frame(0.3);
+ CHECK_EQ(lookup("$value"),9.f);CHECK_EQ(e.params.at({105,'x'}),2.f);CHECK_EQ(lookup("$trace"),1.f);
+ e.frame(0.4);CHECK_EQ(lookup("$trace"),12.f);CHECK_EQ(e.params.at({105,'x'}),0.f);
+ e.frame(0.9);CHECK_EQ(lookup("$value"),5.f);
+ e.frame(1.5);CHECK_EQ(lookup("$value"),1.f);
+ DrawInfo live;live.live=true;live.shaderLists={"ShaderOverride\\Mod\\Missing"};
+ CHECK(e.draw(live).unsupported);
+ e.frame(2);CHECK_EQ(lookup("$value"),1.f);
+}
+
 int main(){
+ namedPresets();
  expressions();namespaces();conditions();prePost();customShaders();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "

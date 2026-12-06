@@ -112,6 +112,16 @@ struct ImportScan {
    for(auto& p:k.presets){std::set<Var*> ctl=keyVars;if(p.conditional){reads(*p.condition.root,ctl);auto o=outside(*p.condition.root);if(!o.empty()){ctl.insert(&outsideCondition);if(outsideText.empty())outsideText="["+k.name+"] 的条件读取了 "+o;}}
     for(auto& v:p.vars){Write w;w.var=v.first;w.keyValue=v.second;w.transition=p.transition||p.releaseTransition;w.control=ctl;w.where="["+k.name+"]";writes.push_back(w);}
     if(p.run){control.push_back(ctl);walk(e,p.run->pre,false,control,k.name,1);walk(e,p.run->post,false,control,k.name,1);control.pop_back();}}}
+  for(auto& [name,preset]:e.framePresets){
+   auto& p=preset.settings;
+   std::set<Var*> ctl;
+   if(p.conditional){reads(*p.condition.root,ctl);}
+   for(auto& [var,value]:p.vars){
+    Write w;w.var=var;w.keyValue=value;w.transition=p.transition||p.releaseTransition;w.control=ctl;w.where="["+name+"]";
+    writes.push_back(w);
+   }
+   if(p.run){control.push_back(ctl);walk(e,p.run->pre,false,control,name,1);walk(e,p.run->post,false,control,name,1);control.pop_back();}
+  }
   // Draw variables: the seeds, and whatever the writes of a draw variable read or sit under.
   std::set<Var*> draw=seeds;for(bool grew=true;grew;){grew=false;
    for(auto& w:writes){if(!draw.count(w.var))continue;std::set<Var*> r=w.control;if(w.value)reads(*w.value->root,r);for(auto* x:r)grew|=draw.insert(x).second;}}

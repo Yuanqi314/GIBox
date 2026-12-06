@@ -9,8 +9,9 @@
 //  - Override.cpp: key types (activate, hold, toggle, cycle), conditions, cycles (wrap, smart), the global save of
 //    held keys, transitions, and the key "run" lists;
 //  - HackerDXGI.cpp RunFrameActions and Present: the order [Present] pre, input, transitions, frame_number++, the
-//    game's Present, [Present] post; HackerContext.cpp: [Constants] pre then post, BeforeDraw / AfterDraw.
-// What is not ported (GPU work: resource copies, custom shaders, pools, presets, frame analysis) is accepted only as
+//    game's Present, [Present] post, with named presets evaluated between input and transitions;
+//    HackerContext.cpp: [Constants] pre then post, BeforeDraw / AfterDraw.
+// GPU operations are represented as
 // a recorded effect or a diagnostic; nothing here touches DirectX, Windows, Unity or JNI.
 #pragma once
 #include "expr.hpp"
@@ -286,6 +287,12 @@ struct DrawResult {
 struct Event {enum Kind {Assign,Branch,Run,Bind,Draw,Skip,Abort,Match,Key,Unported} kind;std::string where,detail;float before=0,after=0;};
 
 class Engine;
+struct Command;
+struct FramePreset;
+struct PresetTriggers {
+ bool triggered=false,excluded=false;
+ std::set<const Command*> unique;
+};
 using ResourceBindings=std::map<std::string,Ref>;
 struct DrawUndo {
  Engine* engine=nullptr;
@@ -294,6 +301,7 @@ struct DrawUndo {
  std::map<Var*,float> vars;
  std::map<std::pair<int,char>,std::optional<float>> params;
  std::map<std::pair<ResourceBindings*,std::string>,std::optional<Ref>> resources;
+ std::map<FramePreset*,PresetTriggers> presets;
  DrawUndo()=default;
  DrawUndo(const DrawUndo&)=delete;
  DrawUndo& operator=(const DrawUndo&)=delete;
@@ -304,7 +312,7 @@ struct DrawUndo {
 };
 struct RunState;
 // kind: what a command is, for the parser's endif and the import scan (no RTTI: the Android build may not have it).
-enum class Kind {Other,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Clear,Unported};
+enum class Kind {Other,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Clear,Preset,Unported};
 struct Command {std::string line;virtual ~Command()=default;virtual void run(RunState&)=0;virtual Kind kind()const{return Kind::Other;}};
 using CommandPtr=std::shared_ptr<Command>;
 struct CommandList {std::vector<CommandPtr> commands;bool post=false;std::string section,unavailable{};bool captureTexFxDraw=false;};
@@ -320,6 +328,11 @@ struct Transition {float start=0,target=0;double activation=0;int time=-1;bool c
 struct Preset {
  std::map<Var*,float> vars,saved;std::map<std::pair<int,char>,float> params,savedParams;int transition=0,releaseTransition=0;bool cosine=false,releaseCosine=false;
  bool conditional=false,active=false;Expression condition;std::unique_ptr<ListSection> run;   // run: activate (pre) and deactivate (post) lists
+};
+struct FramePreset {
+ Preset settings;
+ unsigned required=0;
+ PresetTriggers triggers;
 };
 struct KeySection {
  struct Physical {std::vector<KeyChord> chords;double since=0;bool matched=false,pressed=false;};
@@ -367,6 +380,7 @@ public:
  std::shared_ptr<const CpuBuffers> cpuBuffers;
  std::map<uint32_t,std::vector<TextureOverride>> overrides;    // sorted by (match_priority, section name)
  std::vector<KeySection> keys;
+ std::map<std::string,FramePreset> framePresets;
  Buttons lastPhysical;
  bool physicalPending=false;
  std::map<std::pair<int,char>,float> params;
@@ -431,6 +445,24 @@ public:
   if(auto* p=bySection(lists,name,ns)){return p->get();}
   if(publicScope){if(auto* p=bySection(publicScope->lists,name,ns)){return p->get();}}
   return nullptr;
+ }
+ FramePreset* framePreset(const std::string& name,const std::string& ns){
+  const auto find=[&](const std::string& candidate){
+   const auto local=framePresets.find(candidate);
+   if(local!=framePresets.end())return &local->second;
+   if(publicScope){
+    const auto shared=publicScope->framePresets.find(candidate);
+    if(shared!=publicScope->framePresets.end())return &shared->second;
+   }
+   return static_cast<FramePreset*>(nullptr);
+  };
+  const auto prefixed="preset"+name;
+  if(!ns.empty())for(const auto* candidate:{&prefixed,&name}){
+   std::string qualified;
+   if(namespacedSection(*candidate,ns,qualified))if(auto* preset=find(lower(qualified)))return preset;
+  }
+  if(auto* preset=find(prefixed))return preset;
+  return find(name);
  }
  std::string resourceKey(const std::string& name,const std::string& ns){
   auto* r=bySection(resources,name,ns);
@@ -610,8 +642,11 @@ public:
   if(recursive)s.recursion--;
   s.captureTexFxDraw=capture;}
  void checkSlot(RunState& s,const std::string& slot,bool together,const std::string& where);
- void activate(KeySection& k,Preset& p,bool hold);
+ void activate(const std::string& name,Preset& p,bool hold);
  void deactivate(Preset& p);
+ void resetFramePresets(){
+  for(auto& [name,preset]:framePresets){preset.settings.active=false;preset.triggers={};}
+ }
  void schedule(const std::map<Var*,float>& vars,const std::map<std::pair<int,char>,float>& ps,int time,bool cosine){
   for(auto& v:vars){Transition t;t.start=v.first->value;t.target=v.second;t.activation=nowSeconds;t.time=time;t.cosine=cosine;varTransitions[v.first]=t;}
   for(auto& v:ps){Transition t;t.start=params[v.first];t.target=v.second;t.activation=nowSeconds;t.time=time;t.cosine=cosine;paramTransitions[v.first]=t;}}
@@ -649,6 +684,8 @@ private:
  void parseList(ListSection& ls,const std::vector<Line>& lines,const std::set<std::string>& whitelist);
  bool parseLine(ListSection& ls,Scope& scope,const Line& line,const std::string& key,const std::string& val,const std::string& raw,CommandList* explicitList,CommandList& target);
  void parseKey(const Section& s);
+ void parsePresetSettings(Preset& p,const Section& s,const std::string& condition,const std::string& run);
+ void parsePreset(const Section& s,FramePreset& preset);
  void parseTextureOverride(const Section& s,ListSection& ls);
  float staticValue(const std::string& text,const std::string& ns,const std::string& where,bool& ok);
 };
@@ -664,6 +701,7 @@ inline void DrawUndo::remember(ResourceBindings& refs,const std::string& key){
 }
 inline DrawUndo::~DrawUndo(){
  if(!engine)return;
+ for(auto& [preset,triggers]:presets){preset->triggers=std::move(triggers);}
  for(const auto& [var,value]:vars){var->value=value;}
  for(const auto& [key,value]:params){
   if(value){engine->params.find(key)->second=*value;}else{engine->params.erase(key);}
@@ -765,6 +803,19 @@ struct CustomShaderRun:Command {
  void run(RunState& s)override;
 };
 struct Unported:Command {Kind kind()const override{return Kind::Unported;}std::string where,what;void run(RunState& s)override{s.e.note(Event::Unported,where,what);if(s.result){s.result->unsupported=true;s.result->unsupportedCommands.push_back(where+" "+what);}}};
+struct TriggerPreset:Command {
+ Kind kind()const override{return Kind::Preset;}
+ FramePreset* preset=nullptr;
+ bool exclude=false;
+ void run(RunState& s)override{
+  auto& state=preset->triggers;
+  if(exclude?state.excluded:(state.triggered||state.unique.count(this)))return;
+  if(s.undo){s.undo->presets.try_emplace(preset,state);}
+  if(exclude){state.excluded=true;}
+  else if(!preset->required){state.triggered=true;}
+  else{state.unique.insert(this);state.triggered=state.unique.size()>=preset->required;}
+ }
+};
 inline std::optional<unsigned> outputIndex(const std::string& slot){
  if(slot=="od"||slot=="oD")return 8;
  if(!outputSlot(slot))return {};
@@ -1105,6 +1156,7 @@ inline bool observationCommands(const ListSection& section){
     if(static_cast<const Assign&>(*command).param)return false;
     break;
    case Kind::Store:
+   case Kind::Preset:
     break;
    case Kind::If:{
     const auto& branch=static_cast<const If&>(*command);
@@ -1402,9 +1454,17 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   add(command,explicitList,&ls.pre,ls.pre,ls.post);
   return true;
  }
- static const std::set<std::string> unported={"preset","exclude_preset","reset_per_frame_limits","analyse_options","dump","special"};
+ if(key=="preset"||key=="exclude_preset"){
+  auto* preset=framePreset(val,ns);
+  if(!preset)return false;
+  auto command=std::make_shared<TriggerPreset>();
+  command->preset=preset;command->exclude=key=="exclude_preset";command->line=line.raw;
+  add(command,explicitList,&ls.pre,ls.pre,ls.post);
+  return true;
+ }
+ static const std::set<std::string> unported={"reset_per_frame_limits","analyse_options","dump","special"};
  if(unported.count(key)||startsWith(key,"commandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;
-  limitation(where,key+" 未移植（属于 GPU 或帧分析操作）");add(c,explicitList,key=="preset"||key=="exclude_preset"?nullptr:&ls.pre,ls.pre,ls.post);return true;}
+  limitation(where,key+" 未移植（属于 GPU 或帧分析操作）");add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
  static const std::map<std::string,size_t> drawKinds={{"draw",2},{"drawauto",0},{"drawindexed",3},{"drawindexedinstanced",5},{"drawinstanced",4},{"dispatch",3}};
  auto dk=drawKinds.find(key);
  if(dk!=drawKinds.end()){auto c=std::make_shared<DrawCmd>();c->type=key;c->where=where;c->line=line.raw;
@@ -1478,6 +1538,56 @@ inline void Engine::parseTextureOverride(const Section& s,ListSection& ls){
   f.value=uint32_t(n);t.match[m]=f;t.drawMatch=true;}
  overrides[t.hash].push_back(t);}
 
+inline void Engine::parsePresetSettings(Preset& p,const Section& s,const std::string& condition,const std::string& run){
+ const auto where="["+s.name+"]";
+ if(!condition.empty()){
+  try{p.condition=expression(condition,s.ns,nullptr,false);p.conditional=true;}
+  catch(const SyntaxError& e){warning(where,"无效的 condition = \""+condition+"\"："+e.what());}
+ }
+ if(run.empty())return;
+ const auto name=lower(trim(run));
+ auto* target=listSection(name,s.ns);
+ if(!target){warning(where,"无效的 run=\""+run+"\"");return;}
+ p.run=std::make_unique<ListSection>();p.run->name=s.name+" run";
+ auto command=std::make_shared<RunList>();command->target=target;command->where=where+" run = "+name;
+ add(command,nullptr,nullptr,p.run->pre,p.run->post);p.run->post.post=true;
+}
+
+inline void Engine::parsePreset(const Section& s,FramePreset& preset){
+ auto& p=preset.settings;
+ std::set<std::string> seen;
+ std::string condition,run;
+ const auto where="["+s.name+"]";
+ for(const auto& line:s.lines){
+  if(!line.hasEquals)continue;
+  const auto key=lower(line.key),value=trim(line.val);
+  if(!seen.insert(key).second)continue;
+  if(key=="condition"){condition=value;continue;}
+  if(key=="run"){run=value;continue;}
+  if(key=="transition_type"){p.cosine=lower(value)=="cosine";continue;}
+  if(key=="release_transition_type"){p.releaseCosine=lower(value)=="cosine";continue;}
+  if(key=="transition"||key=="release_transition"||key=="unique_triggers_required"){
+   int number=0;
+   const auto parsed=std::from_chars(value.data(),value.data()+value.size(),number);
+   if(parsed.ec!=std::errc{}||parsed.ptr!=value.data()+value.size()||number<0){warning(where,"无效的 "+key);continue;}
+   if(key=="transition"){p.transition=number;}
+   else if(key=="release_transition"){p.releaseTransition=number;}
+   else{preset.required=unsigned(number);}
+   continue;
+  }
+  int index;char lane;
+  const bool param=iniParam(key,index,lane);
+  if(!param&&(key.empty()||key[0]!='$'))continue;
+  char* end=nullptr;
+  const float scalar=std::strtof(value.c_str(),&end);
+  if(end==value.c_str()){warning(where,"无效的 "+key);continue;}
+  if(param){p.params[{index,lane}]=scalar;}
+  else if(auto* var=global(key,s.ns);var&&!(var->flags&VarLocked)){p.vars[var]=scalar;}
+  else{warning(where,"未知或已锁定的变量 "+key);}
+ }
+ parsePresetSettings(p,s,condition,run);
+}
+
 inline void Engine::parseKey(const Section& s){
  KeySection k;k.name=s.name;k.ns=s.ns;std::map<std::string,std::string> first;std::vector<std::pair<std::string,std::string>> vars;
  for(auto& l:s.lines){if(!l.hasEquals)continue;std::string key=lower(l.key);
@@ -1490,12 +1600,6 @@ inline void Engine::parseKey(const Section& s){
  if(k.type!="activate"&&k.type!="hold"&&k.type!="toggle"&&k.type!="cycle"){warning("["+s.name+"]","未知的按键类型 "+k.type);k.type="activate";}
  k.delay=first.count("delay")?std::atoi(first["delay"].c_str()):0;k.releaseDelay=first.count("release_delay")?std::atoi(first["release_delay"].c_str()):0;
  k.forward.chords=keyChords(k.keys);k.back.chords=keyChords(k.backs);
- auto parseRun=[&](Preset& p,const std::string& text){if(text.empty())return;std::string v=lower(trim(text));ListSection* t=listSection(v,k.ns);
-  if(!t){warning("["+s.name+"]","无效的 run=\""+text+"\"");return;}
-  p.run=std::make_unique<ListSection>();p.run->name=s.name+" run";auto c=std::make_shared<RunList>();c->target=t;c->where="["+s.name+"] run = "+v;
-  add(c,nullptr,nullptr,p.run->pre,p.run->post);p.run->post.post=true;};
- auto parseCondition=[&](Preset& p,const std::string& text){if(text.empty())return;
-  try{p.condition=expression(text,k.ns,nullptr,false);p.conditional=true;}catch(const SyntaxError& e){warning("["+s.name+"]","无效的 condition = \""+text+"\"："+e.what());}};
  auto lookupVar=[&](const std::string& name,const std::string& ns)->Var*{Var* v=global(lower(name),ns);if(!v||(v->flags&VarLocked)){warning("["+s.name+"]","未知或已锁定的变量 "+name);return nullptr;}return v;};
  auto get=[&](const char* key){auto it=first.find(key);return it==first.end()?std::string():it->second;};
  if(k.type!="cycle"){Preset p;
@@ -1503,7 +1607,7 @@ inline void Engine::parseKey(const Section& s){
    if(iniParam(v.first,i,c))p.params[{i,c}]=f;else if(Var* var=lookupVar(v.first,k.ns))p.vars[var]=f;}
   p.transition=std::atoi(get("transition").c_str());p.releaseTransition=std::atoi(get("release_transition").c_str());
   p.cosine=lower(get("transition_type"))=="cosine";p.releaseCosine=lower(get("release_transition_type"))=="cosine";
-  parseCondition(p,get("condition"));parseRun(p,get("run"));k.presets.push_back(std::move(p));}
+  parsePresetSettings(p,s,get("condition"),get("run"));k.presets.push_back(std::move(p));}
  else{k.wrap=get("wrap").empty()?true:(lower(get("wrap"))!="0"&&lower(get("wrap"))!="false"&&lower(get("wrap"))!="no"&&lower(get("wrap"))!="off");
   k.smart=get("smart").empty()?true:(lower(get("smart"))!="0"&&lower(get("smart"))!="false"&&lower(get("smart"))!="no"&&lower(get("smart"))!="off");
   auto split=[](const std::string& t){std::vector<std::string> out;if(t.empty())return out;size_t start=0;for(;;){size_t c=t.find(',',start);out.push_back(trim(t.substr(start,c==std::string::npos?std::string::npos:c-start)," "));if(c==std::string::npos)break;start=c+1;}return out;};
@@ -1515,7 +1619,7 @@ inline void Engine::parseKey(const Section& s){
    for(auto& c:columns){std::string cell=at(c.second,i);if(cell.empty())continue;char* end=nullptr;float f=std::strtof(cell.c_str(),&end);if(end==cell.c_str())continue;   // sscanf("%f"): a blank entry leaves it alone
     int pi;char pc;if(iniParam(c.first,pi,pc))p.params[{pi,pc}]=f;else if(Var* var=lookupVar(c.first,k.ns))p.vars[var]=f;}
    p.transition=std::atoi(at(tr,i).c_str());p.releaseTransition=std::atoi(at(rtr,i).c_str());p.cosine=lower(at(tt,i))=="cosine";p.releaseCosine=lower(at(rtt,i))=="cosine";
-   parseCondition(p,at(cond,i));parseRun(p,at(run,i));k.presets.push_back(std::move(p));}}
+   parsePresetSettings(p,s,at(cond,i),at(run,i));k.presets.push_back(std::move(p));}}
  keys.push_back(std::move(k));}
 
 inline void Engine::readSections(const std::vector<IniFile>& files){
@@ -1561,7 +1665,8 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
    }
   }
   else if((!vulkanShaders&&istarts(s.name,"ShaderOverride"))||istarts(s.name,"ShaderRegex"))limitation("["+s.name+"]","着色器覆盖需要游戏的 D3D 着色器，Android 上不运行");
-  else if(istarts(s.name,"Pool")||istarts(s.name,"Preset"))limitation("["+s.name+"]","未移植");}
+  else if(istarts(s.name,"Preset")){parsePreset(s,framePresets[kv.first]);}
+  else if(istarts(s.name,"Pool"))limitation("["+s.name+"]","未移植");}
  for(const auto& call:materialCalls)for(const auto& [field,source]:call.second){
   if(!startsWith(source,"resource"))continue;
   materialResources.insert(source);
@@ -1636,15 +1741,16 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
 
 inline void Engine::start(const std::map<std::string,float>& persisted){
  for(auto& kv:globals)kv.second.value=initial[kv.first];
+ resetFramePresets();
  varTransitions.clear();paramTransitions.clear();globalSaves.clear();globalParamSaves.clear();
  auto it=lists.find("constants");RunState pre(*this);pre.bindings=&contextBindings;if(it!=lists.end())runList(it->second->pre,pre);
  for(auto& p:persisted){auto g=globals.find(p.first);if(g!=globals.end()&&(g->second.flags&VarPersist)){note(Event::Assign,"persisted",p.first,g->second.value,p.second);g->second.value=p.second;}}
  persistDirty=false;   // upstream: [Constants] pre does not make the user config dirty
  RunState post(*this);post.post=true;post.bindings=&contextBindings;if(it!=lists.end())runList(it->second->post,post);}
 
-inline void Engine::activate(KeySection& k,Preset& p,bool hold){
- if(p.conditional){RunState s(*this);s.bindings=&contextBindings;if(p.condition(s)==0){note(Event::Key,k.name,"condition not met");return;}}
- note(Event::Key,k.name,hold?"activate (hold)":"activate");
+inline void Engine::activate(const std::string& name,Preset& p,bool hold){
+ if(p.conditional){RunState s(*this);s.bindings=&contextBindings;if(p.condition(s)==0){note(Event::Key,name,"condition not met");return;}}
+ note(Event::Key,name,hold?"activate (hold)":"activate");
  if(hold){p.active=true;for(auto& v:p.vars){float val=currentOrTarget(v.first);p.saved[v.first]=val;auto& g=globalSaves[v.first];if(!g.refcount)g.save=val;g.refcount++;}
   for(auto& v:p.params){float val=currentOrTarget(v.first);p.savedParams[v.first]=val;auto& g=globalParamSaves[v.first];if(!g.refcount)g.save=val;g.refcount++;}}
  schedule(p.vars,p.params,p.transition,p.cosine);
@@ -1703,22 +1809,29 @@ inline void Engine::advanceFrame(){
    auto matchesCurrent=[&](Preset& p){for(auto& v:p.vars)if(v.second!=currentOrTarget(v.first))return false;for(auto& v:p.params)if(v.second!=currentOrTarget(v.first))return false;return true;};
    if(in.kind==Input::Up)continue;
    if(in.kind==Input::Select){if(in.index<0||size_t(in.index)>=k.presets.size())continue;k.current=in.index;
-    note(Event::Key,k.name,"select -> "+std::to_string(k.current));activate(k,k.presets[size_t(k.current)],false);continue;}
+    note(Event::Key,k.name,"select -> "+std::to_string(k.current));activate(k.name,k.presets[size_t(k.current)],false);continue;}
    if(k.smart&&!(k.current>=0&&size_t(k.current)<k.presets.size()&&matchesCurrent(k.presets[size_t(k.current)])))
     for(size_t i=0;i<k.presets.size();i++)if(int(i)!=k.current&&matchesCurrent(k.presets[i])){k.current=int(i);break;}
    int n=int(k.presets.size());
    if(in.kind==Input::Down){if(k.current==-1)k.current=0;else if(k.wrap)k.current=(k.current+1)%n;else if(k.current<n-1)k.current++;else continue;}
    else{if(k.current==-1)k.current=n-1;else if(k.wrap)k.current=(k.current?k.current:n)-1;else if(k.current>0)k.current--;else continue;}
-   note(Event::Key,k.name,"cycle -> "+std::to_string(k.current));activate(k,k.presets[size_t(k.current)],false);continue;}
+   note(Event::Key,k.name,"cycle -> "+std::to_string(k.current));activate(k.name,k.presets[size_t(k.current)],false);continue;}
   Preset& p=k.presets[0];
   if(in.kind==Input::Back)continue;
   if(in.kind==Input::Select)in.kind=Input::Down;   // one preset: selecting it is pressing it
   if(in.kind==Input::Down){
    if(k.type=="toggle"){if(p.conditional){RunState s(*this);s.bindings=&contextBindings;if(p.condition(s)==0){note(Event::Key,k.name,"toggle: condition not met");continue;}}
-    if(p.active)deactivate(p);else activate(k,p,true);}
-   else if(k.type=="hold"&&!p.active)activate(k,p,true);
-   else activate(k,p,false);}
+    if(p.active)deactivate(p);else activate(k.name,p,true);}
+   else if(k.type=="hold"&&!p.active)activate(k.name,p,true);
+   else activate(k.name,p,false);}
   else if(k.type=="hold")deactivate(p);}
+ // XXMI updates named presets in section order after input events and before stepping transitions.
+ for(auto& [name,preset]:framePresets){
+  const bool enabled=preset.triggers.triggered&&!preset.triggers.excluded;
+  if(enabled&&!preset.settings.active){activate(name,preset.settings,true);}
+  else if(!enabled&&preset.settings.active){deactivate(preset.settings);}
+  preset.triggers={};
+ }
  updateTransitions();
  frameNumber++;   // G->frame_no++ at the end of RunFrameActions, before the game's Present
 }
@@ -1835,7 +1948,7 @@ inline void pairTexFxTransparency(DrawResult& result,const DrawInfo& caller){
 inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  DrawResult r;r.bindings=d.bindings;
  std::optional<DrawUndo> localUndo;
- if(!undo&&d.live&&(hasRuntimeResources||hasStoreCommands||publicScope)){undo=&localUndo.emplace();}
+ if(!undo&&d.live&&(hasRuntimeResources||hasStoreCommands||publicScope||!framePresets.empty())){undo=&localUndo.emplace();}
  if(undo){undo->begin(*this);}
  auto shaders=[&](RunState& s){
   for(const auto& name:d.shaderLists){
