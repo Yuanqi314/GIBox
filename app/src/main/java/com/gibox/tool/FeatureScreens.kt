@@ -178,9 +178,7 @@ internal fun DebugScreen(state: AppState, target: String?) {
         val revision = state.revision
         val useUnity = remember(state.game, revision) { state.useUnityModels() }
         val strategy = remember(state.game, revision) { state.textureMods("strategy", "auto") }
-        val lod = remember(state.game, revision) { state.textureMods("lod", "full") }
         val animation = remember(state.game, revision) { state.experimentInt("animationMode").toString() }
-        val lodPin = remember(state.game, revision) { state.lodPin() }
         val logicCore = remember(state.game, revision) { state.experiment("logicCore") }
         val skip3dm = remember(state.game, revision) { state.experiment("skip3dmConversion") }
         val keySteps = remember(state.game, revision) { state.experiment("keySteps") }
@@ -191,12 +189,6 @@ internal fun DebugScreen(state: AppState, target: String?) {
             ChoiceRow("替换方式", strategy, listOf("auto" to "自动（默认）", "diagnose" to "只检查，不替换",
                 "direct" to "直接改游戏材质", "clone" to "复制材质再改"),
                 "其他方式用于对比排查，切换前会先还原", modifier = focusRow("替换方式", target)) { state.setTextureMods("strategy", it) }
-            Divider()
-            ChoiceRow("远处的简化模型", lod, listOf("full" to "只换完整模型", "migrate" to "简化模型也换"),
-                "只替换核对一致的简化模型", modifier = focusRow("远处的简化模型", target)) { state.setTextureMods("lod", it) }
-            Divider()
-            ToggleRow("被替换的角色不保持完整模型", !lodPin, "允许游戏正常切换模型精度",
-                modifier = focusRow("被替换的角色不保持完整模型", target)) { state.setLodPin(!it) }
             Divider()
             ChoiceRow("动画播放方式", animation, listOf("0" to "缓存帧网格", "1" to "动态网格", "2" to "暂停（初始帧）"),
                 "切换后自动重建，只影响带动画的 MOD", modifier = focusRow("动画播放方式", target)) { state.setExperiment("animationMode", it.toInt()) }

@@ -91,9 +91,6 @@ public final class Control {
     public static synchronized void setLoadingFit(String pkg,String value)throws Exception{boolean valid=false;for(String s:LOADING_FITS)valid|=s.equals(value);if(!valid)throw new IllegalArgumentException("加载图片比例无效");JSONObject j=load(pkg);j.put("loadingFit",value);save(pkg,j);}
     public static boolean npcModels(String pkg) { return load(pkg).optBoolean("npcModels", false); }
     public static synchronized void setNpcModels(String pkg, boolean on) throws Exception { JSONObject j=load(pkg); j.put("npcModels", on); save(pkg,j); }
-    /** Replaced characters held at the full model (LOD0) by the game's own LOD component (control.json "lodPin", default on). */
-    public static boolean lodPin(String pkg) { return load(pkg).optBoolean("lodPin", true); }
-    public static synchronized void setLodPin(String pkg, boolean on) throws Exception { JSONObject j = load(pkg); j.put("lodPin", on); save(pkg, j); }
     public static synchronized void setEnabled(String pkg, boolean on) throws Exception { JSONObject j = load(pkg); j.put("enabled", on); save(pkg, j); }
     public static synchronized void setUseUnityModels(String pkg, boolean on) throws Exception { JSONObject j = load(pkg); j.put("useUnityModels", on); save(pkg, j); }
     /** Log file verbosity, as in XXMI: disabled / warning / info / debug (control.json "logLevel", read by the game too). */

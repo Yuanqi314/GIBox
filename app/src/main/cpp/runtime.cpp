@@ -57,12 +57,11 @@ struct Experiments {bool neutralColors=false,noUv2=false,separateDraws=false,log
 // keys: the App's presses of a model's [Key] sections (model.json logic.keys), numbered; each is taken once, by number.
 // select: a cycle's preset by index (the App's direct choice); hold: 1 down, 2 up (a hold key as an on / off switch).
 struct KeyPress {long long seq=0;size_t file=0;std::string section;bool back=false;int select=-1,hold=0;bool operator==(const KeyPress& o)const{return seq==o.seq&&file==o.file&&section==o.section&&back==o.back&&select==o.select&&hold==o.hold;}};
-// Texture-only mods (control.json "textureMods", 0.7.52): strategy auto (default since 0.7.61) / diagnose / direct / clone, lod
-// full / migrate, test rounds.
+// Texture-only mods (control.json "textureMods", 0.7.52): strategy auto (default since 0.7.61) / diagnose / direct / clone, plus test rounds.
 // auto (0.7.60): the game's own per-renderer instance is written in place (its effects keep running on it); a loaded asset
 // or a material another renderer shows is copied first, and the game's instance made from that copy is followed in place.
-struct TexModControl {std::string strategy="auto",lod="full",paimonTextureMod,paimonMeshMod;bool capture=false,paimonTint=false;vkcap::Mode hash=vkcap::Mode::Off;long long testRequest=0;std::vector<std::string> testStrategies{"auto","direct","clone"},vulkanCompatibility;int observeMs=4000;};
-struct ControlState {std::string loadingFit="original";cameraFade::Mode cameraFadeMode=cameraFade::Mode::Original;TexModControl tex;Experiments exp;bool sharedChoices=false,enabled=false,useUnityModels=false,lodPin=true,hideUid=false,npcModels=false,synthesisButton=false;int logLevel=int(Level::Info);std::vector<std::string> selected;long long exportBones=0,refreshBones=0,renderMark=0;unsigned refreshBonesCharacter=0;std::map<std::string,std::map<std::string,int>> variables;std::map<std::string,std::vector<KeyPress>> keys;vkcap::SkinChoiceEdits variableEdits;};
+struct TexModControl {std::string strategy="auto",paimonTextureMod,paimonMeshMod;bool capture=false,paimonTint=false;vkcap::Mode hash=vkcap::Mode::Off;long long testRequest=0;std::vector<std::string> testStrategies{"auto","direct","clone"},vulkanCompatibility;int observeMs=4000;};
+struct ControlState {std::string loadingFit="original";cameraFade::Mode cameraFadeMode=cameraFade::Mode::Original;TexModControl tex;Experiments exp;bool sharedChoices=false,enabled=false,useUnityModels=false,hideUid=false,npcModels=false,synthesisButton=false;int logLevel=int(Level::Info);std::vector<std::string> selected;long long exportBones=0,refreshBones=0,renderMark=0;unsigned refreshBonesCharacter=0;std::map<std::string,std::map<std::string,int>> variables;std::map<std::string,std::vector<KeyPress>> keys;vkcap::SkinChoiceEdits variableEdits;};
 ControlState parseControl(const std::string& raw){
  Json c=JsonParser(raw).parse();require(c.type==Json::Object,"control.json 不是对象");ControlState s;
  const auto& a=c.at("selected");require(a.type==Json::Array,"selected 列表无效");
@@ -71,7 +70,6 @@ ControlState parseControl(const std::string& raw){
  s.sharedChoices=c.at("sharedModControl").type==Json::Bool&&c.at("sharedModControl").boolean;
  s.enabled=c.at("enabled").type==Json::Bool&&c.at("enabled").boolean;s.exportBones=integerOf(c.at("exportBones"));
  s.useUnityModels=c.at("useUnityModels").type==Json::Bool&&c.at("useUnityModels").boolean;
- s.lodPin=c.at("lodPin").type!=Json::Bool||c.at("lodPin").boolean;   // default on (0.7.103)
  if(c.at("cameraFade").type==Json::String)s.cameraFadeMode=cameraFade::fromName(c.at("cameraFade").string);
  const auto& synthesis=c.at("synthesisButton");s.synthesisButton=synthesis.type==Json::Bool&&synthesis.boolean;
  s.hideUid=c.at("hideUid").type==Json::Bool&&c.at("hideUid").boolean;
@@ -93,7 +91,7 @@ ControlState parseControl(const std::string& raw){
    s.keys[model.first].push_back(x);}}
  s.logLevel=logThreshold(c);
  const auto& t=c.at("textureMods");if(t.type==Json::Object){auto text=[&](const char* k,const char* fallback,std::initializer_list<const char*> allowed){const auto& v=t.at(k);if(v.type!=Json::String)return std::string(fallback);for(auto* a:allowed)if(v.string==a)return v.string;return std::string(fallback);};
-  s.tex.hash=vkcap::modeFrom(t.at("hashMode").type==Json::String?t.at("hashMode").string:std::string(),t.at("ibHash").type==Json::Bool&&t.at("ibHash").boolean,t.at("capture").type==Json::Bool&&t.at("capture").boolean);s.tex.capture=s.tex.hash>=vkcap::Mode::Collect;s.tex.strategy=text("strategy","auto",{"diagnose","auto","direct","clone"});s.tex.lod=text("lod","full",{"full","migrate"});s.tex.testRequest=integerOf(t.at("testRequest"));require(s.tex.testRequest>=0,"textureMods.testRequest");
+  s.tex.hash=vkcap::modeFrom(t.at("hashMode").type==Json::String?t.at("hashMode").string:std::string(),t.at("ibHash").type==Json::Bool&&t.at("ibHash").boolean,t.at("capture").type==Json::Bool&&t.at("capture").boolean);s.tex.capture=s.tex.hash>=vkcap::Mode::Collect;s.tex.strategy=text("strategy","auto",{"diagnose","auto","direct","clone"});s.tex.testRequest=integerOf(t.at("testRequest"));require(s.tex.testRequest>=0,"textureMods.testRequest");
   s.tex.paimonTint=t.at("vulkanPaimonTint").type==Json::Bool&&t.at("vulkanPaimonTint").boolean;
   if(t.at("vulkanPaimonTextures").type==Json::String)s.tex.paimonTextureMod=t.at("vulkanPaimonTextures").string;
   if(t.at("vulkanPaimonModel").type==Json::String)s.tex.paimonMeshMod=t.at("vulkanPaimonModel").string;
@@ -145,9 +143,6 @@ std::vector<ModelInfo> scanModels(const std::string& root,std::map<std::string,M
 std::shared_ptr<ModelFile> loadModel(const ModelInfo& info,const std::map<std::string,int>& chosen,bool verify=true){
  auto m=loadModelFile(info.path,false,verify,-1,{},false,false,true);require("g:"+m->generation==info.generation,"加载期间 model.json 已变化");
  m->name=info.name;m->id=info.id;require(m->parts.size()==info.parts.size(),"加载期间 model.json 已变化");
- // The worker reads the old sidecar alongside the verified model. Hooks never open a bonemap file.
- if(!info.animated)for(size_t i=0;i<m->parts.size();i++){auto& part=m->parts[i];if(!info.parts[i].hasTarget||!part.sourceBones.empty())continue;
-  try{part.legacyBoneNames=readLegacyBoneNames(info.path+"/bonemap-"+part.spec.name+".tsv",part.spec.bones);}catch(const std::exception& ex){part.legacyBoneError=ex.what();}}
  readTextures(info.path,m->generation,m->blobSize,m->materials,materialsNeeded(*m,pick(m->variants,chosen)));return m;
 }
 // Memory a loaded, not yet built model holds: geometry and the textures read for it.
@@ -229,7 +224,7 @@ struct Runtime::Impl {
  struct BuiltPart {std::string name,avatar;Ptr mesh=0;Fingerprint target;std::vector<std::string> bones;Bytes indices;std::vector<DrawSpec> draws;std::vector<MergedDraw> subs;std::vector<Material> rows;  // all draws; the submeshes in effect, and the material row of each
   Ptr animationOwner=0;Ptr originMesh=0,originMaterials=0;RestoreBackup* backup=nullptr;
   Owned dynamicRoots;std::map<std::string,Ptr> dynamicArrays;std::string dynamicShape;std::vector<int> boneMapping,targetParents;Bytes targetBinds;
-  size_t index=0;bool lod=false,npc=false;  // the model part it builds; lod: built on a lower-LOD renderer whose bone list differs from the full mesh's
+  size_t index=0;  // the model part it builds
   int bindable=-1;};  // last incoming bone-name hash count compatibility, for log suppression; origin pair pinned by the set
  struct AnimationRun {std::string error;bool waiting=false;FrameLoop loop;int mode=0;uint64_t token=0,started=0,lastStats=0,lastMark=0,updates=0,applyUs=0,maxApplyUs=0;size_t preparing=0,buildPart=0,backPart=0,applied=0;bool loading=false,ready=false,stopped=false;
   std::vector<std::shared_ptr<ModelFile>> cpu;std::vector<std::vector<Ptr>> meshes;std::vector<std::vector<Ptr>> owned;std::vector<Ptr> back;
@@ -238,7 +233,7 @@ struct Runtime::Impl {
  struct LogicRun {std::unique_ptr<LogicDriver> driver;bool failed=false,fresh=false,noted=false;uint64_t misses=0,lastStats=0;unsigned missLines=0;std::string missLogged;std::map<std::string,int> pushed;Assignment want;bool persistDue=false;uint64_t persistAt=0;};   // want: the outfit it picked (applyVariant may wait for textures)
  uint64_t animationToken=0;
  struct Set:Owned {std::vector<SceneTarget> sceneTargets;bool lost=false;std::string name,path,generation,outfit;unsigned id=0;std::shared_ptr<ModelFile> data;std::vector<Fingerprint> targets;std::vector<BuiltPart> parts;std::map<std::string,MatTex> textures;std::map<std::string,MaterialFile> mats;std::string meshKey;AnimationRun animation;uint64_t blobSize=0;std::string fileGeneration,textureWait;Variants variants;bool originalMaterials=false,built=false,mergeDraws=true;std::vector<TextureSwap> swaps;LogicSpec logicSpec;LogicRun logic;Assignment assignment;uint64_t used=0,bytes=0;
-  std::vector<std::unique_ptr<BuiltPart>> lods;std::set<std::pair<Ptr,Ptr>> lodWanted;std::set<std::string> lodFailed;};  // bytes: estimated memory of the built set; lods: parts built on lower-LOD renderers with other bone lists (lodWanted: renderer, native waiting for one)
+  std::vector<std::unique_ptr<BuiltPart>> npcParts;std::set<std::pair<Ptr,Ptr>> npcWanted;};
  // source: for a renderer the game created from one of ours (adopted), the renderer whose material clones it shows.
  struct Attachment:Owned {Ptr renderer=0,native=0,original=0,originalMaterials=0,source=0;Set* set=nullptr;RestoreBackup* backup=nullptr;size_t part=0;BuiltPart* built=nullptr;bool adopted=false;std::map<std::string,Ptr> clones;std::string restoreError;
    uint64_t refreshAt=0,materialTraceStart=0,materialTraceAt=0,materialCheckAt=0,materialCheckUntil=0;unsigned refreshes=0,materialTraceSamples=0,materialRepairs=0;std::map<Ptr,std::string> retired;std::map<Ptr,Ptr> materialSources;  // clone -> canonical game material; retained across refreshes
@@ -274,18 +269,17 @@ struct Runtime::Impl {
  struct BindingTarget {const ModelInfo* model;std::vector<Fingerprint> parts;bool known;};
  using BindingFingerprint=std::tuple<std::string,unsigned,unsigned,unsigned>;
  using BindingRejectKey=std::tuple<Ptr,uint32_t,Ptr,uint32_t,Ptr,unsigned,unsigned,unsigned>;
- std::vector<BindingTarget> bindingTargets;std::set<BindingFingerprint> bindingExact;std::set<std::string> bindingLods;
+ std::vector<BindingTarget> bindingTargets;std::set<BindingFingerprint> bindingExact;
  bool bindingReady=false,bindingUncertain=true;std::string bindingStamp;
  Recent<BindingRejectKey,uint64_t> bindingRejected{2048};uint64_t bindingNow=0,bindingStatsAt=0,bindingChecks=0,bindingCacheHits=0,bindingFiltered=0,bindingDeep=0;bool bindingStatsDirty=false;
  std::atomic<int> logLevel{int(Level::Info)};std::map<std::string,std::string> learnedGen;  // log threshold (control.json "logLevel"); generation the learned targets belong to
- Ptr rendererTypeObject=0,meshTypeObject=0;unsigned byvalOffset=0;bool typeDumped=false;bool findOff=false;unsigned findFails=0;uint64_t next=0,discoverAt=0,findAt=0;bool inTick=false;std::string lastStatus,lastStatusLogged;std::vector<std::string> notes;std::map<std::string,std::string> missingLogged;std::set<std::string> extraSlots,lodLogged;
+ Ptr rendererTypeObject=0,meshTypeObject=0;unsigned byvalOffset=0;bool typeDumped=false;bool findOff=false;unsigned findFails=0;uint64_t next=0,discoverAt=0,findAt=0;bool inTick=false;std::string lastStatus,lastStatusLogged;std::vector<std::string> notes;std::map<std::string,std::string> missingLogged;std::set<std::string> extraSlots;
  uint64_t statusHeartbeatAt=0;
  struct LibraryFile {std::string stamp,root;std::vector<SkeletonRenderer> records;};std::map<std::string,LibraryFile> libraryRead;  // skeleton.json -> stamp, root, records  // model|part -> last target-missing reason
  // Last scan, for the wait reason: world character's renderers, FindObjectsOfType results (-1: not run), renderers left
  // out because an attach failed on them; scanCount numbers the scans. Per model: scan number, reason, details logged, time.
  int scanWorld=0,scanAll=-1;unsigned scanSkipped=0;uint64_t scanCount=0;unsigned shownCharacter=~0u;uint64_t idleMs=60000,idleBudget=256ull<<20;bool controlSeen=false;std::map<std::string,long long> keySeen;std::string exportWait;
  struct WaitWhy {uint64_t scan=~0ull;std::string reason,context;bool plain=false;std::string logged;uint64_t loggedAt=0;};std::map<std::string,WaitWhy> waitWhy,targetWaitWhy;
- struct LegacyLodProbe {std::string stamp,note;uint64_t at=0;};std::map<std::string,LegacyLodProbe> legacyLodProbes;
  // Texture-only mods, phase 1 (texture_diag.hpp): files read by the worker, handed over under sm; the rest on Tick.
  struct TexDiagFile {std::string stamp,error;size_t content=0;std::shared_ptr<texdiag::Doc> doc;std::shared_ptr<texdiag::TextureMod> mod;std::string dir,mapping;};
  std::map<std::string,std::string> texRecordsGen;
@@ -621,7 +615,7 @@ struct Runtime::Impl {
  // each use (a destroyed renderer's wrapper may have been collected and its memory reused).
  std::map<Ptr,std::pair<Ptr,Ptr>> texPending;void texPend(Ptr r){texPending[r]={load<Ptr>(r),load<Ptr>(r+0x10)};}
  static bool texPendLive(const std::pair<const Ptr,std::pair<Ptr,Ptr>>& kv){return kv.second.second&&load<Ptr>(kv.first)==kv.second.first&&load<Ptr>(kv.first+0x10)==kv.second.second;}std::vector<Ptr> texHanded;std::set<std::string> texHandoffSaid;
- std::map<TexNoKey,uint64_t> texWaitUntil;std::string texWaitLod;std::set<Ptr> texDeferred;   // a renderer near a mapping that does not apply: checked again after 500 ms
+ std::map<TexNoKey,uint64_t> texWaitUntil;std::set<Ptr> texDeferred;   // a renderer near a mapping that does not apply: checked again after 500 ms
  bool texModOn(const std::string& name)const{return ctl.enabled&&!vkcap::tracker().ownsRenderMod(name)&&std::find(ctl.selected.begin(),ctl.selected.end(),name)!=ctl.selected.end();}
  static std::string texFnv(const std::string& s){uint64_t h=1469598103934665603ull;for(unsigned char c:s){h^=c;h*=1099511628211ull;}char b[20];std::snprintf(b,sizeof b,"%016llx",(unsigned long long)h);return b;}
  // The rules a mapping belongs to: a change of any section, hash, match_first_index or kind makes the saved one stale.
@@ -759,28 +753,23 @@ struct Runtime::Impl {
  // One slot to write: every rule on it (a segment and texture hashes; texdiag::writesFor merges them).
  struct TexTarget {Ptr renderer=0,native=0;int slot=-1;std::vector<size_t> rules;std::string evidence,label,mesh;bool lod=false;
   Ptr previewMesh=0;std::string previewAvatar={},npcAvatar={};};
- // A renderer against the records: the full mesh by all its features, a lower LOD (migrate only) by renderer, mesh base
- // name, avatar, submesh count and the slot materials' part names. why: what keeps it from being written, when nothing does.
+ // Verify the full mesh, avatar, submesh ranges and material slots against the recorded target.
  std::vector<TexTarget> texRecordTargets(const std::string& path,const texdiag::TextureMod& m,Ptr r,std::string& why){std::vector<TexTarget> out;
   auto ri=texRecords.find(path);if(ri==texRecords.end()||ri->second.empty()||!alive(r))return out;Ptr native=load<Ptr>(r+0x10);Ptr mesh=meshGet(r);if(!alive(mesh))return out;Ptr mn=load<Ptr>(mesh+0x10);
-  if(texQuickNo.count({path,native,mn})){return out;}if(texWaitLod!=ctl.tex.lod){texWaitLod=ctl.tex.lod;texWaitUntil.clear();}
+  if(texQuickNo.count({path,native,mn})){return out;}
   auto npc=npcSource(r);if(!npc.empty()&&(!ctl.npcModels||npc=="?"||previewId(npc)!=m.character))return out;
   // Not checked again yet: not a "no" (texDeferred keeps what was written there until the check is made).
-  {auto w=texWaitUntil.find({path,native,mn});if(w!=texWaitUntil.end()&&texClock()<w->second){texDeferred.insert(r);return out;}}auto fp=fingerprint(mesh);bool lod=lowerLod(fp.mesh);bool near=false;auto rn=rendererName(r);
-  for(auto& rec:ri->second){if(normalize(rn)!=rec.renderer||meshName(fp.mesh)!=meshName(rec.mesh))continue;near=true;
+  {auto w=texWaitUntil.find({path,native,mn});if(w!=texWaitUntil.end()&&texClock()<w->second){texDeferred.insert(r);return out;}}auto fp=fingerprint(mesh);if(lowerLod(fp.mesh)){why="低精度网格 "+fp.mesh+"：等待完整模型";return out;}bool near=false;auto rn=rendererName(r);
+  for(auto& rec:ri->second){if(normalize(rn)!=rec.renderer||fp.mesh!=rec.mesh)continue;near=true;
    auto info=texLightRead(r,npc);if(info.avatar!=rec.avatar){why="avatar "+info.avatar+" 与映射记录的 "+rec.avatar+" 不同";continue;}
-   std::string ruleWhy;auto build=[&](const std::string& evidence){for(auto& sl:rec.slots){int rule=-1;for(size_t i=0;i<m.doc.rules.size();i++)if(m.doc.rules[i].section==sl.second)rule=int(i);if(rule<0)continue;
-     TexTarget* t=nullptr;for(auto& x:out)if(x.renderer==r&&x.slot==sl.first)t=&x;if(!t){out.push_back({r,native,sl.first,{},evidence,texdiag::label(info),fp.mesh,lod,0,{},npc});t=&out.back();}
+   auto build=[&](const std::string& evidence){for(auto& sl:rec.slots){int rule=-1;for(size_t i=0;i<m.doc.rules.size();i++)if(m.doc.rules[i].section==sl.second)rule=int(i);if(rule<0)continue;
+     TexTarget* t=nullptr;for(auto& x:out)if(x.renderer==r&&x.slot==sl.first)t=&x;if(!t){out.push_back({r,native,sl.first,{},evidence,texdiag::label(info),fp.mesh,false,0,{},npc});t=&out.back();}
      if(std::find(t->rules.begin(),t->rules.end(),size_t(rule))==t->rules.end())t->rules.push_back(size_t(rule));}};
    bool parts=info.materials.size()==rec.parts.size();for(size_t i=0;parts&&i<rec.parts.size();i++)parts=texdiag::materialPart(info.materials[i].name)==rec.parts[i];
-   if(!lod){bool same=fp.mesh==rec.mesh&&fp.vertices==rec.vertices&&fp.bones==rec.bones&&info.known()&&info.layout.subs.size()==rec.subs.size();
-     for(size_t i=0;same&&i<rec.subs.size();i++)same=info.layout.subs[i].start==rec.subs[i].first&&info.layout.subs[i].count==rec.subs[i].second;
-     if(!same){why="网格 "+fp.mesh+" 与映射记录不同（顶点、骨骼或子网格起点与数量）";continue;}if(!parts){why="槽位材质与映射记录不同";continue;}
-     build((rec.hash.empty()?"":"IB hash "+rec.hash+" 与 PC 相同（这个 Mesh 上传的索引数据逐字节等于 PC 的），")+"完整 Mesh 特征与 "+rec.from+" 一致（Mesh 名、"+std::to_string(rec.vertices)+" 顶点、"+std::to_string(rec.bones)+" 骨骼、"+std::to_string(rec.subs.size())+" 个子网格的起点和数量、槽位材质名、avatar）");}
-   else{if(ctl.tex.lod!="migrate"){why="低精度网格 "+fp.mesh+"：当前设置只写完整网格上确认过的槽（开启 LOD 迁移后才写）";continue;}
-    if(info.layout.submeshes!=int(rec.subs.size())&&fp.submeshes!=rec.subs.size()){why="低精度网格 "+fp.mesh+" 有 "+std::to_string(fp.submeshes)+" 个子网格，完整网格有 "+std::to_string(rec.subs.size())+" 个";continue;}
-    if(!parts){why="低精度网格 "+fp.mesh+"：槽位材质与完整网格不同";continue;}
-    build("迁移自 "+rec.from+"（核对：渲染器名、网格 "+meshName(rec.mesh)+"、avatar、"+std::to_string(rec.subs.size())+" 子网格 / "+std::to_string(rec.parts.size())+" 材质、各槽位材质名）");}}
+   bool same=fp.vertices==rec.vertices&&fp.bones==rec.bones&&info.known()&&info.layout.subs.size()==rec.subs.size();
+   for(size_t i=0;same&&i<rec.subs.size();i++)same=info.layout.subs[i].start==rec.subs[i].first&&info.layout.subs[i].count==rec.subs[i].second;
+   if(!same){why="网格 "+fp.mesh+" 与映射记录不同（顶点、骨骼或子网格起点与数量）";continue;}if(!parts){why="槽位材质与映射记录不同";continue;}
+   build((rec.hash.empty()?"":"IB hash "+rec.hash+" 与 PC 相同（这个 Mesh 上传的索引数据逐字节等于 PC 的），")+"完整 Mesh 特征与 "+rec.from+" 一致（Mesh 名、"+std::to_string(rec.vertices)+" 顶点、"+std::to_string(rec.bones)+" 骨骼、"+std::to_string(rec.subs.size())+" 个子网格的起点和数量、槽位材质名、avatar）");}
   if(!near){texQuickNo.insert({path,native,mn});}else if(out.empty()){if(why.empty())why="映射中没有适用的槽";if(texWaitUntil.size()>1024)texWaitUntil.clear();texWaitUntil[{path,native,mn}]=texClock()+500;}return out;}
  bool texUsable(TexLive* L,Ptr r,const std::string& label){if(!alive(r)||(!ctl.npcModels&&!npcSource(r).empty()))return false;auto a=attachments.find(r);if(a!=attachments.end()){if(L)texSay(*L,"att|"+hex(r),"texture-skip",texTag(*L)+"："+label+" 已由 GIBox 模型 "+a->second->set->name+" 接管，网格 MOD 优先，不写入");return false;}
   if(swapped.count(r)){if(L)texSay(*L,"swap|"+hex(r),"texture-skip",texTag(*L)+"："+label+" 上有网格 MOD 的脸部贴图替换，不写入");return false;}return true;}
@@ -811,12 +800,12 @@ struct Runtime::Impl {
       for(size_t s=0;s<count;s++){if(r==base.renderer&&int(s)==base.slot)continue;if(texOriginal(L,r,int(s),p.c_str())!=original)continue;
        if(!taken.insert({r,int(s)}).second){for(auto& o:out)if(o.renderer==r&&o.slot==int(s)&&std::find(o.rules.begin(),o.rules.end(),k)==o.rules.end())o.rules.push_back(k);continue;}
        Ptr native=load<Ptr>(r+0x10);std::string label=rendererName(r)+"#"+hex(native);Ptr mesh=meshGet(r);std::string meshName=alive(mesh)?fingerprint(mesh).mesh:std::string();bool lod=lowerLod(meshName);
-       if(!texUsable(L,r,label)||(lod&&ctl.tex.lod!="migrate")){taken.erase({r,int(s)});continue;}
+       if(!texUsable(L,r,label)||lod){taken.erase({r,int(s)});continue;}
        out.push_back({r,native,int(s),{k},"与 "+base.label+" 槽 "+std::to_string(base.slot)+" 共用游戏贴图 "+texDescribe(original)+"（"+p+"）：PC 按贴图 hash "+rule.hash+" 替换，绑定这张贴图的绘制都会换",label,meshName,lod});}}catch(const std::exception&){}}}}}
  std::vector<TexTarget> texTargets(const std::string& path,const texdiag::TextureMod& m,TexLive* L){std::vector<TexTarget> out;std::set<std::pair<Ptr,int>> taken;texDeferred.clear();
   auto mi=texMatches.find(path);auto li=texMatchLive.find(path);
   if(mi!=texMatches.end()&&li!=texMatchLive.end())for(auto& x:mi->second){if(x.verdict!=texdiag::Verdict::Confirmed||x.renderer<0||x.slot<0)continue;const auto& R=li->second[size_t(x.renderer)];
-   if(!alive(R.renderer)||load<Ptr>(R.renderer+0x10)!=R.native||!texUsable(L,R.renderer,texdiag::label(R)))continue;
+   if(R.lod||!alive(R.renderer)||load<Ptr>(R.renderer+0x10)!=R.native||meshGet(R.renderer)!=R.mesh||!texUsable(L,R.renderer,texdiag::label(R)))continue;
    if(!taken.insert({R.renderer,x.slot}).second){for(auto& t:out)if(t.renderer==R.renderer&&t.slot==x.slot&&std::find(t.rules.begin(),t.rules.end(),x.rule)==t.rules.end())t.rules.push_back(x.rule);continue;}
    bool pc=!m.doc.rules[x.rule].pcTextures.empty()||m.doc.rules[x.rule].pcHasIb;
    out.push_back({R.renderer,R.native,x.slot,{x.rule},pc?"确定匹配（PC hash 数据库定位的部件与槽位，见 texture-diag-match）":"确定匹配（indexStart = match_first_index，同一 hash 的分段全部对上，材质数 = 子网格数）",texdiag::label(R),R.meshName,R.lod});}
@@ -901,7 +890,7 @@ struct Runtime::Impl {
      if(info.avatar!=mesh.avatar||normalize(info.name)!=normalize(mesh.renderer)||
         (mesh.bones&&info.bones!=mesh.bones)||info.layout.subs.size()!=mesh.subs.size())continue;
      bool same=true;
-     for(size_t i=0;same&&i<mesh.subs.size();i++)
+   for(size_t i=0;same&&i<mesh.subs.size();i++)
       same=info.layout.subs[i].start==mesh.subs[i].first&&info.layout.subs[i].count==mesh.subs[i].second;
      if(same)verified.insert(w.first);
     }
@@ -997,7 +986,7 @@ struct Runtime::Impl {
   // The first write on this renderer: how long each step took since it was first seen.
   auto ti=texTimes.find(t.native);if(ti!=texTimes.end()&&!ti->second.logged){auto& tt=ti->second;tt.logged=true;uint64_t now=texClock();
    std::string ready="贴图按需创建";{auto st=texStores.find(L.path);if(st!=texStores.end()&&st->second&&st->second->readyAt){auto r=st->second->readyAt;ready=std::string("贴图")+(r<=tt.seen?"在发现前 "+std::to_string(tt.seen-r)+" ms":"在发现后 "+std::to_string(r-tt.seen)+" ms")+"就绪";}}
-   log("texture-timing",texTag(L)+"："+t.label+"，发现途径 "+tt.via+"，匹配 "+(tt.matched?"+"+std::to_string(tt.matched-tt.seen)+" ms":std::string("在发现之前（已保存或已确认的映射）"))+"，"+ready+"，首次写入 +"+std::to_string(now-tt.seen)+" ms"+(t.evidence.find("迁移")!=std::string::npos?"（LOD 迁移）":""));}
+   log("texture-timing",texTag(L)+"："+t.label+"，发现途径 "+tt.via+"，匹配 "+(tt.matched?"+"+std::to_string(tt.matched-tt.seen)+" ms":std::string("在发现之前（已保存或已确认的映射）"))+"，"+ready+"，首次写入 +"+std::to_string(now-tt.seen)+" ms");}
   texPending.erase(t.renderer);return ok;}
  // Our textures on m (a material off the slot or the game's instance made from ours) back to what they replaced.
  bool texPutBack(Ptr m,const TexSlot& s,std::string& line,const std::string& what){bool ok=true;if(!alive(m)){line+="；"+what+" "+hex(m)+"：已不存在";return true;}
@@ -1204,7 +1193,7 @@ struct Runtime::Impl {
   // Test rounds: a new request after the game started (one there at start is history, not a request).
   if(texTest.seen<0)texTest.seen=ctl.tex.testRequest;
   if(!texTest.active&&ctl.tex.testRequest>texTest.seen){texTest.seen=ctl.tex.testRequest;texTest.request=ctl.tex.testRequest;texTest.strategies=ctl.tex.testStrategies;texTest.observeMs=ctl.tex.observeMs;texTest.round=0;texTest.phase=1;texTest.active=true;
-   std::string list;for(auto& x:texTest.strategies)list+=(list.empty()?"":" → ")+x;log("texture-test","T"+std::to_string(texTest.request)+" 开始：顺序 "+list+"，每轮观察 "+std::to_string(texTest.observeMs)+" ms，角色 "+std::to_string(ch.config)+"，LOD 设置 "+ctl.tex.lod);}
+   std::string list;for(auto& x:texTest.strategies)list+=(list.empty()?"":" → ")+x;log("texture-test","T"+std::to_string(texTest.request)+" 开始：顺序 "+list+"，每轮观察 "+std::to_string(texTest.observeMs)+" ms，角色 "+std::to_string(ch.config));}
   std::string strategy=texStrategy(),test=texTestId();
   if(texTest.active&&texTest.phase==3){std::string report;bool restored=true;for(auto& kv:texLive){if(!kv.second)continue;bool ok=texRestoreAll(*kv.second,"测试轮次 "+test+" 结束");restored=restored&&ok;texDrop(std::move(kv.second),ok);}texLive.clear();
    bool same=texVerify(texTest.base,report);bool ok=restored&&same;log("texture-test",test+" "+strategy+" 还原："+(ok?"成功":"失败")+"；"+report);
@@ -1220,7 +1209,7 @@ struct Runtime::Impl {
    std::string why=f==texDiagDocs.end()||!f->second.mod?"MOD 已删除":!texModOn(f->second.mod->name)?"MOD 已关闭":test!=it->second->test?(test.empty()?"测试轮次结束":"测试轮次 "+test):"替换方式改为 "+strategy;
    bool ok=texRestoreAll(*it->second,why);texDrop(std::move(it->second),ok);it=texLive.erase(it);}
   if(!any){if(texTest.active){log("texture-test","T"+std::to_string(texTest.request)+" 停止：没有开启的纯贴图 MOD");texTest.active=false;}return;}
-  if(texTest.active&&texTest.phase==1){texTest.base=texBaseline();if(texTest.base.empty()){log("texture-test",test+"：当前角色没有确认的槽（打开队伍界面或角色详情让完整模型出现，或开启 LOD 迁移），停止");texTest.active=false;return;}
+  if(texTest.active&&texTest.phase==1){texTest.base=texBaseline();if(texTest.base.empty()){log("texture-test",test+"：当前角色没有确认的槽（等待完整模型，或打开队伍界面或角色详情），停止");texTest.active=false;return;}
    std::string list;for(auto& b:texTest.base)list+=(list.empty()?"":"；")+b.label+" 槽 "+std::to_string(b.slot)+" "+(alive(b.material)?name(b.material):hex(b.material))+"，_MainTex "+texDescribe(b.textures["_MainTex"]);
    log("texture-test",test+" "+strategy+" 基准："+list);texTest.phase=2;texTest.until=now+uint64_t(texTest.observeMs);}
   std::string status;
@@ -1252,7 +1241,7 @@ struct Runtime::Impl {
     try{if(s){if(!s->gaveUp)done++;continue;}if(texAssetWait(*L,t,"扫描"))continue;texSeen(t.native,"扫描");auto& tt=texTimes[t.native];if(!tt.matched)tt.matched=texClock();TexSlot fresh;bool ok=texApply(*L,m,*px,t,fresh);L->slots.push_back(std::move(fresh));if(ok)done++;}
     catch(const std::exception& ex){texSay(*L,"err|"+hex(t.renderer)+"|"+std::to_string(t.slot)+"|"+ex.what(),"texture-error",texTag(*L)+"："+t.label+" 槽位 "+std::to_string(t.slot)+"："+ex.what());}}
    if(targets.empty()&&scene){status+=(status.empty()?"":"；")+who+(gliderMod(m)?"风之翼：等待（":"NPC / 怪物：等待（")+sceneWhy+"）";texSay(*L,"scene|"+sceneWhy,"texture-wait",texTag(*L)+(gliderMod(m)?"：风之翼 MOD 等待：":"：NPC / 怪物 MOD 等待：")+sceneWhy);}
-   else if(targets.empty())status+=(status.empty()?"":"；")+who+"等待映射（没有确定匹配的槽位："+(ctl.tex.lod=="migrate"?"打开队伍预览或角色详情让完整模型出现一次":"大世界多为低精度模型；打开队伍预览或角色详情，或允许迁移到 LOD")+"）";
+   else if(targets.empty())status+=(status.empty()?"":"；")+who+"等待完整模型上确认的槽位";
    else{status+=(status.empty()?"":"；")+who+(strategy=="auto"?"自动":strategy=="direct"?"直接改材质":"克隆材质")+"，"+std::to_string(done)+" / "+std::to_string(targets.size())+" 个槽位已写入";texApplied=texApplied||done>0;}}
   pruneGliderTextures();texStatus=status;
   if(texTest.active&&texTest.phase==2&&now>=texTest.until)texTest.phase=3;}
@@ -2273,8 +2262,8 @@ struct Runtime::Impl {
  Set* liveSet(const ModelInfo& m){Set* best=nullptr;for(auto& s:sets)if(s->path==m.path&&s->built){if(s->generation==m.generation)return s.get();best=s.get();}return best;}
  bool wantedSet(const Set& s){for(auto* m:wantedNow)if(liveSet(*m)==&s)return true;return false;}
  // One renderer per part, still showing the original asset: the source of bones, bindposes and the mesh to clone.
- bool usableTemplate(const Seen& s,unsigned minBones,bool lodChecked=false){if(rigidRenderer(s.renderer)){return minBones==0&&alive(s.mesh)&&fingerprint(s.mesh).bones==0;}Owned tmp;bool ok=false;
-  try{auto fp=fingerprint(s.mesh,true);require((lodChecked||!lowerLod(fp.mesh))&&fp.bones>=minBones,"模板网格精度或骨骼数不符");
+ bool usableTemplate(const Seen& s,unsigned minBones){if(rigidRenderer(s.renderer)){return minBones==0&&alive(s.mesh)&&fingerprint(s.mesh).bones==0;}Owned tmp;bool ok=false;
+  try{auto fp=fingerprint(s.mesh,true);require(!lowerLod(fp.mesh)&&fp.bones>=minBones,"模板网格精度或骨骼数不符");
    Ptr bones=bonesGet(s.renderer);require(bones!=0,"模板缺少骨骼");pin(tmp,bones);
    Ptr binds=e.get(abi::getBindposes,s.mesh);require(binds!=0,"模板缺少绑定矩阵");pin(tmp,binds);
    auto n=length(bones,512);require(n>0&&n>=minBones&&n==fp.bones&&n==length(binds,512),"模板骨骼数与绑定矩阵数不符");
@@ -2346,55 +2335,6 @@ struct Runtime::Impl {
   return ctl.npcModels&&npc!="?"&&id&&previewId(npc)==id&&(want.empty()||want==npc);}
 
  bool outfitMatchesWorld(const ModelInfo& m){auto want=modelOutfit(m),have=worldOutfit();return want.empty()||have.empty()||want==have;}
- // Old index-only models may have no embedded skeleton and no separate library, but still carry a mapping recorded
- // during an earlier build. Check EVERY currently used index against it. Unused -1 rows prove nothing and are
- // never filled in. This path does not claim to recover historical bindposes: it validates the live ones and waits
- // for two identical captures, then uses that renderer's own palette, just like an index-only full-mesh build.
- std::optional<Seen> legacyLodTemplate(const ModelInfo& m,const Fingerprint& target,const ModelFile& saved){
-  if(m.animated||!ch.entity||m.id!=ch.config){return std::nullopt;}std::set<Ptr> world;for(Ptr r:worldRenderers())world.insert(r);
-  for(size_t i=0;i<m.parts.size()&&i<saved.parts.size();i++){const auto& info=m.parts[i];const auto& part=saved.parts[i];
-   if(!info.hasTarget||!matches(target,info.target)||!part.sourceBones.empty()){continue;}auto key=m.path+"|"+info.name;auto& probe=legacyLodProbes[key];
-   auto report=[&](const std::string& why){if(probe.note!=why){probe.note=why;log("legacy-lod-wait",m.name+"/"+info.name+"："+why);}};
-   if(part.legacyBoneNames.size()!=part.spec.bones||part.used.empty()){report(part.legacyBoneError.empty()?"没有完整的旧版索引骨骼映射，等待完整网格或骨骼库":part.legacyBoneError);continue;}
-   bool covered=true;for(unsigned index:part.used)covered=covered&&index<part.legacyBoneNames.size()&&!part.legacyBoneNames[index].empty();
-   if(!covered){probe.stamp.clear();report("旧版骨骼映射没有覆盖这次转换用到的全部骨骼");continue;}
-   for(const auto& candidate:seen){if(!world.count(candidate.renderer)||!seenLive(candidate)||!alive(candidate.mesh)||!lowerLod(candidate.fp.mesh)||meshName(candidate.fp.mesh)!=meshName(target.mesh)||candidate.fp.bones!=target.bones||candidate.fp.submeshes!=target.submeshes||normalize(rendererName(candidate.renderer))!=normalize(target.renderer))continue;
-    if(attachments.count(candidate.renderer)||skipped.count({candidate.renderer,load<Ptr>(candidate.renderer+0x10)})||meshGet(candidate.renderer)!=candidate.mesh)continue;
-    Owned roots;try{auto current=fingerprint(candidate.mesh,true);require(lowerLod(current.mesh)&&meshName(current.mesh)==meshName(target.mesh)&&current.bones==target.bones&&current.submeshes==target.submeshes,"候选网格结构已变化");
-     if(!m.names.empty()){auto tokens=chain(candidate.renderer,true);require(namesMatch(m.names,tokens)&&std::find(tokens.begin(),tokens.end(),"avatar")!=tokens.end(),"候选渲染器的 avatar 不符");}
-     Ptr array=bonesGet(candidate.renderer);pin(roots,array);auto bones=pointers(array,512);require(bones.size()==target.bones&&bones.size()>=info.minBones,"当前骨骼数与已识别的完整目标不同");
-     std::string stamp=m.generation+":"+hex(candidate.renderer)+":"+std::to_string(instanceId(candidate.renderer))+":"+hex(candidate.mesh)+":"+std::to_string(instanceId(candidate.mesh))+":"+describe(current);
-     for(size_t n=0;n<bones.size();n++){require(alive(bones[n]),"当前骨骼缺失");auto label=name(bones[n]);require(!label.empty()&&label.size()<=256&&label.find_first_of("\t\r\n")==label.npos,"当前骨骼名称无效");
-      if(part.used.count(unsigned(n)))require(label==part.legacyBoneNames[n],"用到的骨骼 "+std::to_string(n)+" 不符：记录为 "+part.legacyBoneNames[n]+"，当前为 "+label);
-      stamp+='\n'+hex(load<Ptr>(bones[n]+0x10))+":"+std::to_string(instanceId(bones[n]))+":"+label;}
-     Ptr binds=e.get(abi::getBindposes,candidate.mesh);pin(roots,binds);require(length(binds,512)==bones.size(),"当前骨骼数与绑定矩阵数不符");auto matrices=arrayBytes(binds,64,512);detail::finite(matrices,"旧版 LOD 当前绑定矩阵");stamp.append(reinterpret_cast<const char*>(matrices.data()),matrices.size());freeOwned(roots);
-     if(probe.stamp!=stamp){probe.stamp=std::move(stamp);probe.at=bindingNow;report("用到的骨骼名称一致，等待第二次稳定的骨骼读取");return std::nullopt;}
-     if(bindingNow<probe.at+500){return std::nullopt;}auto logKey="legacy|"+m.path+"|"+m.generation+"|"+info.name;
-     if(lodLogged.insert(logKey).second){log("legacy-lod",m.name+"/"+info.name+"：网格 "+current.mesh+"，骨骼 "+std::to_string(bones.size())+" 根，用到并已核对 "+std::to_string(part.used.size())+" 根，来源 旧版骨骼映射，绑定矩阵取当前稳定值（旧版未记录绑定矩阵）");}probe.note.clear();return Seen{candidate.renderer,candidate.mesh,current};
-    }catch(const std::exception& ex){freeOwned(roots);probe.stamp.clear();report(ex.what());}}
-  }return std::nullopt;}
- // No full mesh in sight, but the controlled character shows a lower LOD of it whose bones (names, order) and bindposes
- // are exactly those the bone library recorded from the full mesh: the skinning is the same, so it can be the template.
- std::optional<Seen> lodTemplate(const ModelInfo& m,const Fingerprint& t,unsigned minBones){
-  if(!m.id||!ch.entity||m.id!=ch.config||!outfitMatchesWorld(m)){return std::nullopt;}auto* lib=libraryRecord(m.id,modelOutfit(m));const SkeletonRenderer* rec=nullptr;SkeletonRenderer embedded;
-  if(lib)for(auto& r:*lib)if(matches(t,r.target)||(normalize(r.name)==normalize(t.renderer)&&r.target.mesh==t.mesh&&r.target.vertices==t.vertices&&r.target.bones==t.bones)){rec=&r;break;}
-  // The converter also saved the full palette in this model. A missing library file must not discard that proof.
-  // Copy only preloaded, CRC-checked data; no file read is added to a renderer hook. Still require exact names,
-  // order and bindposes below, as on the main branch's library-backed path.
-  std::shared_ptr<ModelFile> saved;
-  if(!lib){std::lock_guard<std::mutex> lock(sm);auto it=loaded.find(m.path);if(it!=loaded.end()&&it->second.generation==m.generation)saved=it->second.data;}
-  if(!lib&&!saved)if(auto* building=findSet(m.path,m.generation))saved=building->data;
-  if(!rec&&saved)for(size_t i=0;i<m.parts.size()&&i<saved->parts.size();i++){auto& part=m.parts[i];auto& data=saved->parts[i];
-   if(!part.hasTarget||!matches(t,part.target)||data.sourceBones.size()!=t.bones||data.sourceBinds.size()!=64ull*t.bones)continue;
-   embedded.name=t.renderer;embedded.target=t;embedded.bones=data.sourceBones;embedded.parents=data.sourceParents;embedded.bindposes=data.sourceBinds;rec=&embedded;break;}
-  if(!rec){return !lib&&saved?legacyLodTemplate(m,t,*saved):std::nullopt;}std::set<Ptr> world;try{for(Ptr r:worldRenderers())world.insert(r);}catch(const std::exception&){return std::nullopt;}
-  for(auto& s:seen){if(!world.count(s.renderer)||!seenLive(s)||!alive(s.mesh)||!lowerLod(s.fp.mesh)||meshName(s.fp.mesh)!=meshName(t.mesh)||s.fp.bones!=rec->bones.size()||normalize(rendererName(s.renderer))!=normalize(t.renderer))continue;
-   if(attachments.count(s.renderer)||skipped.count({s.renderer,load<Ptr>(s.renderer+0x10)})||meshGet(s.renderer)!=s.mesh||!sameBones(s.renderer,rec->bones))continue;
-   Owned tmp;bool same=false;try{Ptr binds=e.get(abi::getBindposes,s.mesh);if(binds){pin(tmp,binds);auto b=arrayBytes(binds,64,512);same=b.size()==rec->bindposes.size()&&std::memcmp(b.data(),rec->bindposes.data(),b.size())==0;}}catch(const std::exception&){same=false;}freeOwned(tmp);
-   if(!same||!usableTemplate(s,minBones,true))continue;
-   auto key=m.path+"|"+t.renderer;if(lodLogged.insert(key).second)log("template-lod",m.name+"："+t.renderer+" 只显示 "+s.fp.mesh+"，其骨骼和绑定矩阵与"+(rec==&embedded?"模型保存的 ":"骨骼库记录的 ")+t.mesh+" 一致，以它为模板构建");
-   return s;}
-  return std::nullopt;}
  bool npcTemplate(const ModelInfo& m,size_t index,const Seen& sn){if(m.id==1&&!sceneFits(m.sceneTargets,sn.renderer,sn.fp)){return false;}
   if(rigidRenderer(sn.renderer)){return m.id==1&&sn.fp.bones==0;}
   if(m.id==1&&loginRenderers.count(sn.renderer)&&std::any_of(m.sceneTargets.begin(),m.sceneTargets.end(),[&](const SceneTarget& t){return t.bindposeCrc&&matches(t.target,sn.fp);}))return true;
@@ -2418,7 +2358,6 @@ struct Runtime::Impl {
    if(!found&&model.id==1&&!model.animated&&!t.bones&&t.mesh.rfind("Skiff_Normal_01_Model_Lod",0)==0)
     for(auto& s:seen)if(seenLive(s)&&rigidRenderer(s.renderer)&&s.fp.mesh.rfind("Skiff_Normal_01_Model_Lod",0)==0&&
       meshName(t.renderer)==meshName(name(s.renderer))&&npcTemplate(model,i,s)&&usableTemplate(s,min)){out.push_back(s);found=true;break;}
-   if(!found)if(auto lod=lodTemplate(model,t,min)){out.push_back(*lod);found=true;}
    if(!found){for(auto& s:seen)if(matches(t,s.fp)&&seenLive(s)&&alive(s.mesh)&&!usableTemplate(s,min)){staleNote[model.path]=t.renderer+" 的骨骼或绑定矩阵尚未完整，持续等待并重新检测";break;}return std::nullopt;}}
   staleNote.erase(model.path);
   return out;}
@@ -2466,19 +2405,12 @@ struct Runtime::Impl {
     for(int c=0;c<4;c++)out[c]=uint8_t(std::max_element(hist[c].begin(),hist[c].end())-hist[c].begin());}
    else log("experiment-mesh",model+"：无法读取游戏的顶点色，改用 (255,128,128,51)");}
   catch(const std::exception&){}freeOwned(tmp);return out;}
- BuiltPart makePart(Set& s,const PartFile& pf,const Seen& tpl,size_t partIndex,bool animationFrame=false,const BuiltPart* full=nullptr){Ptr owner=tpl.renderer,ownerMesh=tpl.mesh;require(alive(owner)&&alive(ownerMesh),"模板渲染器已失效");
+ BuiltPart makePart(Set& s,const PartFile& pf,const Seen& tpl,size_t partIndex,bool animationFrame=false){Ptr owner=tpl.renderer,ownerMesh=tpl.mesh;require(alive(owner)&&alive(ownerMesh),"模板渲染器已失效");
   bool rigid=rigidRenderer(owner);Owned tmp;
   try{
    Ptr boneArray=rigid?0:bonesGet(owner);if(boneArray)pin(tmp,boneArray);auto bones=boneArray?pointers(boneArray,512):std::vector<Ptr>{};Ptr binds=rigid?0:e.get(abi::getBindposes,ownerMesh);if(binds)pin(tmp,binds);require(rigid||length(binds,512)==bones.size(),"目标骨骼数与绑定矩阵数不符");
    std::vector<std::string> target;for(Ptr b:bones)target.push_back(name(b));Skin weights{pf.weights,pf.used};std::vector<int> mapping;
-   // A lower-LOD renderer whose bone list differs (Alyosha's Body_LOD1: 149 bones, Body: 148): a model without its own
-   // skeleton indexes the full mesh's bones (full->bones); each used one is found by name in the LOD's list and must
-   // have the same bindpose there, else the LOD is not used.
    if(rigid){require(s.id==1&&s.targets[partIndex].bones==0,"静态模型目标不符");}
-   else if(full&&pf.sourceBones.empty()){mapping.assign(pf.spec.bones,-1);Bytes tb=arrayBytes(binds,64,512);
-    for(unsigned i:weights.used){require(i<full->bones.size(),"模型用到骨骼索引 "+std::to_string(i)+"，完整网格只有 "+std::to_string(full->bones.size())+" 根");
-     auto at=std::find(target.begin(),target.end(),full->bones[i]);require(at!=target.end(),"低精度网格没有骨骼 "+full->bones[i]);size_t j=size_t(at-target.begin());
-     require(full->targetBinds.size()>=64*(size_t(i)+1)&&bindposeAgrees(full->targetBinds,i,tb,j),"骨骼 "+full->bones[i]+" 在低精度网格上的绑定矩阵与完整网格不同");mapping[i]=int(j);}}
    else if(pf.sourceBones.empty()){mapping.assign(pf.spec.bones,-1);for(size_t i=0;i<mapping.size()&&i<bones.size();i++)mapping[i]=int(i);for(unsigned i:weights.used){require(i<bones.size(),"模型用到骨骼索引 "+std::to_string(i)+"（至少需要 "+std::to_string(i+1)+" 根骨骼），模板只有 "+std::to_string(bones.size())+" 根；需要对应的骨骼");mapping[i]=int(i);}}
    else{std::vector<int> parents;for(Ptr b:bones){Ptr up=alive(b)?e.get(abi::getParent,b):0;auto at=std::find(bones.begin(),bones.end(),up);parents.push_back(up&&at!=bones.end()?int(at-bones.begin()):-1);}
     auto bm=mapBones(pf.sourceBones,target,pf.sourceBinds,arrayBytes(binds,64,512),weights.used,pf.sourceParents,parents);mapping=bm.target;
@@ -2488,10 +2420,10 @@ struct Runtime::Impl {
    BuiltPart bp;bp.animationOwner=owner;bp.boneMapping=mapping;bp.targetBinds=rigid?Bytes{}:arrayBytes(binds,64,512);
    for(Ptr bone:bones){Ptr up=e.get(abi::getParent,bone);auto at=std::find(bones.begin(),bones.end(),up);bp.targetParents.push_back(at==bones.end()?-1:int(at-bones.begin()));}
    if(s.parts.empty())ensureTextures(s,drawnBy(s,s.assignment),true);
-   if(!rigid&&!animationFrame&&!full){std::string report="source_index\ttarget_index\tsource_name\ttarget_name\n";for(size_t i=0;i<mapping.size();i++){
+   if(!rigid&&!animationFrame&&npcSource(owner).empty()){std::string report="source_index\ttarget_index\tsource_name\ttarget_name\n";for(size_t i=0;i<mapping.size();i++){
      int observed=pf.sourceBones.empty()&&!pf.used.count(unsigned(i))?-1:mapping[i];report+=std::to_string(i)+'\t'+std::to_string(observed)+'\t'+(pf.sourceBones.empty()?"#"+std::to_string(i):pf.sourceBones[i])+'\t'+(observed>=0?target[size_t(observed)]:"")+"\n";}
     writeLater(s.path+"/bonemap-"+pf.spec.name+".tsv",report);}
-   bp.name=pf.spec.name;bp.avatar=avatarIdentity(owner);if(!npcSource(owner).empty())bp.avatar=npcSource(owner);bp.target=s.targets[partIndex];bp.index=partIndex;bp.lod=full!=nullptr;bp.bones=target;bp.draws=pf.draws;bp.indices.assign(pf.geo.idx(),pf.geo.idx()+4ull*pf.geo.ni);
+   bp.name=pf.spec.name;bp.avatar=avatarIdentity(owner);if(!npcSource(owner).empty())bp.avatar=npcSource(owner);bp.target=s.targets[partIndex];bp.index=partIndex;bp.bones=target;bp.draws=pf.draws;bp.indices.assign(pf.geo.idx(),pf.geo.idx()+4ull*pf.geo.ni);
    // A GC pin protects the managed wrapper, not the native Mesh against Unity Destroy. Keep an independent,
    // unmodified engine clone before replacing anything. It is owned separately from the mod set so a restored
    // renderer can continue using it after the mod is disabled/released.
@@ -2778,7 +2710,7 @@ struct Runtime::Impl {
      if(uses){++u;}else{e.call<void>(abi::unpin,u->second.handle);u=b.users.erase(u);}}
     for(auto& a:attachments)held=held||a.second->backup==&b||a.second->original==b.mesh||backupMaterial(b,a.second->originalMaterials);
     for(auto& s:sets){for(auto& bp:s->parts)held=held||bp.backup==&b||bp.originMesh==b.mesh||backupMaterial(b,bp.originMaterials);
-     for(auto& bp:s->lods)held=held||bp->backup==&b||bp->originMesh==b.mesh||backupMaterial(b,bp->originMaterials);}
+     for(auto& bp:s->npcParts)held=held||bp->backup==&b||bp->originMesh==b.mesh||backupMaterial(b,bp->originMaterials);}
    }catch(const std::exception&){++it;continue;} // An unreadable live reference must not cause premature destruction.
    if(held){++it;continue;}
    if(!b.users.empty()&&!shutdown){++it;continue;}
@@ -2847,8 +2779,8 @@ struct Runtime::Impl {
   bool ordered=false;if(!npcPalette(sn.renderer,sn.mesh,bp,ordered)){auto key=s.path+"|npc|"+hex(load<Ptr>(sn.renderer+0x10));if(missingLogged[key]!="palette"){missingLogged[key]="palette";log("npc-skip",s.name+"/"+bp.name+"：NPC 的骨骼、父子关系或绑定矩阵与角色不兼容");}return nullptr;}
   if(ordered)return &bp;
   if(!s.animation.cpu.empty()||s.animation.loop.spec.present()){auto key=s.path+"|npc-animation|"+hex(load<Ptr>(sn.renderer+0x10));if(missingLogged[key]!="animation"){missingLogged[key]="animation";log("npc-skip",s.name+"：动画模型的 NPC 骨骼顺序不同，保留游戏模型");}return nullptr;}
-  for(auto& variant:s.lods)if(variant->npc&&variant->index==i&&sameBones(sn.renderer,variant->bones))return variant.get();
-  s.lodWanted.insert({sn.renderer,load<Ptr>(sn.renderer+0x10)});return nullptr;}
+  for(auto& variant:s.npcParts)if(variant->index==i&&sameBones(sn.renderer,variant->bones))return variant.get();
+  s.npcWanted.insert({sn.renderer,load<Ptr>(sn.renderer+0x10)});return nullptr;}
  bool attach(Ptr r,Ptr mesh,Set& s,size_t part,uint64_t now,BuiltPart* built=nullptr){
   if(s.id==1){if(!sceneFits(s.sceneTargets,r,fingerprint(mesh)))return false;if(!rigidRenderer(r)){bool ordered=false;if(!npcPalette(r,mesh,built?*built:s.parts[part],ordered)||!ordered)return false;}}
   if(!built&&!npcSource(r).empty()){auto* choice=npcPartFor(s,part,Seen{r,mesh,fingerprint(mesh)});if(!choice)return false;if(choice!=&s.parts[part])built=choice;}
@@ -2992,7 +2924,7 @@ struct Runtime::Impl {
  // if the game replaced them too.
  bool reclaim(Attachment& a,Ptr mesh){auto& bp=partOf(a);if(!alive(mesh)||!alive(a.renderer)||load<Ptr>(a.renderer+0x10)!=a.native)return false;
   if(animationMesh(*a.set,a.part,mesh)){meshSet(a.renderer,bp.mesh);return true;}
-  auto fp=fingerprint(mesh);if(meshName(fp.mesh)!=meshName(bp.target.mesh))return false;
+  auto fp=fingerprint(mesh);if((a.set->id!=1&&lowerLod(fp.mesh))||meshName(fp.mesh)!=meshName(bp.target.mesh))return false;
   if(a.set->id==1&&loginDoorMesh(bp.target)){
    bool ordered=false;if(!sceneFits(a.set->sceneTargets,a.renderer,fp)||!npcPalette(a.renderer,mesh,bp,ordered)||!ordered)return false;
   }
@@ -3041,49 +2973,26 @@ struct Runtime::Impl {
  bool sameBones(Ptr r,const std::vector<std::string>& want){Owned tmp;bool same=false;
   try{Ptr ba=bonesGet(r);if(ba){pin(tmp,ba);auto bones=pointers(ba,512);same=bones.size()==want.size();for(size_t i=0;same&&i<bones.size();i++)same=alive(bones[i])&&name(bones[i])==want[i];}}
   catch(const std::exception&){same=false;}freeOwned(tmp);return same;}
- // The controlled character's renderer showing a lower level of detail of a part's mesh, on the very bones ours was built
- // for: the game keeps some characters (the world Traveler on some devices) on Body_LOD1. Ours goes on, and the LOD mesh
- // is what comes back on restore.
- bool lodOf(const Set& s,size_t i,const Seen& sn,const std::set<Ptr>& world){auto& t=s.parts[i].target;
-  return world.count(sn.renderer)&&s.id&&s.id==ch.config&&lowerLod(sn.fp.mesh)&&meshName(sn.fp.mesh)==meshName(t.mesh)&&normalize(rendererName(sn.renderer))==normalize(t.renderer)&&sn.fp.bones==t.bones&&sameBones(sn.renderer,s.parts[i].bones);}
- // The same, but with another bone list than the full mesh (Alyosha's Body_LOD1 has one bone more than Body): the part is
- // built once more on that LOD (lodPart, from the model file read again), its weights mapped to the LOD's bones by name.
- // Not for animated models, whose frames are built on the full mesh only.
- bool lodVariantOf(const Set& s,size_t i,const Seen& sn,const std::set<Ptr>& world){auto& t=s.parts[i].target;
-  return world.count(sn.renderer)&&s.id&&s.id==ch.config&&s.animation.cpu.empty()&&lowerLod(sn.fp.mesh)&&meshName(sn.fp.mesh)==meshName(t.mesh)&&normalize(rendererName(sn.renderer))==normalize(t.renderer)
-   &&!s.lodFailed.count(std::to_string(i)+"|"+sn.fp.mesh+"|"+std::to_string(sn.fp.bones));}
- // A LOD part already built for this renderer's bone list.
- BuiltPart* lodPart(Set& s,size_t i,const Seen& sn){for(auto& bp:s.lods)if(!bp->npc&&bp->index==i&&meshName(fingerprint(bp->mesh).mesh)==meshName(sn.fp.mesh)&&sameBones(sn.renderer,bp->bones))return bp.get();return nullptr;}
- // Builds the LOD parts the world is waiting for (Set::lodWanted) once the model file is read again; the CPU data goes
- // after. A LOD whose bones or bindposes do not fit is remembered and not tried again for this set.
- void buildLodParts(Set& s,const ModelInfo& m){if(s.lodWanted.empty())return;
-  if(!s.data){LoadResult res;if(!takeLoaded(m,res)){requestLoad(m,true);return;}if(!res.error.empty()){log("lod-variant-error",s.name+"："+res.error);s.lodWanted.clear();return;}s.data=res.data;}
-  auto wanted=std::move(s.lodWanted);s.lodWanted.clear();
+ // Rebuild a compatible NPC's full mesh when its palette contains the same bones in another order.
+ void buildNpcParts(Set& s,const ModelInfo& m){if(s.npcWanted.empty())return;
+  if(!s.data){LoadResult res;if(!takeLoaded(m,res)){requestLoad(m,true);return;}if(!res.error.empty()){log("npc-remap-error",s.name+"："+res.error);s.npcWanted.clear();return;}s.data=res.data;}
+  auto wanted=std::move(s.npcWanted);s.npcWanted.clear();
   for(auto& w:wanted){if(!alive(w.first)||load<Ptr>(w.first+0x10)!=w.second)continue;const Seen* sn=nullptr;for(auto& x:seen)if(x.renderer==w.first&&seenLive(x))sn=&x;if(!sn)continue;
-   if(!npcSource(sn->renderer).empty()){
+   if(npcSource(sn->renderer).empty())continue;
     for(size_t i=0;i<s.parts.size()&&i<s.data->parts.size();i++){if(!npcGeometry(s.parts[i].target,sn->fp)||!modelFits(s.id,s.outfit,sn->renderer))continue;
      bool ordered=false;if(!npcPalette(sn->renderer,sn->mesh,s.parts[i],ordered)||ordered)break;
      try{PartFile part=s.data->parts[i];if(part.sourceBones.empty()){part.sourceBones=s.parts[i].bones;part.sourceParents=s.parts[i].targetParents;part.sourceBinds=s.parts[i].targetBinds;}
-      auto variant=std::make_unique<BuiltPart>(makePart(s,part,*sn,i));variant->npc=true;variant->target=sn->fp;
-      log("npc-remap",s.name+"/"+variant->name+"：已按 NPC 骨骼顺序重建");s.lods.push_back(std::move(variant));}
-     catch(const std::exception& ex){log("npc-skip",s.name+"："+ex.what());}break;}
-    continue;}
-   for(size_t i=0;i<s.parts.size()&&i<s.data->parts.size();i++){if(lodPart(s,i,*sn))break;auto& t=s.parts[i].target;
-    if(meshName(sn->fp.mesh)!=meshName(t.mesh)||normalize(rendererName(sn->renderer))!=normalize(t.renderer))continue;
-    try{auto bp=std::make_unique<BuiltPart>(makePart(s,s.data->parts[i],*sn,i,false,&s.parts[i]));
-     log("lod-variant",s.name+"/"+bp->name+"：在低精度网格 "+sn->fp.mesh+"（"+std::to_string(bp->bones.size())+" 根骨骼，完整网格 "+std::to_string(s.parts[i].bones.size())+" 根）上按骨骼名重建");s.lods.push_back(std::move(bp));}
-    catch(const std::exception& ex){s.lodFailed.insert(std::to_string(i)+"|"+sn->fp.mesh+"|"+std::to_string(sn->fp.bones));log("lod-variant-error",s.name+"/"+s.parts[i].name+"，"+sn->fp.mesh+"："+ex.what()+"；该低精度网格不替换");}
-    break;}}
+      auto variant=std::make_unique<BuiltPart>(makePart(s,part,*sn,i));variant->target=sn->fp;
+      log("npc-remap",s.name+"/"+variant->name+"：已按 NPC 骨骼顺序重建");s.npcParts.push_back(std::move(variant));}
+     catch(const std::exception& ex){log("npc-skip",s.name+"："+ex.what());}break;}}
   s.data.reset();}
  // Attach every seen renderer whose original mesh matches a part of a live set.
- void attachSeen(const std::vector<Set*>& live,uint64_t now){std::set<Ptr> world;bool worldRead=false;
+ void attachSeen(const std::vector<Set*>& live,uint64_t now){
   for(auto& sn:seen){if(attachments.count(sn.renderer)||!seenLive(sn))continue;
-   for(Set* s:live){bool done=false;for(size_t i=0;i<s->parts.size()&&!done;i++){bool lod=false;
-     BuiltPart* variant=nullptr;
-     if(!matches(s->parts[i].target,sn.fp)&&!(modelFits(s->id,s->outfit,sn.renderer)&&!npcSource(sn.renderer).empty()&&npcGeometry(s->parts[i].target,sn.fp))){if(!lowerLod(sn.fp.mesh))continue;if(!worldRead){worldRead=true;try{for(Ptr r:worldRenderers())world.insert(r);}catch(const std::exception&){}}
-      if(!lodOf(*s,i,sn,world)){if(!lodVariantOf(*s,i,sn,world))continue;variant=lodPart(*s,i,sn);if(!variant){s->lodWanted.insert({sn.renderer,load<Ptr>(sn.renderer+0x10)});done=true;continue;}}lod=true;}
+   for(Set* s:live){bool done=false;for(size_t i=0;i<s->parts.size()&&!done;i++){
+     if(!matches(s->parts[i].target,sn.fp)&&!(modelFits(s->id,s->outfit,sn.renderer)&&!npcSource(sn.renderer).empty()&&npcGeometry(s->parts[i].target,sn.fp)))continue;
      done=true;
-      try{if(meshGet(sn.renderer)==sn.mesh){if(attach(sn.renderer,sn.mesh,*s,i,now,variant)&&lod)log("attached-lod",s->name+"/"+s->parts[i].name+"：挂载在低精度网格 "+sn.fp.mesh+" 上"+(variant?"（按该网格的 "+std::to_string(variant->bones.size())+" 根骨骼重建）":""));}}catch(const std::exception& ex){skipped.insert({sn.renderer,load<Ptr>(sn.renderer+0x10)});note(s->name+"："+ex.what());}}
+     try{if(meshGet(sn.renderer)==sn.mesh)attach(sn.renderer,sn.mesh,*s,i,now);}catch(const std::exception& ex){skipped.insert({sn.renderer,load<Ptr>(sn.renderer+0x10)});note(s->name+"："+ex.what());}}
     if(done)break;}}}
  // A renderer the game made from one of ours (instantiated from a changed prefab, or taken from a pool) already shows our
  // mesh: track it so it is restored with the others. It usually shares the source's material clones.
@@ -3132,7 +3041,7 @@ struct Runtime::Impl {
   if(!s.originalMaterials&&!ensureTextures(s,drawnBy(s,a),false)){std::string text;for(auto& kv:a)text+=(text.empty()?"":" ")+kv.first+"="+std::to_string(kv.second);
    if(s.textureWait!=text){s.textureWait=text;log("variant-textures-loading",s.name+"："+text);}return;}
   s.textureWait.clear();Assignment old=s.assignment;
-  auto apply=[&]{for(auto& bp:s.parts){setSubmeshes(s,bp);e.op(abi::meshUpload,bp.mesh,0);}for(auto& bp:s.lods){setSubmeshes(s,*bp);e.op(abi::meshUpload,bp->mesh,0);}for(auto& kv:attachments){if(kv.second->set==&s)applyMaterials(*kv.second);}};
+  auto apply=[&]{for(auto& bp:s.parts){setSubmeshes(s,bp);e.op(abi::meshUpload,bp.mesh,0);}for(auto& bp:s.npcParts){setSubmeshes(s,*bp);e.op(abi::meshUpload,bp->mesh,0);}for(auto& kv:attachments){if(kv.second->set==&s)applyMaterials(*kv.second);}};
   s.assignment=a;try{apply();}catch(...){s.assignment=old;try{apply();}catch(const std::exception& ex){log("variant-error",s.name+"：回退也失败："+ex.what());}throw;}std::string text;for(auto& kv:a)text+=(text.empty()?"":" ")+kv.first+"="+std::to_string(kv.second);log("variant",s.name+"："+text);}
 
  // ---------------------------------------------------------------- async hand-off (JDIIHHFJKBM.AAKKKEMMMCA)
@@ -3219,7 +3128,7 @@ struct Runtime::Impl {
   if(!a||!wantedSet(*a->set)){return meshNative;}auto& bp=partOf(*a);if(!alive(bp.mesh)){return meshNative;}Ptr ours=load<Ptr>(bp.mesh+0x10);if(a->part<a->set->animation.owned.size())for(Ptr mesh:a->set->animation.owned[a->part])if(alive(mesh)&&load<Ptr>(mesh+0x10)==meshNative)return ours;if(meshNative==ours){return meshNative;}
   inTick=true;Ptr out=meshNative;
   try{if(!alive(a->renderer)||load<Ptr>(a->renderer+0x10)!=rendererNative){inTick=false;return meshNative;}Fingerprint fp;Ptr managed=0;bool known=knownMesh(meshNative,fp,managed);
-   if(known&&meshName(fp.mesh)==meshName(bp.target.mesh)&&bindable(*a,managed)){
+   if(known&&(a->set->id==1||!lowerLod(fp.mesh))&&meshName(fp.mesh)==meshName(bp.target.mesh)&&bindable(*a,managed)){
     // A successful interception must still remember the new game asset. Otherwise Destroy(old asset) leaves
     // restoration pointing at the expired predecessor even though a live original just passed this hook.
     if((matches(bp.target,fp)||!alive(a->original))&&a->original!=managed){pin(*a,managed);a->original=managed;}
@@ -3228,17 +3137,17 @@ struct Runtime::Impl {
   catch(const std::exception& ex){log("bind-error",ex.what());out=meshNative;}
   inTick=false;return out;}
  BindingFingerprint bindingFingerprint(const Fingerprint& f){return {meshName(f.mesh),f.vertices,f.submeshes,f.bones};}
- void prepareBindingTargets(){bindingTargets.clear();bindingExact.clear();bindingLods.clear();bindingUncertain=false;bindingReady=false;
+ void prepareBindingTargets(){bindingTargets.clear();bindingExact.clear();bindingUncertain=false;bindingReady=false;
   std::string stamp=quote(std::to_string(ch.entity))+":"+std::to_string(ch.config);
   for(auto* m:wantedNow){if(!lodTarget(*m).empty())continue;BindingTarget row{m,{},false};row.known=targetsFor(*m,row.parts);
    stamp+="|"+quote(m->path)+":"+quote(m->generation)+":"+std::to_string(m->id)+(row.known?":known":":unknown");
    for(auto& n:m->names)stamp+=quote(n);
    if(!row.known)bindingUncertain=true;
    for(auto& t:row.parts){stamp+=fingerprintJson(t);if(t.mesh.empty()){bindingUncertain=true;continue;}
-    bindingExact.insert(bindingFingerprint(t));bindingLods.insert(meshName(t.mesh));}
+    bindingExact.insert(bindingFingerprint(t));}
    bindingTargets.push_back(std::move(row));}
   if(stamp!=bindingStamp){bindingRejected.clear();bindingStamp=std::move(stamp);}bindingReady=true;}
- bool bindingPossible(const Fingerprint& fp){return bindingUncertain||bindingExact.count(bindingFingerprint(fp))||(lowerLod(fp.mesh)&&bindingLods.count(meshName(fp.mesh)));}
+ bool bindingPossible(const Fingerprint& fp){return bindingUncertain||bindingExact.count(bindingFingerprint(fp));}
  void bindingStats(){if(!bindingStatsDirty||bindingNow<bindingStatsAt)return;bindingStatsAt=bindingNow+5000;bindingStatsDirty=false;
   log("bind-filter-stats","本次运行累计：检查 "+std::to_string(bindingChecks)+"，缓存命中 "+std::to_string(bindingCacheHits)+"，排除 "+std::to_string(bindingFiltered)+"，候选 "+std::to_string(bindingDeep));}
  void bindingDeferred(const std::string& model,const std::string& reason){if(bindDeferred++<20)log("bind-deferred",model+"："+reason+"；等待之后的绑定、交接或扫描");}
@@ -3310,7 +3219,7 @@ struct Runtime::Impl {
    if(timelineOn())timeline("bind","渲染器 "+hex(native)+"，avatar "+avatarIdentity(r)+"，网格 "+fp.mesh+"（"+std::to_string(fp.vertices)+" 顶点），"+(world.count(r)?"当前操控角色":"非当前操控角色"));
    std::vector<std::string> tokens;bool tokensRead=false;
    for(auto& row:bindingTargets){auto* m=row.model;const auto& targets=row.parts;if(!row.known){if(world.count(r)&&m->id==ch.config)bindingDeferred(m->name,"目标网格尚未识别");continue;}bool candidate=false;
-    for(auto& t:targets)candidate=candidate||matches(t,fp)||(world.count(r)&&lowerLod(fp.mesh)&&meshName(fp.mesh)==meshName(t.mesh));
+    for(auto& t:targets)candidate=candidate||matches(t,fp);
     if(!candidate)continue;
     if(m->id==1){if(!sceneFits(m->sceneTargets,r,fp))continue;}
     else if(world.count(r)){if(m->id&&m->id!=ch.config)continue;}
@@ -3461,14 +3370,14 @@ struct Runtime::Impl {
  // The game's LOD (MiHoYoLodLoader, a native engine component) puts a lower-detail mesh with another bone list into the
  // same renderer away from the camera (Alyosha's Body_LOD1: 149 bones, Body: 148). The loaders of a character GIBox
  // replaces are held at level 0, the full mesh, so our model stays on the bone list it was built for; they are resumed
- // when the character is no longer replaced (or the switch control.json "lodPin" is turned off). A loader the game holds
+ // when the character is no longer replaced. A loader the game holds
  // at a level itself (0.7.105: Alyosha's in the world, held at LOD1, so nothing was built until the detail page showed
  // the full Body) is taken over too and put back at that level afterwards; one switching freely is resumed.
  // Found by GameObject.GetComponent("MiHoYoLodLoader"), the engine's own name lookup (no Type needed): on the renderer's
  // GameObject, then the avatar root's and its parent's. Calls: Pause/ResumeLodLoader, IsLodLoaderSelfPaused (component
  // byte +0x93 != 0xff in both builds) and get_currentLodLevel, each a one-instruction B into the native code in both
  // builds (gibox_check_lod); checked again here before the first call.
- struct LodPin {uint32_t handle=0;int held=-1/* the game's own level, -1 none */;std::string where;std::set<Ptr> renderers;};std::map<Ptr,LodPin> lodPins;std::map<Ptr,std::pair<Ptr,uint64_t>> lodSearched;std::set<Ptr> lodNoneSaid;  // renderer -> (native, search again at)
+ struct LodPin {uint32_t handle=0;Ptr native=0;int held=-1;std::string where;std::map<Ptr,Ptr> renderers;};std::map<Ptr,LodPin> lodPins;std::map<Ptr,std::pair<Ptr,uint64_t>> lodSearched;std::set<Ptr> lodNoneSaid;  // renderer -> (native, search again at)
  int lodApi=-1;uint64_t lodPinAt=0;
  bool lodApiReady(){if(lodApi>=0)return lodApi==1;
   // A wrapper that is a single B (0x14000000 | imm26) into the engine; the fake engine of the host tests has no code.
@@ -3480,19 +3389,25 @@ struct Runtime::Impl {
    Ptr l=e.call<Ptr>(abi::componentByName,go,lodName,Ptr(0));if(alive(l)&&std::none_of(out.begin(),out.end(),[&](auto& x){return x.first==l;}))out.push_back({l,where});};
   try{look(r,rendererName(r));if(out.empty()){Ptr root=avatarRoot(r);if(root){look(root,name(root));if(out.empty()){Ptr up=e.get(abi::getParent,root);look(up,up?name(up):"");}}}}
   catch(...){freeOwned(tmp);throw;}freeOwned(tmp);return out;}
+ int lodHeldLevel(Ptr loader){if(!(e.call<uint32_t>(abi::lodSelfPaused,loader,Ptr(0))&1))return -1;
+  // The native component stores the requested level separately from the level currently displayed.
+  unsigned held=e.resolver?e.call<uint32_t>(abi::lodCurrent,loader,Ptr(0))&0xff:load<uint8_t>(load<Ptr>(loader+0x10)+0x93);
+  return held<=7?int(held):-2;}
  void lodUnpin(Ptr l,const char* why){auto it=lodPins.find(l);if(it==lodPins.end())return;
-  try{if(alive(l)&&(e.call<uint32_t>(abi::lodSelfPaused,l,Ptr(0))&1)){int held=it->second.held;
+  try{if(alive(l)&&load<Ptr>(l+0x10)==it->second.native&&lodHeldLevel(l)==0){int held=it->second.held;
     if(held>0){e.call<void>(abi::lodPause,l,int32_t(held),Ptr(0));log("lod-unpin",it->second.where+"：恢复游戏原来固定的 LOD"+std::to_string(held)+"（"+why+"）");}
     else{e.call<void>(abi::lodResume,l,Ptr(0));log("lod-unpin",it->second.where+"：恢复游戏的 LOD 切换（"+why+"）");}}}
   catch(const std::exception& ex){log("lod-pin-error",it->second.where+"：恢复失败："+ex.what());}
   e.call<void>(abi::unpin,it->second.handle);lodPins.erase(it);}
  void lodUnpinAll(const char* why){std::vector<Ptr> all;for(auto& kv:lodPins)all.push_back(kv.first);for(Ptr l:all)lodUnpin(l,why);lodSearched.clear();lodNoneSaid.clear();}
  void lodPinTick(uint64_t now,const std::vector<const ModelInfo*>& wanted){
-  if(!ctl.lodPin){if(!lodPins.empty())lodUnpinAll("LOD 固定已关闭");return;}
   if(now<lodPinAt){return;}
   lodPinAt=now+1000;
   // Renderers of replaced characters: ours, and the controlled character's while one of its mods is wanted.
   std::set<Ptr> renderers;for(auto& kv:attachments)if(alive(kv.first))renderers.insert(kv.first);
+  for(const auto& [path,live]:texLive){auto doc=texDiagDocs.find(path);
+   if(!live||doc==texDiagDocs.end()||!doc->second.mod||doc->second.mod->character==texdiag::kScene||!texModOn(live->mod)||texStrategy()=="diagnose")continue;
+   for(const auto& slot:live->slots)if(alive(slot.renderer)&&load<Ptr>(slot.renderer+0x10)==slot.native)renderers.insert(slot.renderer);}
   bool mine=false;for(auto* m:wanted)mine=mine||(ch.entity&&m->id==ch.config);
   auto& capture=vkcap::tracker();
   if(!mine&&!ctl.useUnityModels&&ch.entity&&capture.allSkins&&capture.enabled&&capture.routesReady.load(std::memory_order_acquire)){
@@ -3506,23 +3421,28 @@ struct Runtime::Impl {
    }
   }
   if(mine)try{for(Ptr r:worldRenderers())if(alive(r))renderers.insert(r);}catch(const std::exception&){}
+  std::vector<Ptr> drop;
+  for(auto& [loader,pin]:lodPins){
+   for(auto it=pin.renderers.begin();it!=pin.renderers.end();){if(!renderers.count(it->first)||load<Ptr>(it->first+0x10)!=it->second)it=pin.renderers.erase(it);else ++it;}
+   if(pin.renderers.empty()){drop.push_back(loader);continue;}
+   if(!alive(loader)||load<Ptr>(loader+0x10)!=pin.native){for(auto& [renderer,native]:pin.renderers){(void)native;lodSearched.erase(renderer);}drop.push_back(loader);continue;}
+   try{int held=lodHeldLevel(loader);if(held==-1||held>0){pin.held=held;e.call<void>(abi::lodPause,loader,int32_t(0),Ptr(0));log("lod-pin",pin.where+"：加载器状态改变，重新固定在 LOD0");}}
+   catch(const std::exception& ex){log("lod-pin-error",pin.where+"："+ex.what());}
+  }
+  for(Ptr l:drop)lodUnpin(l,"该角色不再被替换");
   if(!renderers.empty()&&lodApiReady())for(Ptr r:renderers){Ptr native=load<Ptr>(r+0x10);auto seen=lodSearched.find(r);if(seen!=lodSearched.end()&&seen->second.first==native&&now<seen->second.second)continue;
    // Found: not searched again for this renderer; none yet (the loader may come with the model later): again in 30 s.
    lodSearched[r]={native,~0ull};
    try{auto loaders=lodLoadersOf(r);if(loaders.empty()){lodSearched[r].second=now+30000;if(lodNoneSaid.insert(r).second)log("lod-pin-none",rendererName(r)+"：渲染器、角色根节点上暂时没有 MiHoYoLodLoader，不固定（30 秒后再找）");continue;}
-    for(auto& [l,where]:loaders){auto pin=lodPins.find(l);if(pin!=lodPins.end()){pin->second.renderers.insert(r);continue;}
-     // The level the game holds it at: the native loader's byte +0x93 (0xff: none), what IsLodLoaderSelfPaused and both
-     // Pause calls read and write in both builds; get_currentLodLevel (+0x90) reads 0xff before any level is shown
-     // (device log 0.7.105: "原为 LOD255"), so it only goes to the log.
-     bool gameHeld=e.call<uint32_t>(abi::lodSelfPaused,l,Ptr(0))&1;unsigned before=e.call<uint32_t>(abi::lodCurrent,l,Ptr(0))&0xff;
-     Ptr native=load<Ptr>(l+0x10);unsigned heldAt=native&&!e.resolver?load<uint8_t>(native+0x93):(gameHeld?before:0xffu);
-     LodPin p;p.held=gameHeld&&heldAt<=7?int(heldAt):-1;
-     if(p.held==0){log("lod-pin-skip",where+"：游戏已固定在完整模型（LOD0），不改动");lodSearched[r].second=now+30000;continue;}
-     e.call<void>(abi::lodPause,l,int32_t(0),Ptr(0));p.handle=e.call<uint32_t>(abi::pin,l,2,Ptr(0));p.where=where;p.renderers.insert(r);lodPins[l]=p;
-     log("lod-pin",where+"：固定在完整模型（LOD0，"+(gameHeld?(p.held>=0?"游戏原固定在 LOD"+std::to_string(p.held)+"，结束后恢复":"游戏原已固定，结束后恢复自动切换"):"原为自动切换")+(before<=7?"，当前显示 LOD"+std::to_string(before):"")+"），"+rendererName(r)+" 不再切换到低精度网格");}}
-   catch(const std::exception& ex){log("lod-pin-error",rendererName(r)+"："+ex.what());}}
-  std::vector<Ptr> drop;for(auto& kv:lodPins){for(auto it=kv.second.renderers.begin();it!=kv.second.renderers.end();)if(!renderers.count(*it))it=kv.second.renderers.erase(it);else ++it;if(kv.second.renderers.empty())drop.push_back(kv.first);}
-  for(Ptr l:drop)lodUnpin(l,"该角色不再被替换");
+    for(auto& [l,where]:loaders){auto existing=lodPins.find(l);if(existing!=lodPins.end()){existing->second.renderers.insert_or_assign(r,native);continue;}
+     const int held=lodHeldLevel(l);unsigned before=e.call<uint32_t>(abi::lodCurrent,l,Ptr(0))&0xff;
+     if(held==0||held==-2){if(lodNoneSaid.insert(r).second)log("lod-pin-skip",where+(held==0?"：游戏已固定在完整模型（LOD0），不改动":"：无法确认游戏原来固定的 LOD"));lodSearched[r].second=now+30000;continue;}
+     LodPin p;p.held=held;p.native=load<Ptr>(l+0x10);p.where=where;p.renderers.emplace(r,native);
+     p.handle=e.call<uint32_t>(abi::pin,l,2,Ptr(0));require(p.handle!=0,"无法固定加载器引用");
+     try{e.call<void>(abi::lodPause,l,int32_t(0),Ptr(0));}catch(...){e.call<void>(abi::unpin,p.handle);throw;}
+     lodPins.emplace(l,std::move(p));
+     log("lod-pin",where+"：固定在完整模型（LOD0，"+(held>=0?"游戏原固定在 LOD"+std::to_string(held)+"，结束后恢复":"原为自动切换")+(before<=7?"，当前显示 LOD"+std::to_string(before):"")+"），"+rendererName(r)+" 不再切换到低精度网格");}}
+   catch(const std::exception& ex){lodSearched[r].second=now+30000;log("lod-pin-error",rendererName(r)+"："+ex.what());}}
   for(auto it=lodSearched.begin();it!=lodSearched.end();)if(!renderers.count(it->first)){lodNoneSaid.erase(it->first);it=lodSearched.erase(it);}else ++it;}
 
  // ---------------------------------------------------------------- why a model waits
@@ -3786,7 +3706,7 @@ struct Runtime::Impl {
     if(!findSet(m->path,m->generation)&&!liveSet(*m)&&shadowed(*m,wanted))continue;
     auto f=failed.find(m->path);if(f!=failed.end()&&f->second.first==m->generation){errors.push_back(m->name+"："+f->second.second);continue;}
     {auto lod=lodTarget(*m);if(!lod.empty()){errors.push_back(m->name+"：转换时骨骼库记录的是低精度模型 "+lod+"，骨骼不匹配；请在 App 中重新转换此 MOD");continue;}}
-    Set* cur=findSet(m->path,m->generation);if(cur&&cur->built){try{buildLodParts(*cur,*m);}catch(const std::exception& ex){cur->lodWanted.clear();cur->data.reset();log("lod-variant-error",cur->name+"："+ex.what());}auto mw=materialWait.find(m->path),st=staleNote.find(m->path);if(mw!=materialWait.end()){waiting=m->name+"："+mw->second;stale=true;}else if(st!=staleNote.end()){waiting=m->name+"："+st->second;stale=true;}continue;}
+    Set* cur=findSet(m->path,m->generation);if(cur&&cur->built){try{buildNpcParts(*cur,*m);}catch(const std::exception& ex){cur->npcWanted.clear();cur->data.reset();log("npc-remap-error",cur->name+"："+ex.what());}auto mw=materialWait.find(m->path),st=staleNote.find(m->path);if(mw!=materialWait.end()){waiting=m->name+"："+mw->second;stale=true;}else if(st!=staleNote.end()){waiting=m->name+"："+st->second;stale=true;}continue;}
     std::vector<Fingerprint> targets;if(!targetsFor(*m,targets)){waiting=m->name+"："+targetWait(*m,now);stale=staleNote.count(m->path);if(m->animated&&ch.entity&&m->id==ch.config)animationWaiting=waiting;continue;}
     auto tpl=templatesFor(*m,targets);
     if(!cur){if(!tpl){auto st=staleNote.find(m->path);if(st!=staleNote.end()){waiting=m->name+"："+st->second;stale=true;}

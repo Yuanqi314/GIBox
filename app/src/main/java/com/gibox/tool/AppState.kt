@@ -661,12 +661,6 @@ class AppState private constructor(private val context: Context) {
         Control.setNpcModels(pkg, on)
         AppLog.info(pkg, LOGGER, "npc-models $on")
     }
-    /** Replaced characters kept on the full model (LOD0) by the game's own LOD component. */
-    fun lodPin(): Boolean = currentControl.optBoolean("lodPin", true)
-    fun setLodPin(on: Boolean) = savePreference("保存") { pkg ->
-        Control.setLodPin(pkg, on)
-        AppLog.info(pkg, LOGGER, "lod-pin " + if (on) "开启" else "关闭")
-    }
     /** Material experiments (debug): read back on every recomposition through `revision`. */
     fun experiment(key: String): Boolean = currentControl.optJSONObject("experiments")?.optBoolean(key, false) ?: false
     fun experimentInt(key: String): Int = currentControl.optJSONObject("experiments")?.optInt(key, 0) ?: 0

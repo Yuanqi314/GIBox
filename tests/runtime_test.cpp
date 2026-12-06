@@ -146,7 +146,7 @@ Ptr resolve(abi::Offset o){switch(o){
  default:throw std::runtime_error("Unexpected fake engine call: "+std::to_string(o));}}
 bool alive(Ptr p){return p&&load<Ptr>(p+0x10);}
 }
-int main(int argc,char** argv){Fake fake;f=&fake;abi::allocVerified=true;   // the engine allocation path (the default); the logic-key block below runs the reuse path
+int main(){Fake fake;f=&fake;abi::allocVerified=true;   // the engine allocation path (the default); the logic-key block below runs the reuse path
  // The Unity runtime fixtures opt into the same backend switch the app exposes.
  struct {
   void operator()(const std::string& path,const std::string& contents)const{
@@ -173,23 +173,6 @@ int main(int argc,char** argv){Fake fake;f=&fake;abi::allocVerified=true;   // t
  Ptr other=f->renderer(f->mesh("OtherBody"),"BoneA","Body",f->kavehRoot);Ptr otherMesh=f->obj[other].mesh;  // another character (model C, U)
  f->scene={world,ui,npc,odd,other};
  Engine e(f->base);e.resolver=resolve;Runtime runtime(e,pkg,root+"/private",media,false);{Ptr mm=f->alloc(0x2950);store<uint8_t>(mm+abi::managerActive,1);store<Ptr>(f->base+abi::nativeAllocator,mm);}   // the engine MemoryManager, initialised
- // Optional, local-only integration input: a real exported index-only model, never bundled into the test suite.
- if(argc>=2){bool expectWait=argc==3&&std::string(argv[2])=="--expect-wait";assert(argc==2||expectWait);runtime.shutdown();std::string dest=models+"/Actual";std::filesystem::copy(argv[1],dest,std::filesystem::copy_options::recursive);auto data=loadModelFile(dest,false,true);assert(data->id==10000007&&data->parts.size()==1&&data->parts[0].sourceBones.empty());auto& part=data->parts[0];auto old=readLearned(dest).targets.at(part.spec.name);auto names=readLegacyBoneNames(dest+"/bonemap-"+part.spec.name+".tsv",part.spec.bones);
-  assert(part.geo.n==20757&&part.used.size()==101&&old.bones==114);f->expectedVertices=part.geo.n;f->obj[f->skeletonRoot].name="Avatar_Girl_Sword_PlayerGirl";
-  Ptr entity=load<Ptr>(load<Ptr>(load<Ptr>(f->manager+kList)+0x10)+0x20);store<uint32_t>(entity+kConfig,10000007);
-  Ptr low=f->mesh("Body_LOD1",6594),r=f->renderer(low);store<uint32_t>(f->obj[low].shared+0xc0,3);store<uint64_t>(f->obj[low].shared+0xe0,114);std::vector<Ptr> bones;Bytes binds(114*64);
-  for(unsigned i=0;i<114;i++){Ptr bone=f->object("bone",names[i].empty()?"Unused"+std::to_string(i):names[i]);f->obj[bone].parent=f->skeletonRoot;bones.push_back(bone);for(unsigned n=0;n<4;n++)store<float>(reinterpret_cast<Ptr>(binds.data())+i*64+n*20,1.f);}
-  f->obj[r].bones=f->array(8,114,bones.data());f->obj[low].arrays[abi::getBindposes]=f->array(64,114,binds.data());f->world(r);f->scene={r};write(shared+"/control.json","{\"enabled\":true,\"selected\":[\"Actual\"],\"logLevel\":\"debug\"}");
-  {Runtime actual(e,pkg,root+"/actual-private",media,false);for(uint64_t now=1000000;now<=1004000;now+=200)actual.tick(now);Ptr mod=f->obj[r].mesh;auto log=text(shared+"/GIBox Log.txt");
-   if(expectWait){assert(mod==low&&f->meshClones==0&&JsonParser(text(shared+"/status.json")).parse().at("state").string=="waiting");actual.shutdown();assert(f->handles.empty());std::filesystem::remove_all(root);std::cout<<"Prior runtime: reproduced waiting on the real export with no skeleton library\n";return 0;}
-   assert(mod!=low&&log.find("用到并已核对 101 根")!=std::string::npos&&load<uint32_t>(f->obj[mod].shared+0x74)==20757&&!exists(boneRoot+"/10000007/skeleton.json"));
-   Ptr skin=load<Ptr>(f->obj[mod].shared+0xf0);for(unsigned v=0;v<part.geo.n;v++){std::map<unsigned,float> expected,observed;for(unsigned k=0;k<4;k++){auto p=part.weights.data()+32ull*v;float w=f32(p+4*k);if(w>0)expected[u32(p+16+4*k)]+=w;auto q=reinterpret_cast<const uint8_t*>(skin)+32ull*v;w=f32(q+4*k);if(w>0)observed[u32(q+16+4*k)]+=w;}assert(expected.size()==observed.size());for(auto& pair:expected)assert(observed.count(pair.first)&&std::abs(pair.second-observed[pair.first])<2e-6);}
-   auto recorded=readLegacyBoneNames(dest+"/bonemap-"+part.spec.name+".tsv",part.spec.bones);for(unsigned i=0;i<part.spec.bones;i++)if(!part.used.count(i))assert(recorded[i].empty());
-   unsigned clones=f->meshClones;uint64_t switchAt=1005000;for(unsigned mode:{1u,2u,0u}){write(shared+"/control.json","{\"enabled\":true,\"selected\":[\"Actual\"],\"logLevel\":\"debug\",\"experiments\":{\"animationMode\":"+std::to_string(mode)+"}}");actual.tick(switchAt);switchAt+=1000;assert(f->obj[r].mesh==mod&&f->meshClones==clones);}
-   actual.shutdown();assert(f->obj[r].mesh==low&&f->handles.empty());}
-  unsigned clones=f->meshClones;f->obj[bones[*part.used.begin()]].name="WrongUsedBone";
-  {Runtime rejected(e,pkg,root+"/actual-wrong-palette",media,false);for(uint64_t now=1010000;now<=1012000;now+=200)rejected.tick(now);assert(f->obj[r].mesh==low&&f->meshClones==clones);rejected.shutdown();assert(f->handles.empty());}
-  std::filesystem::remove_all(root);std::cout<<"Real legacy export: PASS (101 used names checked, 114-bone LOD1, all 20757 vertex influences preserved, wrong palette rejected, original restored)\n";return 0;}
  // rev only makes control.json differ (a control change clears latched failures)
  auto control=[&](bool enabled,int rev,int exportBones,std::vector<std::string> selected,std::string vars="{}"){std::string list="[";for(size_t i=0;i<selected.size();i++)list+=(i?",":"")+quote(selected[i]);list+="]";
   write(shared+"/control.json.tmp","{\"enabled\":"+std::string(enabled?"true":"false")+",\"selected\":"+list+",\"revision\":"+std::to_string(rev)+",\"exportBones\":"+std::to_string(exportBones)+",\"variables\":"+vars+"}");std::filesystem::rename(shared+"/control.json.tmp",shared+"/control.json");};
@@ -275,19 +258,17 @@ int main(int argc,char** argv){Fake fake;f=&fake;abi::allocVerified=true;   // t
   Ptr spawnMesh=f->mesh("SpawnBody"),dr=f->renderer(spawnMesh,"BoneA","Body",f->kavehRoot),dgo=f->gameObjectOf({dr});unsigned before=f->meshClones;
   runtime.spawned(dr);assert(meshOf(dr)==spawnMesh);
   runtime.spawned(dgo);runtime.spawnedAfter();assert(meshOf(dr)!=spawnMesh&&f->meshClones==before+2&&text(shared+"/GIBox Log.txt").find("挂载 1，接管 0，构建 1")!=std::string::npos);
-  // 12d. Level-of-detail swap by the game between ticks: ours is back on the next frame; disabling later restores the
-  //      LOD0 original (the renderer's bones stay bound for that layout).
-  Ptr lod=f->mesh("Body_LOD3",2);f->obj[world2].mesh=lod;runtime.tick(26310);assert(meshOf(world2)==model&&text(shared+"/GIBox Log.txt").find("reclaimed A/Part0 ← Body_LOD3")!=std::string::npos);
-  // 12e. The game's own rebinding (native LOD switch / BindMeshBones) asks for its mesh on a renderer we attached: it gets
-  //      ours, LODs included (an LOD never seen before is resolved through its managed wrapper). Other meshes, renderers
-  //      we did not attach, and a mesh whose bone-name hashes differ from the original's pass unchanged.
+  // Binding the full mesh again uses the replacement. Other geometry and incompatible palettes pass through.
   {Ptr wn=load<Ptr>(world2+0x10),ourN=load<Ptr>(model+0x10),origN=load<Ptr>(original+0x10),lod2=f->mesh("Body_LOD2",2),capeN=load<Ptr>(f->mesh("Cape",3)+0x10);
-   assert(runtime.bindMesh(wn,origN)==ourN&&runtime.bindMesh(wn,load<Ptr>(lod2+0x10))==ourN&&runtime.bindMesh(wn,capeN)==capeN&&runtime.bindMesh(wn,ourN)==ourN);
-   assert(runtime.bindMesh(load<Ptr>(npc+0x10),origN)==origN&&text(shared+"/GIBox Log.txt").find("bind-substituted A/Part0：游戏请求绑定 Body_LOD2（2 顶点）")!=std::string::npos);
+   const Ptr lowNative=load<Ptr>(lod2+0x10);
+   assert(runtime.bindMesh(wn,origN)==ourN&&runtime.bindMesh(wn,lowNative)==lowNative&&runtime.bindMesh(wn,capeN)==capeN&&runtime.bindMesh(wn,ourN)==ourN);
+   assert(runtime.bindMesh(load<Ptr>(npc+0x10),origN)==origN);
    // Off the Tick thread nothing is touched: the game's request passes as it is.
    {Ptr got=0;std::thread other([&]{got=runtime.bindMesh(wn,origN);});other.join();assert(got==origN&&text(shared+"/GIBox Log.txt").find("hook-skip 网格绑定 在 Tick 以外的线程调用")!=std::string::npos);}
    Ptr dN=load<Ptr>(dr+0x10),spawnN=load<Ptr>(spawnMesh+0x10);store<uint64_t>(load<Ptr>(meshOf(dr)+0x10)+0x90,0);
    assert(runtime.bindMesh(dN,spawnN)==spawnN&&text(shared+"/GIBox Log.txt").find("bind-incompatible D/Part0")!=std::string::npos);}
+  Ptr lod=f->mesh("Body_LOD3",2);f->obj[world2].mesh=lod;runtime.tick(26310);assert(meshOf(world2)==lod);
+  f->obj[world2].mesh=original;runtime.meshBound(load<Ptr>(world2+0x10));assert(meshOf(world2)==model);
   // A different mesh is left to the game, and the renderer gets its original materials back before our clones are
   // destroyed (0.3.5 left destroyed clones on it, which draws magenta).
   Ptr cape=f->mesh("Cape",3),handedClone=load<Ptr>(f->obj[handed].materials+0x20);f->obj[handed].mesh=cape;runtime.tick(26320);assert(meshOf(handed)==cape);
@@ -519,7 +500,6 @@ int main(int argc,char** argv){Fake fake;f=&fake;abi::allocVerified=true;   // t
   miss.shutdown();assert(f->handles.empty());}
  // 27. Phone mesh with fewer materials than the mod's parts (Shenhe: 4 parts, 3 submeshes): the extra slot borrows the
  //     last material's shader. Clones are taken again after the switch-in effect (twice), adopted copies follow.
- //     A built model goes onto the controlled character's lower-LOD mesh of the same asset when the bones are the same.
  {std::string mediaSlot=root+"/mediaSlot",sharedSlot=mediaSlot+"/"+pkg+"/GIBox";Spec s;s.withTarget(fixture::target("Body"));s.textures=true;
   s.draws={"[{\"start\":0,\"count\":3,\"material\":\"Material0\",\"slot\":0},{\"start\":0,\"count\":3,\"material\":\"Material0\",\"slot\":1}]"};writeModel(sharedSlot+"/models/Slot",s);
   Ptr full=f->mesh(),w=f->renderer(full);f->world(w);f->scene={w};write(sharedSlot+"/control.json","{\"enabled\":true,\"selected\":[\"Slot\"]}");
@@ -530,33 +510,12 @@ int main(int argc,char** argv){Fake fake;f=&fake;abi::allocVerified=true;   // t
   slot.tick(1605400);assert(f->obj[w].materials!=second);auto third=f->obj[w].materials;assert(load<Ptr>(f->obj[copy].materials+0x20)==load<Ptr>(third+0x20));
   slot.tick(1609000);assert(f->obj[w].materials==third);
   auto log=text(sharedSlot+"/GIBox Log.txt");assert(log.find("material-slot-borrowed Slot/Part0：Body 上槽 1 没有游戏材质")!=std::string::npos&&log.find("material-slot-borrowed")==log.rfind("material-slot-borrowed"));
-  // The same character now shows only Body_LOD1 (same bone names): ours goes on, and the LOD comes back on restore.
+  // A lower-detail mesh stays native even when its bone names match.
   Ptr lodMesh=f->mesh("Body_LOD1",2),lod=f->renderer(lodMesh);f->world(lod);f->scene={w,copy,lod};slot.tick(1609600);slot.tick(1610200);
-  assert(meshOf(lod)==meshOf(w)&&text(sharedSlot+"/GIBox Log.txt").find("attached-lod Slot/Part0：挂载在低精度网格 Body_LOD1 上")!=std::string::npos);
+  assert(meshOf(lod)==lodMesh);
   Ptr other=f->renderer(f->mesh("Body_LOD1",2),"BoneZ");f->scene={w,copy,lod,other};f->world(other);slot.tick(1610800);slot.tick(1611400);assert(meshOf(other)!=meshOf(w));
   write(sharedSlot+"/control.json","{\"enabled\":false,\"selected\":[\"Slot\"]}");slot.tick(1612000);assert(meshOf(lod)==lodMesh&&meshOf(w)==full);
   slot.shutdown();assert(f->handles.empty());}
- // 27b. The controlled character's Body_LOD1 with another bone list than Body (Alyosha in the world: 149 bones, Body 148):
- //      the part is built once more on that LOD from the model file, its weights mapped to the LOD's bones by name
- //      (BoneA is index 0 on Body, 1 on the LOD) with the same bindpose; restore puts the LOD back. A LOD whose bone has
- //      another bindpose is left alone, and not tried again.
- {std::string mediaV=root+"/mediaLodVariant",sharedV=mediaV+"/"+pkg+"/GIBox";Spec s;s.noSkeleton().withTarget(fixture::target("Body"));writeModel(sharedV+"/models/Var",s);
-  Ptr full=f->mesh(),w=f->renderer(full);f->world(w);f->scene={w};write(sharedV+"/control.json","{\"enabled\":true,\"selected\":[\"Var\"]}");
-  Runtime var(e,pkg,root+"/privateLodVariant",mediaV,false);uint64_t t=1620000;for(uint64_t end=t+1800;t<end;t+=600)var.tick(t);assert(meshOf(w)!=full);
-  auto lodRenderer=[&](const char* extra,float scale){Ptr m=f->mesh("Body_LOD1",3);auto& o=f->obj[m];Bytes binds(128,0);for(int i=0;i<4;i++){std::memcpy(binds.data()+i*20,&scale,4);float one=1;std::memcpy(binds.data()+64+i*20,&one,4);}
-   o.arrays[abi::getBindposes]=f->array(64,2,binds.data());store<uint64_t>(o.shared+0xe0,2);Ptr r=f->renderer(m);Ptr bx=f->object("bone",extra),ba=f->object("bone","BoneA");f->obj[bx].parent=f->obj[ba].parent=f->skeletonRoot;
-   Ptr two[2]={bx,ba};Ptr arr=f->array(8,2,two);store<Ptr>(arr,load<Ptr>(f->obj[r].bones));f->obj[r].bones=arr;return std::make_pair(r,m);};
-  auto [lod,lodMesh]=lodRenderer("BoneLod",2);f->world(lod);f->scene={w,lod};for(uint64_t end=t+3000;t<end;t+=600)var.tick(t);
-  auto log=text(sharedV+"/GIBox Log.txt");Ptr shown=meshOf(lod);
-  assert(shown!=lodMesh&&shown!=meshOf(w)&&log.find("lod-variant Var/Part0：在低精度网格 Body_LOD1（2 根骨骼，完整网格 1 根）上按骨骼名重建")!=std::string::npos&&log.find("attached-lod Var/Part0：挂载在低精度网格 Body_LOD1 上（按该网格的 2 根骨骼重建）")!=std::string::npos);
-  {Ptr skin=load<Ptr>(f->obj[shown].shared+0xf0);for(unsigned v=0;v<3;v++){float wt=f32(reinterpret_cast<const uint8_t*>(skin+32*v));assert(wt>0&&u32(reinterpret_cast<const uint8_t*>(skin+32*v+16))==1);}}
-  // Another LOD renderer whose BoneA has another bindpose: refused once, said why, not attached.
-  auto [bad,badMesh]=lodRenderer("BoneOther",1);store<float>(f->obj[badMesh].arrays[abi::getBindposes]+0x20+64,3.f);
-  f->world(bad);f->scene={w,bad};for(uint64_t end=t+3000;t<end;t+=600)var.tick(t);log=text(sharedV+"/GIBox Log.txt");
-  assert(meshOf(bad)==badMesh&&log.find("骨骼 BoneA 在低精度网格上的绑定矩阵与完整网格不同；该低精度网格不替换")!=std::string::npos);
-  {size_t n=0;for(size_t p=log.find("lod-variant-error");p!=std::string::npos;p=log.find("lod-variant-error",p+1))n++;assert(n==1);}
-  f->world(lod);f->scene={w,lod};var.tick(t+=600);write(sharedV+"/control.json","{\"enabled\":false,\"selected\":[\"Var\"]}");var.tick(t+=600);assert(meshOf(lod)==lodMesh&&meshOf(w)==full);
-  var.shutdown();assert(f->handles.empty());}
  // 27c. The global client keeps an array class's element size at +0xbc (+0xb4 and +0xba hold other things): found there
  //      by the first array class, and the model goes on.
  {std::string mediaE=root+"/mediaElem",sharedE=mediaE+"/"+pkg+"/GIBox";Spec s;s.withTarget(fixture::target("Body"));writeModel(sharedE+"/models/Elem",s);
@@ -565,30 +524,32 @@ int main(int argc,char** argv){Fake fake;f=&fake;abi::allocVerified=true;   // t
   auto log=text(sharedE+"/GIBox Log.txt");assert(meshOf(w)!=full&&log.find("array-layout 托管数组元素大小位于 +0xbc")!=std::string::npos&&log.find("array-layout-error")==std::string::npos);
   el.shutdown();f->elemAt=0xba;assert(f->handles.empty());}
  // 27d. LOD pin: the replaced character's loader (on its renderer's GameObject) is held at LOD0, searched again later
- //      when it was not there yet, resumed when replacement goes off or the switch control.json "lodPin" is off; a
+ //      when it was not there yet, resumed when replacement goes off. A
  //      loader the game holds itself at LOD1 (on the detail page copy's GameObject) is held at LOD0 too and put back
  //      at LOD1 (Alyosha in the world, 0.7.105).
  {std::string mediaL=root+"/mediaPin",sharedL=mediaL+"/"+pkg+"/GIBox";Spec s;s.withTarget(fixture::target("Body"));writeModel(sharedL+"/models/Pin",s);
-  Ptr full=f->mesh(),w=f->renderer(full),copy=f->renderer(full);f->world(w);f->scene={w,copy};auto on=[&](bool enabled,bool pin){write(sharedL+"/control.json",std::string("{\"enabled\":")+(enabled?"true":"false")+",\"selected\":[\"Pin\"]"+(pin?"":",\"lodPin\":false")+"}");};
+  Ptr full=f->mesh(),w=f->renderer(full),copy=f->renderer(full);f->world(w);f->scene={w,copy};auto on=[&](bool enabled){write(sharedL+"/control.json",std::string("{\"enabled\":")+(enabled?"true":"false")+",\"selected\":[\"Pin\"]"+"}");};
   Ptr loader=f->object("lodloader","MiHoYoLodLoader"),held=f->object("lodloader","MiHoYoLodLoader");lodHeld[loader]=0xff;lodNow[loader]=2;lodHeld[held]=1;lodNow[held]=1;
-  on(true,true);Runtime lr(e,pkg,root+"/privatePin",mediaL,false);for(uint64_t t=1640000;t<1642000;t+=600)lr.tick(t);
+  on(true);Runtime lr(e,pkg,root+"/privatePin",mediaL,false);for(uint64_t t=1640000;t<1642000;t+=600)lr.tick(t);
   assert(meshOf(w)!=full&&meshOf(copy)!=full&&lodHeld[loader]==0xff&&text(sharedL+"/GIBox Log.txt").find("暂时没有 MiHoYoLodLoader")!=std::string::npos);
   lodOnGo[goOf(w,0)]=loader;lodOnGo[goOf(copy,0)]=held;lr.tick(1672000);auto log=text(sharedL+"/GIBox Log.txt");
   assert(lodHeld[loader]==0&&lodHeld[held]==0&&log.find("固定在完整模型（LOD0，原为自动切换，当前显示 LOD2）")!=std::string::npos&&log.find("（LOD0，游戏原固定在 LOD1，结束后恢复，当前显示 LOD1）")!=std::string::npos);
   unsigned looks=lodLookups;lr.tick(1673100);assert(lodLookups==looks&&lodHeld[loader]==0);   // found: not searched again
-  on(false,true);lr.tick(1674200);log=text(sharedL+"/GIBox Log.txt");
+  on(false);lr.tick(1674200);log=text(sharedL+"/GIBox Log.txt");
   assert(lodHeld[loader]==0xff&&lodHeld[held]==1&&log.find("恢复游戏的 LOD 切换（模型替换已关闭）")!=std::string::npos&&log.find("恢复游戏原来固定的 LOD1（模型替换已关闭）")!=std::string::npos);
-  on(true,true);for(uint64_t t=1675300;t<1679000;t+=1100)lr.tick(t);assert(lodHeld[loader]==0&&meshOf(w)!=full);
-  on(true,false);lr.tick(1680000);assert(lodHeld[loader]==0xff&&meshOf(w)!=full);
-  on(true,true);lr.tick(1681100);assert(lodHeld[loader]==0);
+  on(true);for(uint64_t t=1675300;t<1679000;t+=1100)lr.tick(t);assert(lodHeld[loader]==0&&meshOf(w)!=full);
+  lodHeld[loader]=2;lodNow[loader]=2;lr.tick(1680000);assert(lodHeld[loader]==0&&meshOf(w)!=full);
+  write(sharedL+"/control.json","{\"enabled\":true,\"selected\":[]}");
+  lr.tick(1681100);assert(lodHeld[loader]==2);
+  on(true);lr.tick(1682200);assert(lodHeld[loader]==0);
+  lodHeld[loader]=0xff;lodNow[loader]=1;
   lr.shutdown();assert(lodHeld[loader]==0xff&&lodHeld[held]==1&&meshOf(w)==full&&f->handles.empty());
   // A loader the game already holds at LOD0: left as it is.
   {Ptr top=f->object("lodloader","MiHoYoLodLoader");lodHeld[top]=0;lodNow[top]=0;lodOnGo[goOf(w,0)]=top;lodOnGo.erase(goOf(copy,0));Runtime again(e,pkg,root+"/privatePin2",mediaL,false);
    for(uint64_t t=1690000;t<1693000;t+=600){again.tick(t);}
    assert(lodHeld[top]==0&&text(sharedL+"/GIBox Log.txt").find("游戏已固定在完整模型（LOD0），不改动")!=std::string::npos);again.shutdown();assert(lodHeld[top]==0&&f->handles.empty());}
   lodOnGo.clear();}
- // 28. Only Body_LOD1 in sight from the start: built on it when its bones and bindposes are exactly the bone library's
- //     record of the full Body; without that record it waits as before.
+ // 28. A matching full-model palette alone never allows substitution on the lower-detail mesh.
  {std::string mediaLod=root+"/mediaLod",sharedLod=mediaLod+"/"+pkg+"/GIBox";Spec s;s.noSkeleton().withTarget(fixture::target("Body"));writeModel(sharedLod+"/models/Lod",s);
   Ptr lodMesh=f->mesh("Body_LOD1",2),lod=f->renderer(lodMesh);f->world(lod);f->scene={lod};write(sharedLod+"/control.json","{\"enabled\":true,\"selected\":[\"Lod\"]}");
   Runtime first(e,pkg,root+"/privateLod",mediaLod,false);for(uint64_t t=1700000;t<=1702000;t+=500){first.tick(t);}assert(meshOf(lod)==lodMesh);first.shutdown();
@@ -596,35 +557,8 @@ int main(int argc,char** argv){Fake fake;f=&fake;abi::allocVerified=true;   // t
   rec.bindposes.assign(reinterpret_cast<const uint8_t*>(f->obj[lodMesh].arrays[abi::getBindposes]+0x20),reinterpret_cast<const uint8_t*>(f->obj[lodMesh].arrays[abi::getBindposes]+0x20+64));
   std::filesystem::create_directories(sharedLod+"/skeletons/10000107");write(sharedLod+"/skeletons/10000107/skeleton.json",skeletonJson(10000107,"Scene/Avatar_Girl_Catalyst_Citlali",{rec}));
   Runtime second(e,pkg,root+"/privateLod2",mediaLod,false);for(uint64_t t=1710000;t<=1713000;t+=500){second.tick(t);}
-  auto log=text(sharedLod+"/GIBox Log.txt");assert(meshOf(lod)!=lodMesh&&log.find("template-lod Lod：Body 只显示 Body_LOD1")!=std::string::npos&&log.find("attached-lod Lod/Part0：挂载在低精度网格 Body_LOD1 上")!=std::string::npos);
+  assert(meshOf(lod)==lodMesh);
   second.shutdown();assert(meshOf(lod)==lodMesh&&f->handles.empty());}
- // A converted legacy mod already contains the same full skeleton proof as the library. The checked preload is
- // enough when that separate file is missing; a same-sized palette with different names or bindposes is not.
- {auto mediaE=root+"/embedded-lod-media",sharedE=mediaE+"/"+pkg+"/GIBox";Spec source;source.withTarget(fixture::target("Body"));writeModel(sharedE+"/models/Legacy",source);
-  write(sharedE+"/control.json","{\"enabled\":true,\"selected\":[\"Legacy\"],\"experiments\":{\"animationMode\":2}}");
-  Ptr low=f->mesh("Body_LOD1",2),renderer=f->renderer(low);f->world(renderer);f->scene={renderer};
-  Runtime saved(e,pkg,root+"/embedded-lod-private",mediaE,false);for(uint64_t t=1720000;t<=1723000;t+=500)saved.tick(t);
-  assert(meshOf(renderer)!=low&&!exists(sharedE+"/skeletons/10000107/skeleton.json")&&text(sharedE+"/GIBox Log.txt").find("其骨骼和绑定矩阵与模型保存的 Body 一致")!=std::string::npos);
-  saved.shutdown();assert(meshOf(renderer)==low&&f->handles.empty());
-  Ptr wrong=f->renderer(f->mesh("Body_LOD1",2),"BoneZ");f->world(wrong);f->scene={wrong};auto wrongMesh=meshOf(wrong);unsigned clones=f->meshClones;
-  {Runtime rejected(e,pkg,root+"/embedded-lod-wrong-name",mediaE,false);for(uint64_t t=1730000;t<=1732000;t+=500)rejected.tick(t);assert(meshOf(wrong)==wrongMesh&&f->meshClones==clones);rejected.shutdown();}
-  Ptr movedMesh=f->mesh("Body_LOD1",2),moved=f->renderer(movedMesh);auto bind=f->obj[movedMesh].arrays[abi::getBindposes];store<float>(bind+0x20,2.f);f->world(moved);f->scene={moved};
-  {Runtime rejected(e,pkg,root+"/embedded-lod-wrong-binds",mediaE,false);for(uint64_t t=1740000;t<=1742000;t+=500)rejected.tick(t);assert(meshOf(moved)==movedMesh&&f->meshClones==clones);rejected.shutdown();}assert(f->handles.empty());}
- // Historical index-only builds left a partial successful bonemap, not an embedded skeleton. Check all USED rows,
- // allow unmapped UNUSED rows, wait for a stable live palette, and never apply this recovery to an animation.
- {auto mediaL=root+"/legacy-map-media",sharedL=mediaL+"/"+pkg+"/GIBox",dir=sharedL+"/models/Legacy";Spec source;source.noSkeleton().character(10000107,{"citlali"});auto target=fixture::target("Body");fixture::replaceIn(target,"\"bones\":1","\"bones\":2");source.withTarget(target);
-  source.edit=[](std::string& j){fixture::replaceIn(j,"\"bones\":1,\"vertices\"","\"bones\":2,\"vertices\"");};writeModel(dir,source);auto file=dir+"/bonemap-Part0.tsv";
-  std::string header="source_index\ttarget_index\tsource_name\ttarget_name\n",good=header+"0\t0\t#0\tBoneA\n1\t-1\t#1\t\n";write(file,good);auto names=readLegacyBoneNames(file,2);assert(names.size()==2&&names[0]=="BoneA"&&names[1].empty());
-  Ptr low=f->mesh("Body_LOD1",2),r=f->renderer(low),bone0=load<Ptr>(f->obj[r].bones+0x20),unused=f->object("bone","UnusedBone");f->obj[unused].parent=f->skeletonRoot;Ptr bones[]={bone0,unused};f->obj[r].bones=f->array(8,2,bones);Bytes matrices(128);for(unsigned n=0;n<2;n++)for(unsigned k=0;k<4;k++)store<float>(reinterpret_cast<Ptr>(matrices.data())+n*64+k*20,1.f);
-  auto binds=f->array(64,2,matrices.data());f->obj[low].arrays[abi::getBindposes]=binds;store<uint64_t>(f->obj[low].shared+0xe0,2);f->world(r);f->scene={r};write(sharedL+"/control.json","{\"enabled\":true,\"selected\":[\"Legacy\"]}");
-  {Runtime recovered(e,pkg,root+"/legacy-map-private",mediaL,false);recovered.tick(1800000);recovered.tick(1800200);assert(meshOf(r)==low);store<float>(binds+0x20,2.f);recovered.tick(1800400);recovered.tick(1800600);assert(meshOf(r)==low);recovered.tick(1801000);
-   assert(meshOf(r)!=low&&text(sharedL+"/GIBox Log.txt").find("用到并已核对 1 根")!=std::string::npos&&!exists(sharedL+"/skeletons/10000107/skeleton.json"));recovered.shutdown();assert(meshOf(r)==low&&f->handles.empty());}
-  auto rejects=[&](const std::string& priv){unsigned clones=f->meshClones;Runtime rejected(e,pkg,root+priv,mediaL,false);for(uint64_t now=1810000;now<=1812000;now+=200)rejected.tick(now);assert(meshOf(r)==low&&f->meshClones==clones);rejected.shutdown();assert(f->handles.empty());};
-  f->obj[bone0].name="WrongUsedBone";rejects("/legacy-map-name-mismatch");f->obj[bone0].name="BoneA";
-  write(file,header+"0\t-1\t#0\t\n1\t-1\t#1\t\n");rejects("/legacy-map-used-missing");
-  write(file,header+"0\t1\t#0\tBoneA\n1\t-1\t#1\t\n");rejects("/legacy-map-reindexed");
-  write(file,good+"0\t0\t#0\tBoneA\n");rejects("/legacy-map-duplicate");
-  auto anim=sharedL+"/models/Animated";writeModel(anim,fixture::animated(source));write(anim+"/bonemap-Part0.tsv",good);write(sharedL+"/control.json","{\"enabled\":true,\"selected\":[\"Animated\"]}");rejects("/legacy-map-animation");}
  // 29. A preview's game code instantiates our materials (new pointers, same mod texture). Every kind of off switch
  //     must restore the saved original mesh AND texture. A reclaim must not overwrite the clean material backup.
  for(int mode=0;mode<3;mode++){
@@ -797,11 +731,11 @@ int main(int argc,char** argv){Fake fake;f=&fake;abi::allocVerified=true;   // t
   Ptr foreign=f->renderer(full,"BoneA","Body",f->kavehRoot);loading.meshBound(load<Ptr>(foreign+0x10));assert(meshOf(foreign)==full);
   Ptr bone=load<Ptr>(f->obj[foreign].bones+0x20);f->obj[bone].parent=f->skeletonRoot;loading.meshBound(load<Ptr>(foreign+0x10));assert(meshOf(foreign)==mod);
   loading.shutdown();assert(f->handles.empty());}
- // 44. LOD candidates pass the coarse filter even when vertex counts differ; the existing world/bone checks decide.
+ // 44. The binding path leaves lower-detail geometry alone.
  {std::string mediaGate=root+"/mediaBindLodGate",sharedGate=mediaGate+"/"+pkg+"/GIBox";Spec s;s.withTarget(fixture::target("Body"));writeModel(sharedGate+"/models/LodGate",s);
   Ptr full=f->mesh(),w=f->renderer(full);f->world(w);f->scene={w};write(sharedGate+"/control.json","{\"enabled\":true,\"selected\":[\"LodGate\"]}");
   Runtime gate(e,pkg,root+"/privateBindLodGate",mediaGate,false);gate.tick(3300000);gate.tick(3300600);Ptr mod=meshOf(w),lm=f->mesh("Body_LOD1",2),lr=f->renderer(lm);f->world(lr);gate.meshBound(load<Ptr>(lr+0x10));
-  assert(meshOf(lr)==mod&&text(sharedGate+"/GIBox Log.txt").find("attached-lod LodGate/Part0：挂载在低精度网格 Body_LOD1 上")!=std::string::npos);
+  assert(mod!=full&&meshOf(lr)==lm&&gate.bindMesh(load<Ptr>(w+0x10),load<Ptr>(lm+0x10))==load<Ptr>(lm+0x10));
   gate.shutdown();assert(meshOf(lr)==lm&&f->handles.empty());}
  // 45. Enabling a new model, hot-reloading an existing target and learning a moved target clear prior rejections.
  {std::string mediaEpoch=root+"/mediaBindEpoch",sharedEpoch=mediaEpoch+"/"+pkg+"/GIBox";Spec a;a.withTarget(fixture::target("Body"));writeModel(sharedEpoch+"/models/Epoch",a);
@@ -1484,14 +1418,12 @@ int main(int argc,char** argv){Fake fake;f=&fake;abi::allocVerified=true;   // t
   control("clone",false);run(1000);
   assert(load<Ptr>(f->obj[body].materials+0x20)==inst&&f->diffuse[inst]==gameTex&&f->diffuse[slot]==gameTex&&alive(slot)&&count("保留 GIBox 之前的副本")==1&&count("还原失败")==0);
   f->obj[body].materials=f->typed("material",mat);
-  // LOD migration: the field shows Body_LOD1, the party page the full Body. The slot confirmed on the full mesh is also
-  // written on the checked LOD; once the full one is gone it goes back and the LOD keeps the confirmed mapping.
+  // Existing control files may request migration. Only the full-model slot remains eligible.
   Ptr lodBody=f->renderer(f->mesh("Body_LOD1",2)),lodMat=load<Ptr>(f->obj[lodBody].materials+0x20);f->diffuse[lodMat]=gameTex;store<uint32_t>(load<Ptr>(lodMat+0x10)+8,uint32_t(-4));f->world(lodBody);f->scene={lodBody,body};
   control("direct",true,",\"lod\":\"migrate\"");run(4000);
-  assert(f->diffuse[lodMat]!=gameTex&&f->diffuse[mat]!=gameTex&&count("依据 迁移自 Body#")==1&&count("（核对：渲染器名、网格 body、avatar、1 子网格 / 1 材质、各槽位材质名）")==1);
-  // The full one gets another mesh (a page closed, the renderer reused): no longer a target, it goes back; the LOD keeps it.
+  assert(f->diffuse[lodMat]==gameTex&&f->diffuse[mat]!=gameTex);
   Ptr fullMesh=f->obj[body].mesh;f->obj[body].mesh=f->mesh("Other",3);texRanges[f->obj[body].mesh]={{5,3}};f->scene={lodBody};run(3000);
-  assert(f->diffuse[mat]==gameTex&&f->diffuse[lodMat]!=gameTex&&count("，原因 不再是替换目标；_MainTex：还原为")==1);f->obj[body].mesh=fullMesh;
+  assert(f->diffuse[mat]==gameTex&&f->diffuse[lodMat]==gameTex&&count("，原因 不再是替换目标；_MainTex：还原为")==1);f->obj[body].mesh=fullMesh;
   control("direct",false,",\"lod\":\"migrate\"");run(1000);assert(f->diffuse[lodMat]==gameTex);f->world(body);f->scene={};run(1000);
   // diagnose: no game writes at all.
   // auto: the game's own instance (instance id < 0) is written in place; a loaded asset is copied first.
@@ -1790,7 +1722,7 @@ int main(int argc,char** argv){Fake fake;f=&fake;abi::allocVerified=true;   // t
   f->world(0);f->scene={};}
  // 43. The first match at the game's hand-off: no earlier confirmation, the model not yet in the world; the textures were
  //     prepared once the mod was on, so the hand-off only checks and binds. The mapping is saved and, after a restart,
- //     used for this build and these rules only; a lower LOD without migration waits and says why; a material the game
+ //     used for this build and these rules only; a lower LOD waits and says why; a material the game
  //     swaps at its mesh binding is written again right there.
  {std::string mediaH=root+"/mediaHand",sharedH=mediaH+"/"+pkg+"/GIBox",modH=sharedH+"/models/TexMod",logH=sharedH+"/GIBox Log.txt";std::filesystem::create_directories(modH+"/textures");
   Ptr entity=load<Ptr>(load<Ptr>(load<Ptr>(f->manager+kList)+0x10)+0x20);store<uint32_t>(entity+kConfig,10000107);
@@ -1814,9 +1746,9 @@ int main(int argc,char** argv){Fake fake;f=&fake;abi::allocVerified=true;   // t
    // The game swaps the material at its own mesh binding: noticed there, not at the next poll.
    h.spawnedAfter();Ptr fresh=f->object("material","Material");f->diffuse[fresh]=gameTex;f->obj[body].materials=f->typed("material",fresh);h.meshBound(load<Ptr>(body+0x10));
    Ptr again=load<Ptr>(f->obj[body].materials+0x20);assert(again!=fresh&&f->diffuse[again]!=gameTex&&count("发现途径 游戏的网格绑定")==1);
-   // A lower LOD handed over without migration: waits, with the reason.
+   // A lower LOD handed over: waits, with the reason.
    Ptr low=f->renderer(f->mesh("Body_LOD1",2)),lmat=load<Ptr>(f->obj[low].materials+0x20);f->diffuse[lmat]=gameTex;h.spawned(f->gameObjectOf({low}));
-   assert(f->diffuse[lmat]==gameTex&&count("等待，原因：低精度网格 Body_LOD1：当前设置只写完整网格上确认过的槽")==1);
+   assert(f->diffuse[lmat]==gameTex&&count("等待，原因：低精度网格 Body_LOD1：等待完整模型")==1);
    h.shutdown();}
   // A restart: the saved mapping is checked and used; a new hand-off is written before any diagnostics ran.
   {Runtime h(e,pkg,root+"/privateHand",mediaH,false);uint64_t t=9000000;auto run=[&](uint64_t ms){for(uint64_t end=t+ms;t<end;t+=100)h.tick(t);};run(1500);
@@ -1986,5 +1918,5 @@ int main(int argc,char** argv){Fake fake;f=&fake;abi::allocVerified=true;   // t
   gpu.shutdown();assert(meshOf(renderer)==base&&lodHeld[loader]==0xff&&f->handles==handles);
   lodOnGo.erase(goOf(renderer,0));
   capture.installed(false,"");capture.allSkins=false;capture.skinMods.clear();}
- std::cout<<"Native runtime: PASS (NPC / monster texture mods: found in the scene by an index-buffer hash, tied from an upload in match mode, kept with the owner in collect mode; LOD pin: the replaced character held at LOD0 by GetComponent(\"MiHoYoLodLoader\"), searched again, game-held loaders taken over and put back at their level, resumed on every off switch; outfits: a bone library folder per outfit, a skin never written over the original (also next session), an old skin record moved out, previews recorded, models only on their outfit; 7.2 entity fields found by what they hold, waiting while two fit; texture-only diagnostics read-only and cached; logic core: outfits by what the logic selects, App value as input, off, not finite and missing variable refused; App key presses as core key events (cycle, toggle, back, taken once, not replayed at start, refused when not a cycle/toggle key or the core is off), persist saved atomically per model and restored over the App table, not for another INI; driven outfit models (the program picks by clock and keys, the App table not pushed); frames by what the draws select, as FrameLoop, a selection no frame has keeps the frame, no match at the start keeps FrameLoop, switch off; face texture swaps: written, copies tracked, fresh materials, restored, assets copied; direct textures: written, put back, game copies tracked, assets and shared materials copied; merged draws: hidden and non-contiguous ranges, variant switches, separateDraws rebuild; structural capture exit after 30 s preserved, replacement-off restores originals and says so, missing renderer logged once, preload and per-variant textures, material experiments, appearance timeline, hidden party members by library identity, model.bin checked once per file, extra material slots borrow a shader, paired restoration after game material copies, clean palette backups, inherited refresh schedule, temporary material readiness, clones retaken after switch-in, lower-LOD world mesh with the same bones (attach, and build checked against the bone library), indexed skeleton bounds and retry, idle sets released after a minute, version 2 conditional draws switched in place, unverified lower LODs never recorded or built against, bone export only on request, wait reasons in status and log, GIBox model folders and learned.json, skeleton.json library (quiet while loading, reasons once), first-switched-on precedence for two mods of one character, manual import by ID + model name, re-import for another character, XXMI log lines and levels,fingerprint matching, detail-page/asset-reload followers, NPC/skeleton guards, multi-model, idle cache, hot reload, broken-edit fallback, variants, name-matched models, async hand-off attach/build, game mesh put back (hand-off, LOD), game rebinding answered with ours, no magenta after drops, adoption, clone hand-over, update retargeting, bone library, Type from this_arg pairs or array classes, scan-off fallback, failure latch, rollback, GC release, threaded worker)\n";
+ std::cout<<"Native runtime: PASS (NPC / monster texture mods: found in the scene by an index-buffer hash, tied from an upload in match mode, kept with the owner in collect mode; LOD pin: the replaced character held at LOD0 by GetComponent(\"MiHoYoLodLoader\"), searched again, game-held loaders taken over and put back at their level, resumed on every off switch; outfits: a bone library folder per outfit, a skin never written over the original (also next session), an old skin record moved out, previews recorded, models only on their outfit; 7.2 entity fields found by what they hold, waiting while two fit; texture-only diagnostics read-only and cached; logic core: outfits by what the logic selects, App value as input, off, not finite and missing variable refused; App key presses as core key events (cycle, toggle, back, taken once, not replayed at start, refused when not a cycle/toggle key or the core is off), persist saved atomically per model and restored over the App table, not for another INI; driven outfit models (the program picks by clock and keys, the App table not pushed); frames by what the draws select, as FrameLoop, a selection no frame has keeps the frame, no match at the start keeps FrameLoop, switch off; face texture swaps: written, copies tracked, fresh materials, restored, assets copied; direct textures: written, put back, game copies tracked, assets and shared materials copied; merged draws: hidden and non-contiguous ranges, variant switches, separateDraws rebuild; structural capture exit after 30 s preserved, replacement-off restores originals and says so, missing renderer logged once, preload and per-variant textures, material experiments, appearance timeline, hidden party members by library identity, model.bin checked once per file, extra material slots borrow a shader, paired restoration after game material copies, clean palette backups, inherited refresh schedule, temporary material readiness, clones retaken after switch-in, lower-LOD world meshes left native, indexed skeleton bounds and retry, idle sets released after a minute, version 2 conditional draws switched in place, unverified lower LODs never recorded or built against, bone export only on request, wait reasons in status and log, GIBox model folders and learned.json, skeleton.json library (quiet while loading, reasons once), first-switched-on precedence for two mods of one character, manual import by ID + model name, re-import for another character, XXMI log lines and levels,fingerprint matching, detail-page/asset-reload followers, NPC/skeleton guards, multi-model, idle cache, hot reload, broken-edit fallback, variants, name-matched models, async hand-off attach/build, game mesh put back (hand-off, LOD), game rebinding answered with ours, no magenta after drops, adoption, clone hand-over, update retargeting, bone library, Type from this_arg pairs or array classes, scan-off fallback, failure latch, rollback, GC release, threaded worker)\n";
 }
