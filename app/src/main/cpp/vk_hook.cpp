@@ -10827,9 +10827,11 @@ std::set<std::string> unresolvedPublic(const std::vector<migoto::IniFile>& sourc
     const auto head=token.substr(0,slash);
     if(head=="$"){
      if(!variables.count(token)){missing.insert(token);}
-    }else if((head=="commandlist"||head=="customshader"||head=="builtincustomshader"||head=="resource")&&
-       !local.find(token)&&(!publicSections||!publicSections->find(token))){
-     missing.insert(token);
+    }else{
+     const auto sectionName=head=="$pool"?token.substr(1):token;
+     if((head=="commandlist"||head=="customshader"||head=="builtincustomshader"||head=="resource"||
+         head=="preset"||head=="pool"||head=="$pool")&&
+        !local.find(sectionName)&&(!publicSections||!publicSections->find(sectionName))){missing.insert(token);}
     }
     if(missing.size()>=16)return missing;
    }

@@ -1849,15 +1849,48 @@ static void defaultLibraryPackTrial(){
   assert(engine->readPackedBuffer("resource\\gimiv8\\topnotificationparams",72)==0.f);
   assert(engine->texFxDrawLists[0]&&engine->texFxDrawLists[1]);
   assert(engine->listSection("CommandList\\GIMIv8\\PrintText",""));
+  const auto& mouse=program->modelStates.at("customshader\\mouse\\softwaremouse");
+  assert(mouse->reason.empty()&&mouse->vertex&&mouse->fragment);
+  migoto::Engine cursor;
+  cursor.linkPublic(engine);
+  cursor.load({{"",R"ini(
+[ResourceColor]
+filename = color.dds
+[ResourceMask]
+filename = mask.dds
+[Present]
+Resource\Mouse\Color = ref ResourceColor
+Resource\Mouse\Mask = ref ResourceMask
+run = CustomShader\Mouse\SoftwareMouse
+)ini"}},true);
+  cursor.start();
+  ms::UiPointer pointer{1920,1080,300,200,300,200,true,true,true};
+  pointer.apply(cursor,1920,1080);
+  auto backbuffer=migoto::Ref::attached({95,12});
+  migoto::DrawInfo present;present.live=present.presentGraphics=present.shaderParams=true;
+  present.attachmentAt=[](const std::string&){return migoto::Ref{migoto::Ref::Null,0,{}};};
+  present.backBufferAt=[&]{return backbuffer;};
+  present.renderTargetSize=[](){return std::optional(std::array<uint32_t,2>{1920,1080});};
+  present.describeAttachment=[](migoto::AttachmentRef){return std::optional(migoto::ImageDimensions{1920,1080,1,1});};
+  migoto::DrawUndo undo;
+  const auto plan=cursor.planPresentPre(present,undo);
+  assert(!plan.unsupported&&plan.pointerRead&&plan.draws.size()==2);
+  for(size_t i=0;i<plan.draws.size();++i){
+   const auto& draw=plan.draws[i];
+   assert(draw.outputs.at(0)==backbuffer&&draw.bindings.at("vs-t100").resource=="resourcemask"&&
+          draw.bindings.at("ps-t101").resource=="resourcecolor");
+   assert(draw.shaderParams.at({0,'x'})==300&&draw.shaderParams.at({1,'y'})==1080&&draw.shaderParams.at({1,'w'})==float(i+1));
+  }
  }
  std::cout<<"Vulkan locked library package: PASS (namespace paths and compiled modules)\n";
 }
 static void publicRuntimeTrial(){
  const std::vector<migoto::IniFile> sources{
   {"Libraries\\Input.ini","namespace = Shared\\Input\n[Constants]\nglobal $cursor\npersist global $width = 100\n"},
-  {"Libraries\\Menu.ini","namespace = Shared\\Menu\n[Present]\nif $\\Shared\\Input\\cursor < $\\Shared\\Input\\width\nrun = CommandList\\Shared\\Theme\\Apply\nendif\n"}
+  {"Libraries\\Menu.ini","namespace = Shared\\Menu\n[Present]\nif $\\Shared\\Input\\cursor < $\\Shared\\Input\\width\nrun = CommandList\\Shared\\Theme\\Apply\npreset = Preset\\Shared\\Theme\\Capture\n$pool\\Shared\\Theme\\Slots[0] = 1\nendif\n"}
  };
- assert((ms::vkhook::unresolvedPublic(sources,nullptr)==std::set<std::string>{"commandlist\\shared\\theme\\apply"}));
+ assert((ms::vkhook::unresolvedPublic(sources,nullptr)==std::set<std::string>{
+  "commandlist\\shared\\theme\\apply","preset\\shared\\theme\\capture","$pool\\shared\\theme\\slots"}));
  using ms::vkcap::Profiles;
  auto& tracker=ms::vkcap::tracker();
  const auto device=fake<VkDevice>(9701);
