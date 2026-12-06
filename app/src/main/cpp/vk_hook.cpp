@@ -543,6 +543,7 @@ struct PublicIni {
   std::vector<ms::vkcap::ResourceMatch> terms;
   std::optional<float> filter{};
   bool commands=false;
+  int64_t first=-1,count=-1;
  };
  std::vector<migoto::IniFile> files;
  std::string persistFile;
@@ -552,8 +553,10 @@ struct PublicIni {
  struct Image {std::string definition;SkinImage asset;};
  std::map<std::string,Image> images;
  std::array<std::unordered_map<uint32_t,std::vector<Observer>>,6> observers;
+ std::unordered_map<uint32_t,std::vector<Observer>> indexObservers;
  std::array<uint32_t,2> observerStages{};
  std::set<std::string> observedSections;
+ std::set<std::string> observationScopes,namespaces;
  mutable std::shared_ptr<migoto::Engine> prepared;
 };
 struct TextureProgram {
@@ -4617,6 +4620,11 @@ std::shared_ptr<migoto::Engine> publicLogic(TintDevice& device,const std::shared
   replacement->start(saved.value_or(std::map<std::string,float>{}));
   device.publicIni=program;device.publicLogic=std::move(replacement);device.publicDiagnostics=0;
   device.observationWarnings.clear();
+ for(const auto* scope:{"global\\tracking","global\\region","global\\healthbar"}){
+  if(program->namespaces.count(scope)&&!program->observationScopes.count(scope)){
+   T().noteTextureEvent("vulkan-public-observation",std::string(scope)+"：缺少经验证的 Android 观测规则，保留上游默认值或持久值");
+  }
+ }
  }
  return device.publicLogic;
 }
@@ -4735,11 +4743,11 @@ struct PublicPass {
  bool begun=false,compute=false;
  PublicPass(VkCommandBuffer cmd,bool isCompute) noexcept:compute(isCompute){
   if(!publicObservers)return;
+  command=cmd;
   const auto stages=publicObservers->observerStages[compute];
   if(!stages)return;
   if(std::atomic_load(&T().activeRenderMods)->empty()&&std::atomic_load(&T().activeSkins)->empty())return;
   try{
-   command=cmd;
    std::array<bool,6> ambiguous{};
    const auto hashes=T().observationShaders(gpuHandle(command),compute,stages);
    for(unsigned stage=compute?5:0;stage<(compute?6u:5u);++stage){
@@ -4787,6 +4795,26 @@ struct PublicPass {
   });
  }
  void draw(const ms::vkcap::RenderDraw& draw) noexcept{
+  if(publicObservers&&draw.indexed&&!draw.indices.empty()&&!publicObservers->indexObservers.empty()){
+   try{
+    for(const auto& index:draw.indices){
+     const auto candidates=publicObservers->indexObservers.find(index.hash);
+     if(candidates==publicObservers->indexObservers.end())continue;
+     if(std::atomic_load(&T().activeRenderMods)->empty()&&std::atomic_load(&T().activeSkins)->empty())break;
+     for(const auto& route:candidates->second){
+      if((route.first>=0&&index.first!=route.first)||(route.count>=0&&draw.count!=route.count)||
+         (!route.terms.empty()&&!T().observationMatches(gpuHandle(command),false,route.terms)))continue;
+      if(!observed){observed.emplace();program=publicObservers;}
+      observed->shaderLists.push_back(route.section);
+     }
+    }
+    if(observed){
+     auto& lists=observed->shaderLists;
+     std::sort(lists.begin(),lists.end());
+     lists.erase(std::unique(lists.begin(),lists.end()),lists.end());
+    }
+   }catch(...){observed.reset();}
+  }
   if(!observed)return;
   run(false,{{draw.indexed?"index_count":"vertex_count",float(draw.count)},
              {draw.indexed?"first_index":"first_vertex",float(draw.first)},
@@ -10252,7 +10280,11 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
  [[maybe_unused]] int part=-1;[[maybe_unused]] ms::vkcap::SkinHit shared;
  ms::vkcap::RenderDraw render{true,count,instances,first,firstInstance,baseVertex};
- try{part=T().drawIndexed(reinterpret_cast<uintptr_t>(c),count,instances,first,baseVertex,firstInstance,&shared,T().renderTextures?&render.indices:nullptr);}catch(...){}
+ bool collectIndices=T().renderTextures;
+#ifdef GIBOX_VK_TINT
+ collectIndices|=publicObservers&&!publicObservers->indexObservers.empty();
+#endif
+ try{part=T().drawIndexed(reinterpret_cast<uintptr_t>(c),count,instances,first,baseVertex,firstInstance,&shared,collectIndices?&render.indices:nullptr);}catch(...){}
  auto draw=cmdDrawIndexed.load();
 #ifdef GIBOX_VK_TINT
  const auto command=static_cast<VkCommandBuffer>(c);
@@ -10884,6 +10916,7 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
    if(conflicting)continue;
   }
   paths.insert(path);
+  program->namespaces.insert(source.ns);
   included.add(source.ini);program->files.push_back(source.ini);
  }
  if(program->files.empty())return {};
@@ -11023,10 +11056,17 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   if(!shaderOverride&&!migoto::istarts(key,"TextureOverride"))continue;
   std::string selector;
   bool specialized=false;
+  int64_t first=-1,count=-1;
   std::optional<float> filter;
   for(const auto& line:section.lines){
    const auto name=migoto::lower(line.key);
    if(name=="match_vulkan"){selector=migoto::lower(line.val);}
+   else if(!shaderOverride&&(name=="match_first_index"||name=="match_index_count")){
+    auto& value=name=="match_first_index"?first:count;
+    const auto text=migoto::trim(line.val);
+    const auto parsed=std::from_chars(text.data(),text.data()+text.size(),value);
+    if(parsed.ec!=std::errc{}||parsed.ptr!=text.data()+text.size()||value<0||value>UINT32_MAX){specialized=true;}
+   }
    else if(name=="filter_index"&&shaderOverride){
     float value;size_t used=0;
     const auto number=migoto::trim(line.val);
@@ -11041,7 +11081,17 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   const auto shader=std::find_if(terms->begin(),terms->end(),[](const auto& term){
    return term.slot.kind==ResourceKind::Shader;
   });
-  if(shader==terms->end())continue;
+  if(shader==terms->end()){
+   if(shaderOverride||!observe)continue;
+   const auto index=std::find_if(terms->begin(),terms->end(),[](const auto& term){return term.slot.kind==ResourceKind::Index;});
+   if(index==terms->end())continue;
+   const auto hash=index->hash;
+   terms->erase(index);
+   program->indexObservers[hash].push_back({section.name,std::move(*terms),{},true,first,count});
+   program->observedSections.insert(key);program->observationScopes.insert(migoto::lower(section.ns));
+   continue;
+  }
+  if(first>=0||count>=0)continue; // Ranges need an index identity from the matching upload.
   const bool compute=shader->slot.binding==VK_SHADER_STAGE_COMPUTE_BIT;
   if(std::any_of(terms->begin(),terms->end(),[&](const auto& term){
    if(term.slot.kind==ResourceKind::Shader){return (term.slot.binding==VK_SHADER_STAGE_COMPUTE_BIT)!=compute;}
@@ -11051,7 +11101,7 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   while((1u<<stage)!=shader->slot.binding)++stage;
   program->observerStages[compute]|=shader->slot.binding;
   program->observers[stage][shader->hash].push_back({section.name,std::move(*terms),filter,observe});
-  if(observe){program->observedSections.insert(key);}
+  if(observe){program->observedSections.insert(key);program->observationScopes.insert(migoto::lower(section.ns));}
  }
  try{T().rememberLogic(program->persistFile,{"",ms::readLogicPersist(program->persistFile,"")},false);}catch(const std::exception&){}
  cachedKey=key;cached=program;
@@ -12521,6 +12571,11 @@ void stageVulkanRegistry(const std::string& shared,const std::vector<std::string
  for(auto it=parsedPackages.begin();it!=parsedPackages.end();){
   if(visited.count(it->first)){++it;}else{it=parsedPackages.erase(it);}
  }
+ const auto registerObservers=[&](const std::shared_ptr<const PublicIni>& program){
+  if(program)for(const auto& [hash,rules]:program->indexObservers){next->probes.push_back(hash);}
+ };
+ for(const auto& skin:next->skins){registerObservers(skin.publicIni);}
+ for(const auto& texture:next->textures){if(texture.original){registerObservers(texture.original->publicIni);}}
  std::sort(next->probes.begin(),next->probes.end());
  next->probes.erase(std::unique(next->probes.begin(),next->probes.end()),next->probes.end());
  if(signature!=signatureOf())return;
