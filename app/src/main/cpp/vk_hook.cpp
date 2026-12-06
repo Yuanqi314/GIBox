@@ -11462,6 +11462,15 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   included.add(source.ini);program->files.push_back(source.ini);
  }
  if(program->files.empty())return {};
+ // GIMI's d3dx.ini owns this unnamespaced variable. The mobile package includes its libraries and key bindings.
+ if(program->namespaces.count("gimiv8")){
+  const auto* constants=included.find("constants");
+  const bool declared=constants&&std::any_of(constants->lines.begin(),constants->lines.end(),[](const auto& line){
+   const auto [name,flags]=migoto::globalDeclaration(line);
+   return line.ns.empty()&&(flags&migoto::VarGlobal)&&name=="$costume_mods";
+  });
+  if(!declared){program->files.insert(program->files.begin(),{"","[Constants]\nglobal $costume_mods = 1\n",true});}
+ }
  program->prepared=std::make_shared<migoto::Engine>();
  program->prepared->load(program->files,true);
  std::vector<std::string> resourceErrors;

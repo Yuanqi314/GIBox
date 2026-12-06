@@ -1913,6 +1913,15 @@ static void defaultLibraryPackTrial(){
   assert(program->cpuBuffers->at("resource\\gimiv8\\userguideparams").get()==&params->bytes);
   TintDevice device;
   auto engine=publicLogic(device,program);
+  const auto* costume=engine->global("$costume_mods","GIMIv8");
+  assert(costume&&costume->value==1&&costume==engine->global("$costume_mods","global\\ORFix"));
+  assert(std::none_of(engine->diag.list.begin(),engine->diag.list.end(),[](const auto& problem){
+   return problem.message.find("$costume_mods")!=std::string::npos;
+  }));
+  engine->keySelect("Key\\GIMIv8\\ToggleMods",0);engine->frame(1.0);
+  assert(costume->value==0);
+  engine->keySelect("Key\\GIMIv8\\ToggleMods",1);engine->frame(1.1);
+  assert(costume->value==1);
   const auto* textPosition=engine->resourceDefinition("resource\\gimiv8\\textposition");
   assert(textPosition&&textPosition->buffer&&textPosition->buffer->stride==16&&textPosition->buffer->size==65536&&
          !textPosition->buffer->error);
