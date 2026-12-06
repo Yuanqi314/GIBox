@@ -628,6 +628,51 @@ post cs-u0 = null
  assert(packed.value("$selection")==0&&!packed.persistChanged());
  std::cout<<"Packed INI compute: PASS (dispatches around packed geometry, resource and parameter snapshots, rollback)\n";
 }
+static void indirectRecordingTrial(){
+ TintDevice device;
+ auto asset=std::make_shared<IniGeometry>();asset->bytes.resize(32);
+ const auto buffer=fake<VkBuffer>(6911);
+ const auto cmd=fake<VkCommandBuffer>(6912);
+ device.iniBuffers.emplace(asset,SkinBuffer{buffer,{},32,32,3});
+ migoto::Ref source=migoto::Ref::mod("resourceargs");
+ source.buffer={gpuHandle(buffer),3,0,32};source.bufferLease=asset;
+ migoto::IssuedDraw call;call.kind="drawindexedinstanced";
+ call.indirect=migoto::IssuedDraw::Indirect{source,4,std::array<uint32_t,5>{3,1,0,0,0}};
+ static unsigned indexed,compute,indirectBarriers;
+ indexed=compute=indirectBarriers=0;
+ const auto oldIndexed=gpuCmdDrawIndexedIndirect.exchange(+[](VkCommandBuffer,VkBuffer b,VkDeviceSize o,uint32_t count,uint32_t stride){
+  assert(b==fake<VkBuffer>(6911)&&o==4&&count==1&&stride==sizeof(VkDrawIndexedIndirectCommand));++indexed;
+ });
+ const auto indirect=indirectGraphics(device,call);
+ assert(indirect&&indirect->buffer==buffer);
+ recordTexturePass(cmd,{true,3,1,0,0,0},{},true,&*indirect);
+ assert(indexed==1);
+ call.indirect->offset=16;
+ assert(!indirectGraphics(device,call));
+ call.indirect->offset=4;call.indirect->words.reset();
+ assert(!indirectGraphics(device,call));
+ const auto oldDispatch=gpuCmdDispatchIndirect.exchange(+[](VkCommandBuffer,VkBuffer b,VkDeviceSize o){
+  assert(b==fake<VkBuffer>(6911)&&o==4&&indirectBarriers==1);++compute;
+ });
+ const auto oldBarriers=upCmdPipelineBarrier.exchange(+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags stages,
+  VkDependencyFlags,uint32_t count,const VkMemoryBarrier* memory,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){
+   assert(count==1);
+   if(memory->dstAccessMask&VK_ACCESS_INDIRECT_COMMAND_READ_BIT){assert(stages&VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);++indirectBarriers;}
+ });
+ const auto oldEnd=gpuCmdEndRenderPass.exchange(+[](VkCommandBuffer){});
+ const auto oldBegin=gpuCmdBeginRenderPass.exchange(+[](VkCommandBuffer,const VkRenderPassBeginInfo*,VkSubpassContents){});
+ const auto oldPipeline=tintCmdBindPipeline.exchange(+[](VkCommandBuffer,VkPipelineBindPoint point,VkPipeline){
+  assert(point==VK_PIPELINE_BIND_POINT_COMPUTE);
+ });
+ TextureExecution::Dispatch dispatch;
+ dispatch.scope.resume=std::make_shared<ResumedPass>();
+ dispatch.indirect=indirectCommand(device,call,3);
+ assert(dispatch.indirect);
+ recordComputeDispatch(cmd,dispatch,{});
+ assert(compute==1&&indirectBarriers==1);
+ gpuCmdDrawIndexedIndirect=oldIndexed;gpuCmdDispatchIndirect=oldDispatch;upCmdPipelineBarrier=oldBarriers;
+ gpuCmdEndRenderPass=oldEnd;gpuCmdBeginRenderPass=oldBegin;tintCmdBindPipeline=oldPipeline;
+}
 static void shaderViewportTrial(){
  customShader::Interface standalone,menu;
  standalone.capabilities.insert(SpvCapabilityShader);
@@ -3765,6 +3810,7 @@ int main(){
  shaderViewportTrial();
  packedInstanceTrial();
  packedComputeTrial();
+ indirectRecordingTrial();
  recordedStoreTrial();
  texFxLifecycleTrial();
  defaultLibraryPackTrial();

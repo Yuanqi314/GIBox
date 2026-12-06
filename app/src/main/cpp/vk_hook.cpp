@@ -1130,6 +1130,8 @@ struct TintDevice {
  std::map<VkPipeline,ms::vkcap::MaterialTextureSlots> textureSlots;
  std::vector<ms::vkcap::ResourceMatch> drawResources;
  std::vector<std::pair<ms::vkcap::ResourceSlot,ms::vkcap::SampledShape>> drawShapes;
+ std::shared_ptr<const ms::vkcap::Profiles> shapeSelection;
+ bool shapeMatchingActive=false;
  std::vector<unsigned> textureCandidates;
  CommandPins cachedPins;
  uint64_t cachedPinsRevision=0;
@@ -8651,7 +8653,14 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     if(auto it=textureHashPrograms.find(bound.hash);it!=textureHashPrograms.end()){add(it->second);}
    }
   }
-  if(candidates.empty()&&textureWidthPrograms.empty())return;
+  if(!textureWidthPrograms.empty()&&device.shapeSelection!=enabled){
+   device.shapeSelection=enabled;
+   device.shapeMatchingActive=std::any_of(enabled->begin(),enabled->end(),[](unsigned id){
+    return id<texturePrograms.size()&&texturePrograms[id].original&&!texturePrograms[id].original->sampledWidths.empty();
+   });
+  }
+  const bool sampleShapes=!textureWidthPrograms.empty()&&device.shapeMatchingActive;
+  if(candidates.empty()&&!sampleShapes)return;
   const auto layout=pipeline->second;
   const auto known=device.pipelineLayouts.find(layout);
   auto available=bind.sampledLayout==layout?bind.sampledSets:decltype(bind.sampledSets){};
@@ -8665,7 +8674,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
    }
   }
   device.drawShapes.clear();
-  if(!textureWidthPrograms.empty())for(unsigned set=0;set<sets.size();++set){
+  if(sampleShapes)for(unsigned set=0;set<sets.size();++set){
    if(!sets[set])continue;
    auto sampled=imageMask(*sets[set])&writtenMask(*sets[set]);
    while(sampled){

@@ -61,7 +61,7 @@ Buffer 的 `copy_desc` 按源视图的大小创建独立资源，`copy` 将源�
 
 `[Present]` pre 的图形绘制、计算调度、viewport 修改和 `FakeSwapChain` 目前会触发回退。规划失败时原画面照常提交，当前列表中的变量和资源引用一并回滚。现有转换包可以直接使用已支持的指令。
 
-目前 TexFx 支持已有的辉光、HSV、描边和完全裁切路径。原始 INI 和带实时 INI 的 `model.json` 蒙皮包均可逐次执行嵌套 `CustomShader` 的混合、深度、剔除等状态，并与适用的 ShaderRegex 共用管线。蒙皮转换包可离线编译并保存自带的 HLSL 阶段。输入输出与原管线或离屏布局兼容的 VS/PS 可执行。蒙皮绘制的独立描述符可读取已解除输出绑定的临时颜色和深度附件、可验证的运行时 Buffer、公共库纹理和 Buffer，以及当次绘制的 IniParams。后端在录制任何替换命令前检查这些资源和额外描述符位置，准备期间保留游戏原绘制。旧蒙皮包若缺少实时 INI、对应绘制段或自带的 SPIR-V，需要重新转换该 MOD。离屏 ShaderRegex 可保留部分原版颜色输出槽位，要求各保留槽位的格式及采样数与原通道一致。完整透明合成、GIMI 文本渲染和状态库所需的安卓观测信号仍在接入。不能执行的命令会记录原因并保留游戏绘制。引用另一个 MOD 私有 GPU 资源的规则目前也会触发回退。
+TexFx 支持已验证管线中的自发光、辉光、HSV、描边、裁切和透明合成。原始 INI 和带实时 INI 的 `model.json` 蒙皮包共用 Vulkan 资源、嵌套 `CustomShader`、适用的 ShaderRegex 和渲染状态恢复。输入输出与游戏管线或离屏布局兼容的 VS、PS 以及已验证资源布局的 CS 可以执行。运行时检查颜色和深度附件、Buffer、公共纹理、IniParams 与额外描述符位，资源准备期间保留游戏绘制。GIMIv8 文字与 Help 通知通过公共接口绘制。Android 专用观测规则和跨 MOD 私有资源仍受下表所列范围限制。
 
 TexFx 可从角色材质的原版颜色图采样和 Alpha 阈值数据流独立识别红通道裁切。后端只在采样覆盖所有正常返回路径且未启用提前片元测试时插入裁切。红通道为 0 时沿用 `$alpha`，材质的有效覆盖值为 1 时裁掉片元。介于 0 和 1 的材质片元保留原绘制，等待完整透明流程接入。此项识别更新无需重新转换 MOD。
 
@@ -90,22 +90,28 @@ TexFx 可从角色材质的原版颜色图采样和 Alpha 阈值数据流独立�
 
 | 功能 | 已打包 | 已解析 | 已执行 | 手机离屏 | 游戏内验证 |
 | --- | --- | --- | --- | --- | --- |
-| 第三方公共库与游戏内菜单 | 按需安装 | 命名空间、外部调用、只读 Buffer | Present、按键组合、鼠标。触摸热区覆盖现有 NuraThings 矩形参数，其他布局仍需验证 | 原始 NuraThings 菜单显示、点击换款、菜单外放行 | 国服 `4c3d3fa` 日志存在无跳帧统计窗口 |
+| 第三方公共库与游戏内菜单 | 按需安装 | 命名空间、外部调用、只读 Buffer | Present、按键组合、鼠标、NuraThings 热区和显式交互区域 | 原始 NuraThings 换款、菜单外放行、显式热区通过 | 国服 `4c3d3fa` 日志存在无跳帧统计窗口，新版待复测 |
 | GIMIv8 文字、Help、通知 | 是 | 原版公开 INI | CPU 排版与 Vulkan 实例化绘制，使用作者的颜色、背景、边框、对齐、锚点和缩放。第三方可调用同一公共接口 | 内置通知与跨 MOD 的旧版 Help 通知显示，超时消失 | 待复测 |
-| Mouse 软件光标 | 是 | Color、Mask、PassWindowInfo 和绘制状态 | 公共着色器与输入路径。需要调用方提供光标资源 | 待测 | 待测 |
+| Mouse 软件光标 | 是 | Color、Mask、PassWindowInfo 和绘制状态 | 调用方提供光标资源。上游彩色与黑白两次绘制的参数、资源和状态快照通过主机测试 | 待测 | 待测 |
 | 公共 ShaderOverride / TextureOverride 观测 | 是 | 上游 INI 与明确的 `match_vulkan` | Shader 过滤、索引范围筛选及当前录制 Buffer 的 `store`。主机合成用例通过 | 待测 | 待复测 |
 | Tracking、Region、HealthBar | 是 | 公开变量、命令列表、Present、Region 持久化 | 观测后端可执行验证后的规则。默认 Android 识别规则仍缺失 | 合成规则由主机验证 | 无可确认的状态采集样本 |
-| Offset | 是 | 公开 INI 及参数 | 已补齐顶点模块抓取。待验证顶点变换位置 | 待测 | 待取证 |
+| Offset | 是 | 公开 INI 及参数 | 顶点 SPIR-V 分析能定位 Position 写入。Android 所需的变换位置与坐标空间仍待取证 | 合成顶点补丁通过 SPIR-V 校验 | 待取证 |
 | ORFix / ORFixAPI / NNFix | 是 | 原始资源声明及调用 | 材质引用快照和空引用保护。Shader 家族的额外材质与光照修正仍需验证 | 本轮使用主机回归 | 本轮待复测 |
 | TexFx | 是 | 图形、Compute、资源和组件入口 | 自发光、辉光、HSV、描边、裁切、透明与 Component 保留各自的已验证范围及回退 | 本轮使用主机回归 | 本轮待复测 |
 | 自定义绘制、动态资源、实时 INI | 随转换包 | 多次绘制、变量与纹理、Buffer、图像引用 | 已覆盖的图形和 Compute、复制、附件、变量保存、动画和热重载 | Present 图形和资源生命周期覆盖 | 本轮待复测 |
-| 其余 XXMI 扩展 | 原文随相应组件或 MOD | 部分 | 直接 `draw_type` 与已有按键延迟可执行。通用 Preset、Pool、GPU 间接参数、任意 ShaderRegex、部分资源描述谓词仍有限制 | 待测 | 待测 |
+| Preset | 随原始 INI | 条件、触发、排斥、过渡、恢复 | 帧内触发去重。按键之后以段名顺序处理，复用按键的恢复机制 | 主机用例通过 | 待复测 |
+| Pool | 随原始 INI | Ring、Static、FIFO、Spatial，单索引资源和变量、大小、槽号与池身份 | 支持单元素引用、过期与 Ring 变量存盘。池别名、批量范围和部分资源模板仍有限制 | 主机用例通过 | 待复测 |
+| 间接绘制与调度 | 随原始 INI 和参数 Buffer | `drawinstancedindirect`、`drawindexedinstancedindirect`、`dispatchindirect` | Vulkan 直接消费有效的参数 Buffer。需要校验几何范围时使用可确认的参数字节。原生间接、多绘制及计数命令的 `from_caller` 仍有限制 | NuraThings 非索引 GPU 间接绘制通过同步验证。其余路径由主机验证 | 待复测 |
+| 无 hash 纹理描述 | 随原始 INI | `Texture2D`、精确宽度、高度、层数、mipmap 和绘制范围 | 按宽度索引候选，hash 规则先执行。D3D 专属格式、用途及其他资源描述条件仍有限制 | 主机匹配顺序用例通过 | 待复测 |
+| ShaderRegex | 原文随相应组件或 MOD | 公共顶点和片元 SPIR-V 结构与控制流分析 | 已验证的 TexFx 语义补丁。PC 汇编规则需要各自确认 Vulkan 等价语义 | 片元和合成顶点 SPIR-V 校验通过 | 新版待复测 |
 
-已有转换包可以直接使用更新后的菜单、内置文字和公共观测。依赖 MOD 自带文字文件或独立文件 Buffer 的旧模型包，需重新转换一次以保存原始字节。默认组件随新版 App 部署。
+已有转换包可以直接使用更新后的菜单、内置文字、Preset、Pool 和公共观测。旧模型包依赖自带文字或独立参数文件，而包内缺少对应 Buffer、实时 INI、SPIR-V 或绘制范围时，需要重新转换该 MOD。默认组件随新版 App 部署。
+
+第三方菜单可在 `[Present]` 或它调用的列表中用 `ui_input_rect = x, y, width, height` 声明交互范围，四项使用左上角起算的归一化表达式。后端只在同一计划成功录制图形绘制时发布该范围。已有 NuraThings 菜单沿用自动热区。
 
 ### 补充 Android 状态与顶点证据
 
-在「设置 → hash 模式」选择「完整诊断」并重启游戏。Offset 需要开启一个已有模型 MOD，在主体、描边、阴影和 LOD 都出现的场景采样。状态库各采一组有明确对照的帧，例如满血与受伤、岸上与游泳、晴天与下雨，以及已知地区。帧导出包含对应 Draw/Dispatch、ShaderModule、绑定纹理和索引数据。血条样本同时导出所绑定的常量 Buffer 字节，标记当前角色和血量。采完可关闭诊断模式。
+在「设置 → hash 模式」选择「完整诊断」并重启游戏。Offset 和 ORFix 采同一模型在主体、描边、阴影及 LOD 中的绘制，保留成对的顶点和片元 ShaderModule、入口及实际绑定。状态库各采一次可确认的对照，例如满血与受伤、岸上与游泳、晴天与下雨及已知地区。保留对应 Draw 或 Dispatch、ShaderModule、纹理、IB 和绑定的常量 Buffer 字节。抓帧若另外导出 `.jsonl`，同时保留它引用的 ShaderModule 二进制。采完可关闭诊断模式。
 
 国服 Termux 可用以下命令打包最新一组顶点与片元模块及状态日志。
 
@@ -116,6 +122,12 @@ if [ -n "$latest" ]; then
   tar -czf /storage/emulated/0/Download/gibox-vulkan-evidence.tar.gz \
     -C "$gibox" "shader-regex/$(basename "$latest")" 'GIBox Log.txt'
 fi
+```
+
+帧时间对照用同一场景、画质、MOD 和视角，关闭完整诊断后分别运行基线和新版。每次稳定运行至少 60 秒，保存 `vulkan-perf` 的 CPU、帧时间及显存统计。
+
+```sh
+grep 'vulkan-perf' "/storage/emulated/0/Android/media/com.miHoYo.Yuanshen/GIBox/GIBox Log.txt" | tail -n 12
 ```
 
 ## 鸣谢

@@ -84,7 +84,7 @@ struct ResourceDef {
  std::string attachmentFormat{};
 };
 struct PoolState {
- struct Element {std::optional<uint32_t> key;uint64_t used=UINT64_MAX,generation=0;float variable=0;bool variableWritten=false;};
+ struct Element {std::optional<uint32_t> key;uint64_t used=UINT64_MAX,generation=0;float variable=0;bool variableWritten=false,saveVariable=false;};
  std::vector<Element> elements;
  std::map<uint32_t,size_t> slots;
  size_t next=0;
@@ -703,7 +703,7 @@ public:
   for(const auto& [name,pool]:pools)if(pool.persist){
    for(size_t i=0;i<pool.state.elements.size();++i){
     const auto& item=pool.state.elements[i];
-    if(item.variableWritten){m.emplace(pool.variableKey(i),item.variable);}
+    if(item.saveVariable){m.emplace(pool.variableKey(i),item.variableWritten?item.variable:pool.defaultValue);}
    }
   }
   return m;
@@ -1042,6 +1042,7 @@ inline void poolVariable(RunState& s,ResourcePool& pool,size_t index,float value
  }
  item.variable=value;item.variableWritten=true;
  if(pool.persist){
+  item.saveVariable=true;
   auto& scope=s.e.pools.count(pool.definition.name)?s.e:*s.e.publicScope;
   scope.persistDirty=true;
  }
@@ -1962,7 +1963,12 @@ inline void Engine::parsePreset(const Section& s,FramePreset& preset){
   if(key=="transition"||key=="release_transition"||key=="unique_triggers_required"){
    int number=0;
    const auto parsed=std::from_chars(value.data(),value.data()+value.size(),number);
-   if(parsed.ec!=std::errc{}||parsed.ptr!=value.data()+value.size()||number<0){warning(where,"无效的 "+key);continue;}
+   if(parsed.ec!=std::errc{}||parsed.ptr!=value.data()+value.size()){
+    bool ok;
+    const double scalar=staticValue(value,s.ns,where+" "+key,ok);
+    number=ok&&std::isfinite(scalar)&&scalar>=0&&scalar<=INT_MAX?int(scalar):-1;
+   }
+   if(number<0){warning(where,"无效的 "+key);continue;}
    if(key=="transition"){p.transition=number;}
    else if(key=="release_transition"){p.releaseTransition=number;}
    else{preset.required=unsigned(number);}
@@ -1971,9 +1977,9 @@ inline void Engine::parsePreset(const Section& s,FramePreset& preset){
   int index;char lane;
   const bool param=iniParam(key,index,lane);
   if(!param&&(key.empty()||key[0]!='$'))continue;
-  char* end=nullptr;
-  const float scalar=std::strtof(value.c_str(),&end);
-  if(end==value.c_str()){warning(where,"无效的 "+key);continue;}
+  bool ok;
+  const float scalar=staticValue(value,s.ns,where+" "+key,ok);
+  if(!ok)continue;
   if(param){p.params[{index,lane}]=scalar;}
   else if(auto* var=global(key,s.ns);var&&!(var->flags&VarLocked)){p.vars[var]=scalar;}
   else{warning(where,"未知或已锁定的变量 "+key);}
@@ -2144,7 +2150,7 @@ inline void Engine::start(const std::map<std::string,float>& persisted){
   for(size_t i=0;i<pool.state.elements.size();++i){
    const auto found=persisted.find(pool.variableKey(i));
    if(found!=persisted.end()){
-    auto& item=pool.state.elements[i];item.variable=found->second;item.variableWritten=true;
+    auto& item=pool.state.elements[i];item.variable=found->second;item.variableWritten=item.saveVariable=true;
    }
   }
  }

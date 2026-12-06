@@ -1308,12 +1308,12 @@ $allow = 1
 [PresetA]
 condition = $allow == 1
 unique_triggers_required = 2
-$value = 7
+$value = 3 + 4
 x105 = 2
 run = CommandListLife
 [PresetB]
 $value = 9
-release_transition = 1000
+release_transition = 200 * 5
 [CommandListLife]
 $trace = $trace * 10 + 1
 post $trace = $trace * 10 + 2
@@ -1389,6 +1389,9 @@ $identity = @PoolRing
 hash = a4444444
 PoolCache[$id] = ref ResourceFirst
 dump = ps-t0
+[TextureOverrideResetVariable]
+hash = a5555555
+PoolRing[1] = ref ResourceFirst
 )ini"}},true);
  e.start();
  const auto draw=[&](uint32_t hash){
@@ -1409,6 +1412,8 @@ dump = ps-t0
  set(33);draw(0xa2222222);set(11);CHECK(draw(0xa3333333).bindings.at("ps-t0")==Ref::game(9));
  set(33);e.frame(0.1);e.frame(0.2);CHECK(draw(0xa3333333).bindings.at("ps-t0")==Ref::game(9));
  CHECK_EQ(e.persistent().at("$poolring[1]"),11.f);
+ draw(0xa5555555);
+ CHECK_EQ(e.persistent().at("$poolring[1]"),3.f);
 }
 
 static void indirectCommands(){
