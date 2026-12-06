@@ -106,7 +106,6 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
  X(CmdBindVertexBuffers2) X(CmdBindVertexBuffers2EXT) X(CmdExecuteCommands) X(QueueSubmit2) X(QueueSubmit2KHR)
 #define SHADER_PASS_HOOKS(X) X(CreateRenderPass) X(CreateRenderPass2) X(CreateRenderPass2KHR) X(DestroyRenderPass)
 #define ATTACHMENT_HOOKS(X) X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateSwapchainKHR) X(GetSwapchainImagesKHR) X(DestroySwapchainKHR) \
- X(CreateSemaphore) X(DestroySemaphore) X(AcquireNextImageKHR) X(AcquireNextImage2KHR) X(ImportSemaphoreFdKHR) \
  X(CmdBeginRenderPass) X(CmdBeginRenderPass2) X(CmdBeginRenderPass2KHR) \
  X(CmdNextSubpass) X(CmdNextSubpass2) X(CmdNextSubpass2KHR) X(CmdEndRenderPass) X(CmdEndRenderPass2) X(CmdEndRenderPass2KHR) \
  X(CmdBeginConditionalRenderingEXT) X(CmdEndConditionalRenderingEXT) X(CmdBeginQuery) X(CmdEndQuery) \
@@ -121,6 +120,8 @@ TINT_DECLARE(CreateDescriptorPool)
 TINT_DECLARE(UpdateDescriptorSetWithTemplate)
 std::atomic<PFN_vkUpdateDescriptorSetWithTemplate> tintUpdateDescriptorSetWithTemplateKHR{nullptr};
 std::atomic<PFN_vkQueuePresentKHR> logicQueuePresent{nullptr};
+std::atomic<PFN_vkCreateSemaphore> gpuCreateSemaphore{nullptr};
+std::atomic<PFN_vkDestroySemaphore> gpuDestroySemaphore{nullptr};
 #undef TINT_DECLARE
 #define UPLOAD_DECLARE(F) std::atomic<PFN_vk##F> up##F{nullptr};
 UPLOAD_HOOKS(UPLOAD_DECLARE)
@@ -444,9 +445,11 @@ struct PresentImage {
  VkImageView view{};
  VkCommandBuffer command{};
  VkFence fence{};
- bool pending=false;
+ VkSemaphore rendered{};
+ bool pending=false,submitted=false,rejected=false;
  TintCmd state{};
 };
+enum class PresentResult {Empty,Sync,Swapchain,Busy,Plan,Submit,Drawn,Count};
 struct TemporaryImage {
  TextureGpu gpu;
  migoto::Ref reference;
@@ -1133,13 +1136,16 @@ struct TintDevice {
  ShaderPipelines shaders;
  attachments::Catalog targets;
  std::map<VkSwapchainKHR,std::map<uint32_t,PresentImage>> presentImages;
- std::set<VkSemaphore> localPresentSemaphores;
+ std::vector<VkSemaphore> retiredPresentSignals;
  std::set<std::string> presentWarnings;
+ std::array<unsigned,size_t(PresentResult::Count)> presentResults{};
+ uint32_t presentMenus=0,presentPartial=0,presentZeroWaits=0,presentMultiWaits=0;
+ VkStructureType presentRejectedExtension=VK_STRUCTURE_TYPE_MAX_ENUM;
+ std::chrono::steady_clock::time_point nextPresentReport{};
  uint64_t uiInputSeen=0;
  bool transformFeedback=false;
  bool conditionalExtension=false;
  bool trackedBufferWriters=false;
- bool externalSemaphoreFd=false;
  std::map<ResumeKey,std::shared_ptr<ResumedPass>> resumedPasses;
  std::map<ResumeKey,ResumeRequest> resumeRequests;
  std::map<OutputFramebufferKey,std::shared_ptr<ResumedPass>> outputFramebuffers;
@@ -2944,7 +2950,6 @@ VkImageView skinImage(TextureUpload& u,unsigned id){
    const std::string_view ext=c->ppEnabledExtensionNames[i];
    if(ext=="VK_EXT_transform_feedback"){device.transformFeedback=true;}
    if(ext=="VK_EXT_conditional_rendering"){device.conditionalExtension=true;}
-   if(ext=="VK_KHR_external_semaphore_fd"){device.externalSemaphoreFd=true;}
    if(ext=="VK_NV_fragment_shading_rate_enums"){device.shaders.alternateFragmentRate=true;}
    if(ext=="VK_AMD_buffer_marker"||ext=="VK_KHR_device_address_commands"||
       (ext=="VK_KHR_copy_commands2"&&(!gpuCmdCopyBuffer2KHR.load()||!gpuCmdCopyImageToBuffer2KHR.load()))){
@@ -3450,37 +3455,6 @@ void resourceOnDestroyFramebuffer(VkDevice d,VkFramebuffer framebuffer,const VkA
  }
  return result;
 }
-::VkResult resourceOnCreateSemaphore(VkDevice device,const VkSemaphoreCreateInfo* info,const VkAllocationCallbacks* allocator,VkSemaphore* semaphore){
- const auto result=gpuCreateSemaphore.load()(device,info,allocator,semaphore);
- if(result==VK_SUCCESS&&info&&semaphore&&!info->flags&&!info->pNext){
-  tintObserve([&](auto& s){s.devices[device].localPresentSemaphores.insert(*semaphore);});
- }
- return result;
-}
-void forgetLocalPresentSemaphore(VkDevice device,VkSemaphore semaphore){
- if(!semaphore)return;
- tintObserve([&](auto& s){
-  if(auto found=s.devices.find(device);found!=s.devices.end()){found->second.localPresentSemaphores.erase(semaphore);}
- });
-}
-void resourceOnDestroySemaphore(VkDevice device,VkSemaphore semaphore,const VkAllocationCallbacks* allocator){
- forgetLocalPresentSemaphore(device,semaphore);
- gpuDestroySemaphore.load()(device,semaphore,allocator);
-}
-::VkResult resourceOnAcquireNextImageKHR(VkDevice device,VkSwapchainKHR swapchain,uint64_t timeout,VkSemaphore semaphore,
-                                         VkFence fence,uint32_t* imageIndex){
- // Android WSI may install a temporary payload on an acquire semaphore.
- forgetLocalPresentSemaphore(device,semaphore);
- return gpuAcquireNextImageKHR.load()(device,swapchain,timeout,semaphore,fence,imageIndex);
-}
-::VkResult resourceOnAcquireNextImage2KHR(VkDevice device,const VkAcquireNextImageInfoKHR* info,uint32_t* imageIndex){
- if(info){forgetLocalPresentSemaphore(device,info->semaphore);}
- return gpuAcquireNextImage2KHR.load()(device,info,imageIndex);
-}
-::VkResult resourceOnImportSemaphoreFdKHR(VkDevice device,const VkImportSemaphoreFdInfoKHR* info){
- if(info){forgetLocalPresentSemaphore(device,info->semaphore);}
- return gpuImportSemaphoreFdKHR.load()(device,info);
-}
 void releasePresentImage(VkDevice device,TintDevice& dev,PresentImage& image){
  if(image.pending&&upGetFenceStatus.load()(device,image.fence)==VK_NOT_READY){
   upWaitForFences.load()(device,1,&image.fence,VK_TRUE,UINT64_MAX);
@@ -3492,6 +3466,10 @@ void releasePresentImage(VkDevice device,TintDevice& dev,PresentImage& image){
   tintDestroyCommandPool.load()(device,pool,nullptr);
  }
  if(image.fence){upDestroyFence.load()(device,image.fence,nullptr);}
+ if(image.rendered){
+  if(image.submitted){dev.retiredPresentSignals.push_back(image.rendered);}
+  else{gpuDestroySemaphore.load()(device,image.rendered,nullptr);}
+ }
  if(const auto& pass=image.state.isolatedPass){
   forgetOutputFramebuffers(device,dev,[&](const auto& key){return std::get<1>(key)==pass->framebuffer;});
   dev.targets.framebuffers.erase(pass->framebuffer);
@@ -4190,6 +4168,11 @@ void tintOnDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
    customShader::release(d,shaderBuildApi(),result.variant);
   }
   for(auto& swap:dev.presentImages)for(auto& entry:swap.second){releasePresentImage(d,dev,entry.second);}
+  if(!dev.retiredPresentSignals.empty()){
+   // The presentation wait can outlive the overlay command fence when a swapchain is retired.
+   upDeviceWaitIdle.load()(d);
+   for(auto semaphore:dev.retiredPresentSignals){gpuDestroySemaphore.load()(d,semaphore,nullptr);}
+  }
   for(const auto& entry:dev.shaders.cached){
    customShader::release(d,shaderBuildApi(),entry.second.variant);
   }
@@ -5105,6 +5088,11 @@ struct PresentFrame {
  std::vector<const migoto::Engine*> handled;
  VkDevice device{};
  VkFence submitted{};
+ VkSemaphore signal{};
+ PresentResult result=PresentResult::Empty;
+ uint32_t waitCount=0;
+ bool planRejected=false;
+ VkStructureType rejectedExtension=VK_STRUCTURE_TYPE_MAX_ENUM;
  std::vector<ms::UiRect> inputRegions;
  ms::UiInput::Layout inputLayout;
  ::VkResult error=VK_SUCCESS;
@@ -5112,6 +5100,34 @@ struct PresentFrame {
   return std::find(handled.begin(),handled.end(),&engine)!=handled.end();
  }
 };
+void reportPresent(TintDevice& dev,const PresentFrame& frame,bool menuDrawn){
+ auto& counts=dev.presentResults;
+ ++counts[size_t(frame.result)];
+ if(frame.result==PresentResult::Drawn){
+  dev.presentMenus+=menuDrawn;
+  dev.presentPartial+=frame.planRejected;
+  dev.presentZeroWaits+=frame.waitCount==0;
+  dev.presentMultiWaits+=frame.waitCount>1;
+ }
+ if(frame.rejectedExtension!=VK_STRUCTURE_TYPE_MAX_ENUM){dev.presentRejectedExtension=frame.rejectedExtension;}
+ const auto now=std::chrono::steady_clock::now();
+ if(dev.nextPresentReport.time_since_epoch().count()==0){dev.nextPresentReport=now+std::chrono::seconds(5);}
+ if(now<dev.nextPresentReport)return;
+ dev.nextPresentReport=now+std::chrono::seconds(5);
+ const auto count=[&](PresentResult result){return counts[size_t(result)];};
+ if(count(PresentResult::Drawn)||count(PresentResult::Plan)||count(PresentResult::Submit)||
+    count(PresentResult::Busy)||count(PresentResult::Sync)){
+  T().noteTextureEvent("vulkan-present-frames","drawn="+std::to_string(count(PresentResult::Drawn))+
+   " menu="+std::to_string(dev.presentMenus)+" partial="+std::to_string(dev.presentPartial)+
+   " empty="+std::to_string(count(PresentResult::Empty))+" sync="+std::to_string(count(PresentResult::Sync))+
+   " swapchain="+std::to_string(count(PresentResult::Swapchain))+" busy="+std::to_string(count(PresentResult::Busy))+
+   " plan_failed="+std::to_string(count(PresentResult::Plan))+" submit_failed="+std::to_string(count(PresentResult::Submit))+
+   " drawn_zero_waits="+std::to_string(dev.presentZeroWaits)+" drawn_multi_waits="+std::to_string(dev.presentMultiWaits)+
+   " rejected_extension="+std::to_string(dev.presentRejectedExtension==VK_STRUCTURE_TYPE_MAX_ENUM?0:int(dev.presentRejectedExtension)));
+ }
+ counts.fill(0);dev.presentMenus=dev.presentPartial=dev.presentZeroWaits=dev.presentMultiWaits=0;
+ dev.presentRejectedExtension=VK_STRUCTURE_TYPE_MAX_ENUM;
+}
 std::shared_ptr<const PublicIni> presentPublicProgram(const ms::vkcap::Profiles& textures,const ms::vkcap::Profiles& skins){
  for(auto profile:textures){
   if(const auto& original=texturePrograms[profile].original;original&&original->publicIni)return original->publicIni;
@@ -5125,13 +5141,29 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
 ::VkResult logicOnQueuePresent(VkQueue queue,const VkPresentInfoKHR* info){
  auto pre=runPresentPre(queue,info);
  if(pre.error!=VK_SUCCESS){ms::uiInput().clearCapture();return pre.error;}
- const auto result=logicQueuePresent.load()(queue,info);
+ VkPresentInfoKHR replaced{};
+ if(pre.signal){
+  replaced=*info;
+  replaced.waitSemaphoreCount=1;replaced.pWaitSemaphores=&pre.signal;
+ }
+ const auto result=logicQueuePresent.load()(queue,pre.signal?&replaced:info);
+ const bool menuDrawn=!pre.inputRegions.empty();
  if(result==VK_SUCCESS||result==VK_SUBOPTIMAL_KHR){
   ms::uiInput().captureIfCurrent(pre.inputLayout,std::move(pre.inputRegions));
- }else{ms::uiInput().clearCapture();}
- if(pre.submitted&&result!=VK_SUCCESS&&result!=VK_SUBOPTIMAL_KHR&&result!=VK_ERROR_DEVICE_LOST){
-  // If Present fails before enqueuing, the game may retire the original producer's semaphore immediately.
-  upWaitForFences.load()(pre.device,1,&pre.submitted,VK_TRUE,UINT64_MAX);
+ }else{
+  ms::uiInput().clearCapture();
+  if(pre.submitted&&result!=VK_ERROR_DEVICE_LOST){
+   // The game can retire its producer waits immediately when Present is rejected.
+   upWaitForFences.load()(pre.device,1,&pre.submitted,VK_TRUE,UINT64_MAX);
+  }
+  if(pre.signal)tintObserve([&](auto& state){
+   const auto device=state.devices.find(pre.device);
+   if(device==state.devices.end())return;
+   const auto swap=device->second.presentImages.find(info->pSwapchains[0]);
+   if(swap==device->second.presentImages.end())return;
+   const auto image=swap->second.find(info->pImageIndices[0]);
+   if(image!=swap->second.end()&&image->second.rendered==pre.signal){image->second.rejected=true;}
+  });
  }
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
  if(!T().routesReady.load(std::memory_order_acquire)||(result!=VK_SUCCESS&&result!=VK_SUBOPTIMAL_KHR))return result;
@@ -5145,6 +5177,7 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
   const auto seconds=prepared?pre.seconds:std::chrono::duration<double>(std::chrono::steady_clock::now()-device.logicEpoch).count();
   const auto render=std::atomic_load(&T().activeRenderMods);
   const auto active=std::atomic_load(&T().activeSkins);
+  if(!render->empty()||!active->empty()){reportPresent(device,pre,menuDrawn);}
   const auto physical=ms::uiInput().frame(device.uiInputSeen);
   const auto shared=publicLogic(device,presentPublicProgram(*render,*active));
   if(shared&&(!prepared||!pre.ran(*shared))){physical.pointer.apply(*shared,0,0);shared->beginFrame(seconds);}
@@ -7631,7 +7664,8 @@ PresentImage* presentImage(VkDevice device,TintDevice& dev,uint32_t family,const
  if(const auto found=cached.find(index);found!=cached.end())return &found->second;
  if(!gpuCreateRenderPass.load()||!gpuDestroyRenderPass.load()||!gpuCreateFramebuffer.load()||!gpuDestroyFramebuffer.load()||
     !gpuCmdBeginRenderPass.load()||!gpuCmdEndRenderPass.load()||!upCmdPipelineBarrier.load()||
-    !tintCreateImageView.load()||!tintDestroyImageView.load()||!tintResetCommandPool.load())return nullptr;
+    !tintCreateImageView.load()||!tintDestroyImageView.load()||!tintResetCommandPool.load()||
+    !gpuCreateSemaphore.load()||!gpuDestroySemaphore.load())return nullptr;
  const auto& swap=dev.targets.swapchains.at(swapchain);
  PresentImage target;
  auto pass=std::make_shared<ResumedPass>();
@@ -7656,6 +7690,7 @@ PresentImage* presentImage(VkDevice device,TintDevice& dev,uint32_t family,const
  const VkFramebufferCreateInfo frame{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,nullptr,0,{},1,&target.view,swap.size.width,swap.size.height,1};
  const VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,nullptr,VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,family};
  const VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,nullptr,0};
+ const VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,nullptr,0};
  const auto fail=[&]()->PresentImage*{releasePresentImage(device,dev,target);return nullptr;};
  if(tintCreateImageView.load()(device,&view,nullptr,&target.view)!=VK_SUCCESS){target.view={};return fail();}
  if(gpuCreateRenderPass.load()(device,&renderPass,nullptr,&pass->handle)!=VK_SUCCESS){pass->handle={};return fail();}
@@ -7671,6 +7706,7 @@ PresentImage* presentImage(VkDevice device,TintDevice& dev,uint32_t family,const
                                              VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
  if(tintAllocateCommandBuffers.load()(device,&allocate,&target.command)!=VK_SUCCESS)return fail();
  if(upCreateFence.load()(device,&fence,nullptr,&target.fence)!=VK_SUCCESS){target.fence={};return fail();}
+ if(gpuCreateSemaphore.load()(device,&semaphore,nullptr,&target.rendered)!=VK_SUCCESS){target.rendered={};return fail();}
  dev.targets.view(target.view,view);
  dev.targets.pass(pass->handle,renderPass);
  dev.targets.framebuffer(pass->framebuffer,framebuffer);
@@ -7817,15 +7853,14 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
  }
  gpuCmdEndRenderPass.load()(target.command);
  if(const auto status=upEndCommandBuffer.load()(target.command);status!=VK_SUCCESS)return status;
- constexpr VkPipelineStageFlags ready=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
- // Consume the original local binary signal, then signal it again after our commands. The game's original
- // Present and semaphore lifecycle stay intact. The wait and signal are in ordered submission batches.
- const std::array<VkSubmitInfo,2> submits{{
-  {VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,1,info.pWaitSemaphores,&ready,1,&target.command,0,nullptr},
-  {VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,0,nullptr,nullptr,0,nullptr,1,info.pWaitSemaphores}
- }};
- const auto status=upQueueSubmit.load()(queue,uint32_t(submits.size()),submits.data(),target.fence);
+ const std::vector<VkPipelineStageFlags> waitStages(info.waitSemaphoreCount,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+ // The acquired image's next render orders reuse of its signal after the preceding presentation wait.
+ // No game semaphore is re-signalled by GIBox.
+ const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,info.waitSemaphoreCount,info.pWaitSemaphores,
+                           waitStages.data(),1,&target.command,1,&target.rendered};
+ const auto status=upQueueSubmit.load()(queue,1,&submit,target.fence);
  target.pending=status==VK_SUCCESS;
+ target.submitted|=target.pending;
  if(target.pending)for(auto& batch:batches){
   batch.attachments.pin(target.state);
   target.state.attachmentPins.merge(batch.pins.attachmentPins);
@@ -7834,6 +7869,14 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
   target.state.gpuPipelines.merge(batch.pins.gpuPipelines);
  }
  return status;
+}
+VkStructureType unsupportedPresentExtension(const void* next){
+ for(auto node=static_cast<const VkBaseInStructure*>(next);node;node=node->pNext){
+  if(node->sType!=VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE&&node->sType!=VK_STRUCTURE_TYPE_PRESENT_ID_KHR){
+   return node->sType;
+  }
+ }
+ return VK_STRUCTURE_TYPE_MAX_ENUM;
 }
 PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
  PresentFrame frame;
@@ -7847,12 +7890,17 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
   auto& dev=state.devices.at(device);
   if(!dev.upload.queued||dev.upload.usedFamily!=family||(T().hotReload&&dev.catalogVersion!=T().registryVersion))return;
   retirePresentCommands(device,dev);
-  if(!info||info->pNext||info->swapchainCount!=1||!info->pSwapchains||!info->pImageIndices||
-     info->waitSemaphoreCount!=1||!info->pWaitSemaphores||!dev.localPresentSemaphores.count(info->pWaitSemaphores[0])||
-     (dev.externalSemaphoreFd&&!gpuImportSemaphoreFdKHR.load()))return;
+  if(!info||info->swapchainCount!=1||!info->pSwapchains||!info->pImageIndices){frame.result=PresentResult::Swapchain;return;}
+  frame.rejectedExtension=unsupportedPresentExtension(info->pNext);
+  if(frame.rejectedExtension!=VK_STRUCTURE_TYPE_MAX_ENUM||(info->waitSemaphoreCount&&!info->pWaitSemaphores)){
+   frame.result=PresentResult::Sync;return;
+  }
+  frame.waitCount=info->waitSemaphoreCount;
   const auto swap=dev.targets.swapchains.find(info->pSwapchains[0]);
   if(swap==dev.targets.swapchains.end()||info->pImageIndices[0]>=swap->second.images.size()||
-     swap->second.mode==VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR||swap->second.mode==VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR)return;
+     swap->second.mode==VK_PRESENT_MODE_SHARED_DEMAND_REFRESH_KHR||swap->second.mode==VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR){
+   frame.result=PresentResult::Swapchain;return;
+  }
   frame.device=device;
   frame.version=T().registryVersion;
   frame.seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-dev.logicEpoch).count();
@@ -7875,7 +7923,7 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
   const auto surface=[&]()->PresentImage*{
    if(!tried){
     target=presentImage(device,dev,family,*info);tried=true;
-    if(target&&target->pending){target=nullptr;}
+    if(target&&(target->pending||target->rejected)){frame.result=PresentResult::Busy;target=nullptr;}
    }
    return target;
   };
@@ -7930,6 +7978,8 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
    auto undo=std::make_unique<migoto::DrawUndo>();
    const auto planned=engine.planPresentPre(input,*undo);
    const auto reject=[&](std::string reason){
+    frame.planRejected=true;
+    if(frame.result==PresentResult::Empty){frame.result=PresentResult::Plan;}
     warn(std::move(reason));
     if(shared.get()!=&engine||engine.publicCpuPresent.empty())return;
     undo.reset();
@@ -8025,11 +8075,14 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
   if(!pending.batches.empty()){
    const auto status=submitPresent(queue,device,*info,*target,pending.batches);
    if(status!=VK_SUCCESS){
+    frame.result=PresentResult::Submit;
     if(status==VK_ERROR_DEVICE_LOST){frame.error=status;}
     else if(status!=VK_NOT_READY){warn("[Present] Vulkan 提交失败 "+std::to_string(status));}
     return;
    }
    frame.submitted=target->fence;
+   frame.signal=target->rendered;
+   frame.result=PresentResult::Drawn;
    for(const auto& batch:pending.batches){
     frame.inputRegions.insert(frame.inputRegions.end(),batch.inputRegions.begin(),batch.inputRegions.end());
    }
@@ -12399,7 +12452,10 @@ bool install(std::string& detail){
  if(vkcap::tracker().probing()&&(!beginCommandBuffer.load()||!cmdDrawIndexed.load())){detail="libvulkan.so 没有导出绘制探针入口";vkcap::tracker().installed(false,detail);return false;}
 #ifdef GIBOX_VK_TINT
  if(vkcap::tracker().tintHooks||vkcap::tracker().gpuEnabled()){
-  if(vkcap::tracker().allSkins||vkcap::tracker().renderTextures){get(logicQueuePresent,"vkQueuePresentKHR");}
+  if(vkcap::tracker().allSkins||vkcap::tracker().renderTextures){
+   get(logicQueuePresent,"vkQueuePresentKHR");
+   get(gpuCreateSemaphore,"vkCreateSemaphore");get(gpuDestroySemaphore,"vkDestroySemaphore");
+  }
 #define TINT_LOAD(F) get(tint##F,"vk" #F);if(vkcap::tracker().tintHooks&&!tint##F.load()){detail="Vulkan 替换缺少 vk" #F;vkcap::tracker().installed(false,detail);return false;}
   TINT_FUNCTIONS(TINT_LOAD)
   TINT_LOAD(CreateDescriptorPool)
