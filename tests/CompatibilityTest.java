@@ -213,15 +213,25 @@ public final class CompatibilityTest {
             .replace("handling = skip\ndrawindexed = auto","handling = skip")
             .replace("ps-t0 = ResourceCitlaliHeadDiffuse\n\n","ps-t0 = ResourceCitlaliHeadDiffuse\ndrawindexed = auto\n\n")
             .replace("ps-t0 = ResourceCitlaliBodyDiffuse\n","ps-t0 = ResourceCitlaliBodyDiffuse\n"
+                +"vb0 = ResourceCitlaliPosition\nvb1 = ResourceCitlaliBlend\nvb2 = ResourceCitlaliTexcoord\n"
                 +"if $frame == 0 && $look == 0\ndrawindexed = 3,0,0\nelse\nib = ResourceAlternateIB\n"
+                +"vb0 = ResourceAlternatePosition\nvb1 = ResourceAlternateBlend\n"
                 +"ps-t0 = ResourceCitlaliHeadDiffuse\ndrawindexed = 6,0,0\nendif\n")
             +"\n[Present]\n$frame = ($frame + 1) % 2\n"
             +"[KeyAppearance]\nkey = H\ntype = cycle\n$look = 0,1\n$trim = 1,0\n"
             +"[KeySecond]\nkey = J\ntype = cycle\n$v0 = 0,1,2\n"
-            +"[ResourceAlternateIB]\ntype = Buffer\nformat = DXGI_FORMAT_R16_UINT\nfilename = Alternate.ib\n";
+            +"[ResourceAlternateIB]\ntype = Buffer\nformat = DXGI_FORMAT_R16_UINT\nfilename = Alternate.ib\n"
+            +"[ResourceAlternatePosition]\ntype = Buffer\nstride = 40\nfilename = AlternatePosition.buf\n"
+            +"[ResourceAlternateBlend]\ntype = Buffer\nstride = 32\nfilename = AlternateBlend.buf\n";
         File src=GimiPatternsTest.mod(base,"runtime-geometry",config),out=new File(base,"runtime-geometry-out");
         GimiPatternsTest.put(src,"Alternate.ib",ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
             .putShort((short)5).putShort((short)4).putShort((short)3).putShort((short)3).putShort((short)4).putShort((short)5).array());
+        byte[] position=Files.readAllBytes(new File(src,"CitlaliPosition.buf").toPath());
+        ByteBuffer.wrap(position).order(ByteOrder.LITTLE_ENDIAN).putFloat(3*40,9);
+        GimiPatternsTest.put(src,"AlternatePosition.buf",position);
+        byte[] blend=Files.readAllBytes(new File(src,"CitlaliBlend.buf").toPath());
+        ByteBuffer.wrap(blend).order(ByteOrder.LITTLE_ENDIAN).putInt(3*32+16,0);
+        GimiPatternsTest.put(src,"AlternateBlend.buf",blend);
         ModelConverter.Options options=new ModelConverter.Options().variants(true).mapping("CitlaliHead=body;CitlaliBody=body");
         options.indexedVulkan=true;
         StringBuilder log=new StringBuilder();
@@ -233,7 +243,10 @@ public final class CompatibilityTest {
         Set<Object> resourceKeys=new HashSet<>();
         for(Object draw:rows)resourceKeys.addAll(Json.arr(Json.obj(draw,"draw").get("resourceKeys"),"source keys",1,32));
         ok(resourceKeys.size()>=3,"head and both Body ranges have distinct original-INI identities: "+resourceKeys);
-        ok(Fixtures.draws(out,0,new HashMap<>()).size()==2,"Unity retains the default model");
+        ok(resourceKeys.stream().anyMatch(key->key.toString().contains("position=file:alternateposition.buf")
+            &&key.toString().contains("blend=file:alternateblend.buf")),
+            "the projected row keeps its own Position and Blend resources");
+        ok(Fixtures.draws(out,0,new HashMap<>()).size()==2,"the fallback mesh retains the default draws");
         Map<String,Object> logic=Json.obj(manifest.get("logic"),"logic");
         List<Object> keys=Json.arr(logic.get("keys"),"keys",2,2);
         ok(Json.arr(Json.obj(keys.get(0),"appearance").get("presets"),"appearance",2,2).size()==2

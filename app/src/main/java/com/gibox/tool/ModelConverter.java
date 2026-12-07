@@ -1993,12 +1993,24 @@ public final class ModelConverter {
             for(ComboRows combo:group.combos.values())for(int i=0;i<combo.authored.size();i++){
                 Draw draw=combo.authored.get(i);String[] row=combo.rows.get(i);
                 if(row[2].isEmpty()||!layout.fields.containsKey(draw.part))continue;
+                Map<String,Object> fields=Json.obj(layout.fields.get(draw.part),"fields");
+                if(group.runtimeDraws!=null){
+                    // Each input stream must stay observable at the same native slot, even when its resource changes.
+                    for(int stream=0;stream<3;stream++){
+                        String logical=new String[]{"position","blend","texcoord"}[stream];
+                        List<Object> entry=Json.arr(fields.get(logical),logical,2,2);
+                        String slot=(String)entry.get(1),bound=draw.bindings.get(slot),target=draw.bindings.get(streamKey(stream));
+                        String initial=layout.firstDraw.get(draw.part).bindings.get(streamKey(stream));
+                        check(Objects.equals(initial,target)||draw.part.equals(entry.get(0))&&Objects.equals(bound,target),
+                            "动态顶点流的槽位或用途发生变化 "+draw.part+" "+slot);
+                    }
+                }
                 int[] range=combo.subs.get(i);
                 String key=range[0]+","+range[1]+","+row[0]+","+row[1]+","+row[2];
                 LinkedHashSet<String> choices=identities.computeIfAbsent(key,k->new LinkedHashSet<>());
                 if(choices.size()>=32)continue;
                 String identity=logicSignature(Collections.singletonList(draw),true,layout.byName,layout.table,layout.mainNs,
-                    Json.obj(layout.fields.get(draw.part),"fields").keySet(),new StringBuilder());
+                    fields.keySet(),new StringBuilder());
                 if(identity!=null&&identity.length()<=8192&&identity.indexOf('|')==identity.length()-1)choices.add(identity);
             }
             if(group.runtimeDraws!=null){
@@ -2277,9 +2289,10 @@ public final class ModelConverter {
         }
     }
     /** Collect explicit draw snapshots along branches without evaluating their conditions. */
-    static Map<String,Section> runtimeGeometrySections(Ini ini){
+    static Map<String,Section> runtimeGeometrySections(Ini ini,File src)throws Exception{
         Map<String,Section> projected=new LinkedHashMap<>(ini.sections);
         Set<String> unboundAuto=new HashSet<>(),explicitGeometry=new HashSet<>();
+        Map<String,Resource> assets=null;
         boolean conditionalGeometry=false;
         for(Map.Entry<String,Section> entry:ini.sections.entrySet()){
             String name=entry.getKey();Section section=entry.getValue();
@@ -2301,6 +2314,7 @@ public final class ModelConverter {
             Section projection=new Section(section.name);
             Deque<GeometryBranch> branches=new ArrayDeque<>();
             Map<String,String> bindings=new LinkedHashMap<>(),emitted=new LinkedHashMap<>();
+            Map<String,Integer> vertexKinds=new HashMap<>();
             for(String line:section.lines){String low=lower(line);
                 if(low.startsWith("if ")){branches.push(new GeometryBranch(bindings));continue;}
                 if(low.equals("endif")){
@@ -2324,8 +2338,15 @@ public final class ModelConverter {
                     }
                     emitted.putAll(bindings);
                     conditionalGeometry|=conditional;
-                }else if(explicitDraw&&(command.equals("ib")||command.matches("ps-t[012]"))){
+                }else if(explicitDraw&&(command.equals("ib")||command.matches("ps-t[012]|vb[0-9]+"))){
                     if(!lower(pair[1]).matches("(?:(?:ref|reference)\\s+)?resource[^\\s]+|null"))return null;
+                    if(command.startsWith("vb")){
+                        if(unbound(pair[1]))return null;
+                        if(assets==null)assets=resources(ini,src,ini.vars);
+                        int kind=streamKind(resource(assets,pair[1]));
+                        if(kind<0||kind>2||vertexKinds.getOrDefault(command,kind)!=kind)return null;
+                        vertexKinds.put(command,kind);
+                    }
                     bindings.put(command,pair[1]);
                     conditionalGeometry|=conditional;
                     continue;
@@ -2383,7 +2404,9 @@ public final class ModelConverter {
         else{check(Characters.isScene(id)||(id>=10000000&&id<=10001999),"角色 ID 越界");bones=bones(boneDir,id);}Map<String,String> map=new LinkedHashMap<>();
         if(!o.mapping.trim().isEmpty())for(String row:o.mapping.split(";")){String[] a=row.trim().split("=",-1);check(a.length==2&&!a[0].trim().isEmpty()&&!a[1].trim().isEmpty(),"映射格式：部件=渲染器;部件=skip");check(map.put(lower(a[0].trim()),a[1].trim())==null,"重复映射");}
         deviceParts(ini,bones,map,o,log);
-        Map<String,Section> projected=o.indexedVulkan&&o.variants&&!o.gpuScene&&!o.animationBoneFallback?runtimeGeometrySections(ini):null;
+        Map<String,Section> projected=null;
+        if(o.indexedVulkan&&o.variants&&!o.gpuScene&&!o.animationBoneFallback)try{projected=runtimeGeometrySections(ini,src);}
+        catch(IllegalArgumentException ex){log.append("运行时几何保留原有转换方式：").append(ex.getMessage()).append('\n');}
         if(projected!=null){
             try{return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,projected);}
             catch(IllegalArgumentException ex){ini.runtimeDraws.clear();ini.coreDraws=null;
