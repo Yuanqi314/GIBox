@@ -1373,8 +1373,8 @@ struct Runtime::Impl {
   for(const auto& [mod,input]:ctl.keys){
    auto& seen=keySeen[mod];
    if(std::none_of(input.begin(),input.end(),[&](const auto& key){return key.seq>seen;}))continue;
-   if(!capture.hasSkin(mod)&&!capture.ownsRenderMod(mod))continue;
    const bool active=ctl.enabled&&std::find(ctl.selected.begin(),ctl.selected.end(),mod)!=ctl.selected.end();
+   if(active&&!capture.hasSkin(mod)&&!capture.ownsRenderMod(mod))continue;
    for(const auto& key:input){
     if(key.seq<=seen)continue;
     seen=key.seq;
