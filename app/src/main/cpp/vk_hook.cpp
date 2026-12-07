@@ -12301,7 +12301,7 @@ struct TextureImport {
      if(rule.drawMatch||!rule.vulkanMatch.empty()||list.pre.commands.size()!=1||!list.post.commands.empty()||
         list.pre.commands.front()->kind()!=migoto::Kind::Bind)break;
      const auto& command=static_cast<const migoto::Bind&>(*list.pre.commands.front());
-     if(command.dst!="this"||!command.options.empty())break;
+     if(command.dst!="this"||command.options!=migoto::CopyReference)break;
      const auto resource=original.images.find(command.src);
      if(resource==original.images.end())break;
      const auto& images=program.images.at(resource->second);
