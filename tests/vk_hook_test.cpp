@@ -3765,11 +3765,38 @@ static void skinDescriptorRangesTrial(){
  assert(pose.revision&&pose.generation);
  tracker.executeCommands(command,secondary);
  assert(tracker.skinProducer(command,9405,0,40)==pose);
+ assert(tracker.skinProducer(command,9405,0,40,true)==pose);
+ const uintptr_t separate=9420;
+ assert(!tracker.skinProducer(separate,9405,0,40,true).revision);
  tracker.submitted(command);
  assert(tracker.skinProducer(0,9405,0,40)==pose);
+ assert(!tracker.skinProducer(separate,9405,0,40,true).revision);
+ // A transfer or Compute binding can write the same allocation through a different VkBuffer.
+ tracker.created(9414,32,storage|VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+ tracker.bound(9414,9445,20);
+ tracker.updated(command,9414,20,4,nullptr); // [40,44) does not overlap [0,40).
+ assert(tracker.skinProducer(command,9405,0,40,true)==pose);
+ tracker.descriptorLayout(9415,{{0,0}},{{0,1}},{{0,1}});
+ tracker.descriptorAllocated(9416,9417,9415);
+ tracker.descriptorWrite(9416,0,0,{ResourceKind::Storage,9414,0,8});
+ const uint64_t set=9416;const uint32_t dynamic=4;
+ tracker.bindDescriptors(command,true,1,0,&set,1,&dynamic,1);
+ tracker.computeStorageWrites(command);
+ assert(!(tracker.skinProducer(command,9405,0,40,true)==pose));
+ tracker.updated(command,9405,0,40,nullptr);
+ assert(tracker.skinProducer(command,9405,0,40,true).revision);
+ tracker.opaqueComputeWrite(secondary);
+ tracker.executeCommands(command,secondary);
+ assert(!tracker.skinProducer(command,9405,0,40,true).revision);
+ tracker.updated(command,9405,0,40,nullptr);
+ assert(tracker.skinProducer(command,9405,0,40,true).revision);
  tracker.updated(command,9405,0,4,nullptr);
  assert(!(tracker.skinProducer(command,9405,0,40)==pose));
+ tracker.destroyed(9405);
+ create(9405,storage|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,40);
+ assert(tracker.skinProducer(command,9405,0,40).generation!=pose.generation);
  tracker.beginCommands(command);tracker.beginCommands(secondary);
+ tracker.destroyed(9414);tracker.descriptorLayoutDestroyed(9415);tracker.descriptorReleased(9416);
  for(uint64_t i=9402;i<=9406;i++){tracker.unmapped(i+40);tracker.destroyed(i);}
 }
 static void startupTextureBudgetTrial(){
