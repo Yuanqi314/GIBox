@@ -579,6 +579,13 @@ struct Runtime::Impl {
      "，MOD 蒙皮 "+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed))+"，换绑 "+std::to_string(capture.sharedDraws.load(std::memory_order_relaxed))+
      "，光照贴图换绑 "+std::to_string(capture.lightMapDraws.load(std::memory_order_relaxed))+"，法线贴图换绑 "+std::to_string(capture.normalMapDraws.load(std::memory_order_relaxed))+
      "，保持原样 "+std::to_string(capture.sharedMisses.load(std::memory_order_relaxed))+models);
+    log("vulkan-skin-work","original_vertices="+std::to_string(capture.skinOriginalVertices.load(std::memory_order_relaxed))+
+     " packed_vertices="+std::to_string(capture.skinPackedVertices.load(std::memory_order_relaxed))+
+     " mod_dispatch_vertices="+std::to_string(capture.skinModVertices.load(std::memory_order_relaxed))+
+     " submitted_input_sets="+std::to_string(capture.skinUsageSets.load(std::memory_order_relaxed))+
+     " submitted_distinct_vertices="+std::to_string(capture.skinUsedVertices.load(std::memory_order_relaxed))+
+     " usage_omitted="+std::to_string(capture.skinUsageOmitted.load(std::memory_order_relaxed))+
+     " usage_capture="+(capture.inspectShaders?"full":"off"));
    }else if(capture.tintHooks){std::string line=capture.tintOn.load(std::memory_order_relaxed)?"开启":"关闭";const bool textured=!capture.paimonTextureMod.empty();
     if(textured){const int upload=capture.textureUpload.load(std::memory_order_relaxed);line+=upload==1?"，贴图已排入队列":upload<0?"，贴图准备失败":"，等待贴图上传";}
     for(size_t i=0;i<2;i++)line+=(textured?(i==0?"，槽 0":"，槽 1"):(i==0?"，绿":"，紫"))+std::string("：换绑 ")+std::to_string(capture.tintDraws[i].load(std::memory_order_relaxed))+"，保持原样 "+std::to_string(capture.tintMisses[i].load(std::memory_order_relaxed));

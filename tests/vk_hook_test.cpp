@@ -3732,6 +3732,17 @@ static void renderKeyTrial(){
   return key.name=="KeyLook"&&key.file==1&&key.current==1;
  })==1);
 }
+static void skinWorkTrial(){
+ auto mesh=std::make_shared<ms::VulkanSkinPayload>();
+ mesh->vertices=6;mesh->indexBytes=2;mesh->indices={0,0,1,0,2,0,3,0,4,0,5,0};
+ SkinUses body,shadow;
+ body[{1,20}]={mesh,{{0,3}}};shadow[{1,20}]={mesh,{{1,3}}};
+ mergeSkinUses(body,shadow);
+ assert(body.size()==1&&consumedSkinVertices(body)==3);
+ shadow.clear();shadow[{2,20}]={mesh,{{3,6}}};
+ mergeSkinUses(body,shadow);
+ assert(body.size()==2&&consumedSkinVertices(body)==6);
+}
 static void skinDescriptorRangesTrial(){
  using namespace ms::vkcap;
  auto& tracker=T();tracker.hotReload=true;tracker.skinnedModel=true;
@@ -3996,6 +4007,7 @@ int main(){
  gpuLifetimeTrial();
  earlySkinTrial();
  renderKeyTrial();
+ skinWorkTrial();
  skinDescriptorRangesTrial();
  startupTextureBudgetTrial();
  animationFrameTrial();

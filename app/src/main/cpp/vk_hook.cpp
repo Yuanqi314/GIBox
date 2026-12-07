@@ -423,6 +423,39 @@ struct SkinSource {
  uint64_t preparedCatalog=0;
  std::vector<unsigned> preparedProfiles{};
 };
+struct SkinUse {
+ std::shared_ptr<const ms::VulkanSkinPayload> mesh;
+ std::set<std::pair<uint32_t,uint32_t>> ranges;
+};
+using SkinUses=std::map<std::pair<uint64_t,uint64_t>,SkinUse>; // source dispatch, packed mesh version
+void mergeSkinUses(SkinUses& destination,const SkinUses& source){
+ for(const auto& [identity,use]:source){
+  if(destination.size()>=128&&!destination.count(identity)){T().skinUsageOmitted.fetch_add(1,std::memory_order_relaxed);continue;}
+  auto& combined=destination[identity];combined.mesh=use.mesh;
+  for(const auto& range:use.ranges){
+   if(combined.ranges.size()>=128&&!combined.ranges.count(range)){T().skinUsageOmitted.fetch_add(1,std::memory_order_relaxed);continue;}
+   combined.ranges.insert(range);
+  }
+ }
+}
+uint64_t consumedSkinVertices(const SkinUses& uses){
+ uint64_t count=0;
+ for(const auto& [identity,use]:uses){
+  (void)identity;
+  const auto& mesh=*use.mesh;
+  std::vector<bool> used(mesh.vertices);
+  uint64_t covered=0;
+  for(const auto& [first,end]:use.ranges){
+   for(uint64_t i=std::max<uint64_t>(covered,first);i<end;i++){
+    const auto* index=mesh.indices.data()+i*mesh.indexBytes;
+    const auto vertex=mesh.indexBytes==2?uint32_t(index[0])|(uint32_t(index[1])<<8):ms::u32(index);
+    if(vertex<mesh.vertices&&!used[vertex]){used[vertex]=true;++count;}
+   }
+   covered=std::max<uint64_t>(covered,end);
+  }
+ }
+ return count;
+}
 struct TintCmd {
  VkCommandPool pool{};
  VkCommandBufferLevel level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -442,6 +475,7 @@ struct TintCmd {
  std::set<VkBuffer> skinProduced{};
  std::map<std::pair<VkBuffer,uint64_t>,uint64_t> sharedProduced{};
  std::map<VkBuffer,SkinSource> skinSources{};
+ SkinUses skinUses{};
  std::set<uint64_t> skinCatalogs{};
  std::set<VkBuffer> gpuBuffers{};
  std::set<VkDescriptorSet> gpuSets{};
@@ -1300,6 +1334,7 @@ struct TintDevice {
  std::shared_ptr<const ms::vkcap::Profiles> shapeSelection;
  bool shapeMatchingActive=false,bufferMatchingActive=false;
  std::vector<unsigned> textureCandidates;
+ SkinUses submittedSkinUses;
  CommandPins cachedPins;
  uint64_t cachedPinsRevision=0;
  mutable uint64_t measuredGeometryRevision=0,geometryBytes=0;
@@ -3377,6 +3412,7 @@ void submittedCommand(VkQueue queue,VkCommandBuffer command){
   }
   for(const auto& b:it->second.second.sharedProduced){auto o=dev.skin.sharedOutput.find(b.first);
    if(o!=dev.skin.sharedOutput.end()&&o->second.revision==b.second)o->second.queued=true;}
+  if(!it->second.second.skinUses.empty()){mergeSkinUses(dev.submittedSkinUses,it->second.second.skinUses);}
  });
 }
 
@@ -4490,6 +4526,7 @@ void trackExecutedResources(VkCommandBuffer command,uint32_t n,const VkCommandBu
    const auto& from=child->second.second;
    for(const auto& [buffer,source]:from.skinSources){to.skinSources.insert_or_assign(buffer,source);}
    for(const auto& job:from.sharedProduced){to.sharedProduced.insert_or_assign(job.first,job.second);}
+   if(!from.skinUses.empty()){mergeSkinUses(to.skinUses,from.skinUses);}
    for(auto value:from.skinCatalogs){to.pinCatalog(value);}
    for(auto value:from.gpuSets){to.pin(value);}
    for(auto value:from.gpuBuffers){to.pinBuffer(value);}
@@ -4752,6 +4789,7 @@ void issueSkin(VkCommandBuffer cmd,TintCmd& cstate,VkDescriptorSet set,VkDescrip
  memory.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;memory.dstAccessMask=VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
  barrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,0,0,nullptr,1,&memory,0,nullptr);
  T().skinDispatches.fetch_add(1,std::memory_order_relaxed);
+ T().skinModVertices.fetch_add(vertices,std::memory_order_relaxed);
 }
 bool skinFits(const SharedSkin& skin,const SkinSource& source,unsigned profile){
  if(skin.mesh->requiredBones>source.bones){
@@ -5656,11 +5694,13 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
  }
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
  if(!T().routesReady.load(std::memory_order_acquire)||(result!=VK_SUCCESS&&result!=VK_SUBOPTIMAL_KHR))return result;
+ SkinUses submitted;
  tintObserve([&](auto& state){
   const auto q=state.queues.find(queue);if(q==state.queues.end())return;
   auto& device=state.devices.at(q->second.first);
   if(!device.upload.queued||device.upload.usedFamily!=q->second.second||(T().hotReload&&device.catalogVersion!=T().registryVersion))return;
   T().perf.present();
+  submitted.swap(device.submittedSkinUses);
   ++device.renderFrame;
   const bool prepared=pre.device==q->second.first&&pre.version==T().registryVersion;
   const auto seconds=prepared?pre.seconds:std::chrono::duration<double>(std::chrono::steady_clock::now()-device.logicEpoch).count();
@@ -5775,6 +5815,10 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
   if(report){device.nextLogicStatus=seconds+0.25;T().publishLogicStatus(std::move(status));}
   if(!skinAnimations.empty()){selectSkinFrames(&device,true);}
  });
+ if(!submitted.empty()){
+  T().skinUsageSets.fetch_add(submitted.size(),std::memory_order_relaxed);
+  T().skinUsedVertices.fetch_add(consumedSkinVertices(submitted),std::memory_order_relaxed);
+ }
  return result;
 }
 struct PreparedSkinJob {
@@ -5829,6 +5873,7 @@ void recordSharedSkin(VkCommandBuffer cmd,TintCmd& state,TintDevice& d,const Pre
  }
  output.revision=revision;output.used=d.upload.clock;output.nativeOutput=job.reuseNative;output.drawn=false;
  state.sharedProduced[job.output]=revision;
+ T().skinPackedVertices.fetch_add(sharedSkins[job.profile].mesh->vertices,std::memory_order_relaxed);
  if(job.reuseNative){T().nativeSkinReused.fetch_add(1,std::memory_order_relaxed);return;}
  issueSkin(cmd,state,job.set,job.count,output.buffer,sharedSkins[job.profile].mesh->vertices);
 }
@@ -5906,6 +5951,7 @@ void sharedSkinDispatch(VkDevice device,VkCommandBuffer cmd,TintCmd& state,TintD
   }
  }
  T().skinOutputCaptures.fetch_add(1,std::memory_order_relaxed);
+ T().skinOriginalVertices.fetch_add(n,std::memory_order_relaxed);
  if(T().hotReload&&d.skinVersion!=T().skinVersion){
   original();T().updated(command,gpuHandle(v[3].buffer),v[3].offset,v[3].range,nullptr);return;
  }
@@ -10288,7 +10334,36 @@ struct TintDraw {
  size_t preDraws=0;
  std::optional<size_t> originalAfter;
  RegexDraw callerShader;
+ std::pair<uint64_t,uint64_t> skinUse{};
+ std::shared_ptr<const ms::VulkanSkinPayload> packedMesh{};
 };
+void notePackedSkinUse(VkCommandBuffer command,const TintDraw& plan){
+ if(!plan.packedMesh||!(plan.bindings&1))return;
+ const auto& mesh=*plan.packedMesh;
+ const auto total=mesh.indices.size()/mesh.indexBytes;
+ tintObserve([&](auto& state){
+  const auto found=state.commands.find(command);
+  if(found==state.commands.end())return;
+  auto& uses=found->second.second.skinUses;
+  if(uses.size()>=128&&!uses.count(plan.skinUse)){T().skinUsageOmitted.fetch_add(1,std::memory_order_relaxed);return;}
+  const auto add=[&](uint32_t first,uint32_t count){
+   if(!count||first>total||count>total-first||count>UINT32_MAX-first)return;
+   auto& use=uses[plan.skinUse];use.mesh=plan.packedMesh;
+   const auto range=std::make_pair(first,first+count);
+   if(use.ranges.size()>=128&&!use.ranges.count(range)){T().skinUsageOmitted.fetch_add(1,std::memory_order_relaxed);return;}
+   use.ranges.insert(range);
+  };
+  if(plan.draws.empty()){add(plan.slot.start,plan.slot.count);return;}
+  for(const auto& pass:plan.draws){
+   if(pass.dispatch||!pass.instances.packedGeometry()||
+      std::any_of(pass.vertices.begin(),pass.vertices.end(),[](const auto& bind){return bind.slot==0;}))continue;
+   if(pass.layerCall){
+    if(!pass.layerCall->indexed||pass.layerCall->baseVertex)continue;
+    add(pass.layerCall->first,pass.layerCall->count);
+   }else{add(pass.range.start,pass.range.count);}
+  }
+ });
+}
 std::optional<ms::vkcap::RenderDraw> packedTexFxRange(const migoto::IssuedDraw& issued,
                                                     ms::Submesh row,const ms::vkcap::RenderDraw& caller){
  const bool instanced=issued.kind=="drawindexedinstanced";
@@ -10529,6 +10604,10 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    if(drawnPose&&plan.bindings){
     if(drawnPose->drawn){T().sharedPoseDraws.fetch_add(1,std::memory_order_relaxed);}
     drawnPose->drawn=true;
+    if(T().inspectShaders){
+     plan.skinUse={drawnPose->revision,skinKey(shared.profile)};
+     plan.packedMesh=sharedSkins[shared.profile].mesh;
+    }
    }
    publish();
   };
@@ -11222,6 +11301,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
     }
    }
    if(shared){T().noteSkinTime(shared.profile,ms::vkcap::SkinPhase::FirstDraw);T().sharedDraws.fetch_add(1,std::memory_order_relaxed);T().profileDraws[shared.profile].fetch_add(1,std::memory_order_relaxed);
+    if(plan.packedMesh){notePackedSkinUse(command,plan);}
     if(plan.textures&2)T().lightMapDraws.fetch_add(1,std::memory_order_relaxed);
     if(plan.textures&4)T().normalMapDraws.fetch_add(1,std::memory_order_relaxed);}
    else T().tintDraws[part].fetch_add(1,std::memory_order_relaxed);
