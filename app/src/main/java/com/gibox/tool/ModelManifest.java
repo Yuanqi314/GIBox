@@ -156,7 +156,10 @@ public final class ModelManifest {
     private static void readKeys(ModelManifest r, List<Object> keys) {
         for (Object x : keys) {
             Map<String, Object> e = Json.obj(x, "logic.keys"); Key k = new Key();
-            k.file = (int) Json.integer(e.get("file"), "logic.keys.file", 0, 63); k.section = Json.str(e.get("section"), "logic.keys.section", 256); k.type = Json.str(e.get("type"), "logic.keys.type", 16);
+            Object file = e.get("file");
+            k.file = (int) Json.integer(file instanceof Integer ? ((Integer) file).doubleValue() : file, "logic.keys.file", 0, 63);
+            k.section = Json.str(e.get("section"), "logic.keys.section", 256);
+            k.type = Json.str(e.get("type"), "logic.keys.type", 16);
             Json.check(k.type.equals("cycle") || k.type.equals("toggle") || k.type.equals("activate") || k.type.equals("hold"), "logic.keys.type"); k.back = Json.bool(e.get("back"), "logic.keys.back", false);
             if (e.get("bind") != null) for (Object b : Json.arr(e.get("bind"), "logic.keys.bind", 0, 8)) k.binds.add(Json.str(b, "logic.keys.bind", 128));
             if (e.get("presets") != null) for (Object x2 : Json.arr(e.get("presets"), "logic.keys.presets", 0, 64)) {
