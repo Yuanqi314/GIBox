@@ -55,11 +55,13 @@ internal fun KeyPanel(state: AppState, mod: Importer.Mod, manifest: ModelManifes
     val states by remember(state, mod.name) {
         derivedStateOf(structuralEqualityPolicy()) { state.status.keys[mod.name] }
     }
-    fun keyState(index: Int, key: ModelManifest.Key) = states?.getOrNull(index)?.takeIf { it.section == key.section }
+    fun keyState(index: Int, key: ModelManifest.Key) =
+        states?.firstOrNull { it.file == key.file && it.section.equals(key.section, ignoreCase = true) }
+            ?: states?.getOrNull(index)?.takeIf { it.file < 0 && it.section == key.section }
     val rows = remember(keys) { keyRows(keys) }
     Group(title = "按键切换") {
         ActionRow(when {
-            states == null -> "游戏里显示模型时生效"
+            states == null -> "等待游戏读取 MOD 按键"
             else -> "按 MOD 自带规则切换"
         })
         rows.forEach { row ->
@@ -80,7 +82,7 @@ internal fun KeyPanel(state: AppState, mod: Importer.Mod, manifest: ModelManifes
                         "hold" -> {
                             val press by rememberUpdatedState<(Boolean) -> Unit> { state.holdKey(mod, key, it) }
                             ActionRow(keyName(key), keyLine(key, if (snapshot?.active == true) "已按住" else "按住"),
-                                modifier = Modifier.pointerInput(mod.name, key.section) {
+                                modifier = Modifier.pointerInput(mod.name, key.file, key.section) {
                                     detectTapGestures(onPress = {
                                         press(true)
                                         try { tryAwaitRelease() } finally { press(false) }

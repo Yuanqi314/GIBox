@@ -483,11 +483,12 @@ struct FramePreset {
 };
 struct KeySection {
  struct Physical {std::vector<KeyChord> chords;double since=0;bool matched=false,pressed=false;};
- std::string name,ns,type;
+ std::string name,ns,type,path;
  std::vector<std::string> keys,backs;
  std::vector<Preset> presets;
  Physical forward,back;
  int current=-1;bool wrap=true,smart=true;int delay=0,releaseDelay=0;
+ std::string section()const{return ns.empty()?name:name.substr(0,3)+name.substr(ns.size()+5);}
 };
 
 struct RunState:Context {
@@ -796,6 +797,27 @@ public:
  struct CallerReplay {size_t count=0;bool skip=false;};
  std::string observe(const std::string& name,const DrawInfo& info,bool post,CallerReplay* replay=nullptr);
  void keyDown(const std::string& section){queue(section,Input::Down);}
+ enum class KeyInput {Press,Back,Select,HoldDown,HoldUp};
+ bool appKey(const KeySection& key,KeyInput in,int index=-1){
+  switch(in){
+   case KeyInput::Back:if(key.backs.empty()||key.type!="cycle")return false;keyBack(key.name);break;
+   case KeyInput::Select:{
+    if(key.type!="cycle"||index<0||size_t(index)>=key.presets.size())return false;
+    const auto& first=key.presets.front();
+    const auto sameTargets=[](const auto& a,const auto& b){
+     return a.size()==b.size()&&std::equal(a.begin(),a.end(),b.begin(),[](const auto& x,const auto& y){return x.first==y.first;});
+    };
+    if(first.vars.empty()&&first.params.empty())return false;
+    if(std::any_of(key.presets.begin(),key.presets.end(),[&](const auto& preset){
+        return preset.conditional||preset.run||!sameTargets(first.vars,preset.vars)||!sameTargets(first.params,preset.params);
+       }))return false;
+    keySelect(key.name,index);break;}
+   case KeyInput::HoldDown:if(key.type!="hold")return false;keyDown(key.name);break;
+   case KeyInput::HoldUp:if(key.type!="hold")return false;keyUp(key.name);break;
+   case KeyInput::Press:if(key.type=="hold")return false;keyDown(key.name);keyUp(key.name);break;
+  }
+  return true;
+ }
  void keyUp(const std::string& section){queue(section,Input::Up);}
  void keyBack(const std::string& section){queue(section,Input::Back);}
  void keySelect(const std::string& section,int index){queue(section,Input::Select,index);}
@@ -2415,7 +2437,7 @@ inline void Engine::parsePreset(const Section& s,FramePreset& preset){
 }
 
 inline void Engine::parseKey(const Section& s){
- KeySection k;k.name=s.name;k.ns=s.ns;std::map<std::string,std::string> first;std::vector<std::pair<std::string,std::string>> vars;
+ KeySection k;k.name=s.name;k.ns=s.ns;k.path=s.path;std::map<std::string,std::string> first;std::vector<std::pair<std::string,std::string>> vars;
  for(auto& l:s.lines){if(!l.hasEquals)continue;std::string key=lower(l.key);
   if(key=="key")k.keys.push_back(l.val);else if(key=="back")k.backs.push_back(l.val);
   else{int i;char c;bool var=!key.empty()&&key[0]=='$',param=iniParam(key,i,c);

@@ -661,6 +661,7 @@ struct TextureProgram {
   };
   std::string mainNs;
   std::vector<migoto::IniFile> files;
+  std::vector<std::string> appKeyFiles;
   std::shared_ptr<const PublicIni> publicIni;
   std::set<std::string> publicOverrides;
   std::set<uint32_t> hashes;
@@ -5536,6 +5537,32 @@ std::shared_ptr<const PublicIni> presentPublicProgram(const ms::vkcap::Profiles&
  return {};
 }
 PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
+auto keyInput(const ms::vkcap::SkinKey& key){
+ using Input=migoto::Engine::KeyInput;
+ return key.back?Input::Back:key.select>=0?Input::Select:key.hold==1?Input::HoldDown:key.hold==2?Input::HoldUp:Input::Press;
+}
+void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& original,const std::string& mod,
+                       const std::vector<ms::vkcap::SkinKey>& events,ms::vkcap::ModelLogicStatus* report){
+ const auto fileOf=[&](const std::string& path){
+  return std::find(original.appKeyFiles.begin(),original.appKeyFiles.end(),path);
+ };
+ for(const auto& event:events){
+  if(event.mod!=mod||event.file>=original.appKeyFiles.size())continue;
+  const auto it=std::find_if(engine.keys.begin(),engine.keys.end(),[&](const auto& key){
+   return key.path==original.appKeyFiles[event.file]&&migoto::lower(key.section())==migoto::lower(event.section);
+  });
+  if(it!=engine.keys.end()){engine.appKey(*it,keyInput(event),event.select);}
+ }
+ if(!report)return;
+ const auto states=engine.keyStates();
+ for(size_t i=0;i<states.size();++i){
+  const auto& key=engine.keys[i];
+  const auto file=fileOf(key.path);
+  if(file==original.appKeyFiles.end())continue;
+  const auto& state=states[i];
+  report->keys.push_back({key.section(),state.current,state.active,state.matches,size_t(file-original.appKeyFiles.begin())});
+ }
+}
 ::VkResult logicOnQueuePresent(VkQueue queue,const VkPresentInfoKHR* info){
  auto pre=runPresentPre(queue,info);
  if(pre.error!=VK_SUCCESS){ms::uiInput().clearCapture();return pre.error;}
@@ -5579,11 +5606,17 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
   const auto physical=ms::uiInput().frame(device.uiInputSeen);
   const auto shared=publicLogic(device,presentPublicProgram(*render,*active));
   if(shared&&(!prepared||!pre.ran(*shared))){physical.pointer.apply(*shared,0,0);shared->beginFrame(seconds);}
+  auto keys=T().takeSkinKeys();
+  const bool report=seconds>=device.nextLogicStatus||!keys.empty();
+  std::map<std::string,ms::vkcap::ModelLogicStatus> status;
   std::map<uint64_t,unsigned> textureKeys;
   for(auto profile:*render){
    const auto key=textureKey(profile);textureKeys.emplace(key,profile);
    const auto& program=texturePrograms[profile];
-   const auto running=device.textureLogic.find({key,true});
+   auto running=device.textureLogic.find({key,true});
+   if(program.original&&!program.original->appKeyFiles.empty()&&running==device.textureLogic.end()){
+    running=device.textureLogic.try_emplace({key,true}).first;
+   }
    if(program.original&&running!=device.textureLogic.end()){syncTextureLogic(device,running->second,program,profile,true);}
   }
   for(auto it=device.textureLogic.begin();it!=device.textureLogic.end();){
@@ -5594,7 +5627,21 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
    auto& logic=it->second;
    if(!prepared||!pre.ran(logic.engine)){physical.pointer.apply(logic.engine,0,0);}
    physical.dispatch(logic.engine);
+   const auto& program=texturePrograms[profile->second];
+   const auto& name=T().renderMods[profile->second];
+   const bool handlesKeys=it->first.second&&program.original&&!program.original->appKeyFiles.empty()&&
+    std::none_of(active->begin(),active->end(),[&](unsigned index){return sharedSkins[index].logic&&T().skinMods[index]==name;});
+   if(handlesKeys){deliverRenderKeys(logic.engine,*program.original,name,keys,nullptr);}
    logic.engine.frame(seconds,prepared&&pre.ran(logic.engine));
+   if(handlesKeys&&report){
+    auto& state=status[name];
+    deliverRenderKeys(logic.engine,*program.original,name,{},&state);
+    for(const auto& [var,allowed]:program.vars){
+     const auto* found=logic.engine.privateGlobal(var,program.original->mainNs);
+     if(found&&std::abs(found->value)<=1000000&&std::floor(found->value)==found->value&&
+        std::find(allowed.begin(),allowed.end(),int(found->value))!=allowed.end()){state.variables.emplace(var,int(found->value));}
+    }
+   }
    if(logic.engine.persistDirty){
     auto values=logic.engine.persistent();
     if(!values.empty()){T().rememberLogic(texturePrograms[profile->second].persistFile,{"",std::move(values)},true);}
@@ -5602,9 +5649,6 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
    }
    ++it;
   }
-  auto keys=T().takeSkinKeys();
-  const bool report=seconds>=device.nextLogicStatus||!keys.empty();
-  std::map<std::string,ms::vkcap::ModelLogicStatus> status;
   std::set<const ms::LogicSpec*> advanced;
   for(unsigned profile:*active){
    const auto& skin=sharedSkins[profile];
@@ -5626,9 +5670,7 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
     if(key.mod!=name)continue;
     for(const auto& spec:skin.logic->keys){
      if(spec.file!=key.file||spec.section!=key.section)continue;
-     using Input=ms::LogicDriver::KeyInput;
-     const auto input=key.back?Input::Back:key.select>=0?Input::Select:key.hold==1?Input::HoldDown:key.hold==2?Input::HoldUp:Input::Press;
-     logic.driver.input(spec,input,key.select);
+     logic.driver.input(spec,keyInput(key),key.select);
      break;
     }
    }
@@ -5638,7 +5680,11 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
    logic.skinPasses.clear();
    if(report){
     auto& model=status[name];
-    for(const auto& key:logic.driver.keyStates()){model.keys.push_back({key.name,key.current,key.active,key.matches});}
+    const auto states=logic.driver.keyStates();
+    for(size_t i=0;i<states.size();++i){
+     const auto& key=states[i];
+     model.keys.push_back({key.name,key.current,key.active,key.matches,skin.logic->keys[i].file});
+    }
     for(const auto& [var,allowed]:skin.variants.vars){
      const auto value=logic.driver.value(var);
      if(value&&std::abs(*value)<=1000000&&std::floor(*value)==*value&&
@@ -11965,6 +12011,7 @@ struct TextureImport {
      original.files.push_back({std::move(path),std::move(contents)});
     }
    }
+   for(const auto& source:original.files){original.appKeyFiles.push_back(source.path);}
    std::set<std::string> needed,available;
    std::map<std::string,const IniLibraries*> componentPaths;
    for(const auto& pack:libraries){available.insert(pack.namespaces.begin(),pack.namespaces.end());}
@@ -12029,6 +12076,10 @@ struct TextureImport {
     skipped.push_back("缺少公共库符号 "+symbol+"，请在「第三方公共库」中安装提供它的组件");
    }
    migoto::Engine verifier;verifier.load(original.files,true);
+   const auto declaredKeys=verifier.ini.withPrefix("Key");
+   if(std::none_of(declaredKeys.begin(),declaredKeys.end(),[&](const auto* key){
+    return std::find(original.appKeyFiles.begin(),original.appKeyFiles.end(),key->path)!=original.appKeyFiles.end();
+   })){original.appKeyFiles.clear();}
    const auto indexDescriptions=[&](const auto& source,auto& target){
     for(const auto& [anchor,rules]:source){
      if(std::any_of(rules.begin(),rules.end(),[&](const auto& rule){

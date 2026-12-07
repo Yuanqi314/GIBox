@@ -146,20 +146,26 @@ public final class ModelManifest {
                     }
                 }
             }
-            if (logic instanceof Map && ((Map<?, ?>) logic).get("keys") != null) for (Object x : Json.arr(((Map<?, ?>) logic).get("keys"), "logic.keys", 0, 256)) {
-                Map<String, Object> e = Json.obj(x, "logic.keys"); Key k = new Key();
-                k.file = (int) Json.integer(e.get("file"), "logic.keys.file", 0, 63); k.section = Json.str(e.get("section"), "logic.keys.section", 256); k.type = Json.str(e.get("type"), "logic.keys.type", 16);
-                Json.check(k.type.equals("cycle") || k.type.equals("toggle") || k.type.equals("activate") || k.type.equals("hold"), "logic.keys.type"); k.back = Json.bool(e.get("back"), "logic.keys.back", false);
-                if (e.get("bind") != null) for (Object b : Json.arr(e.get("bind"), "logic.keys.bind", 0, 8)) k.binds.add(Json.str(b, "logic.keys.bind", 128));
-                if (e.get("presets") != null) for (Object x2 : Json.arr(e.get("presets"), "logic.keys.presets", 0, 64)) {
-                    Map<String, Object> po = Json.obj(x2, "logic.keys.presets"); Preset p = new Preset(); p.special = Json.bool(po.get("special"), "logic.keys.presets.special", false);
-                    for (Map.Entry<String, Object> pv : Json.obj(po.get("values"), "logic.keys.presets.values").entrySet()) { Json.check(pv.getKey().startsWith("$") && pv.getKey().length() <= 64, "logic.keys.presets.values"); p.values.put(pv.getKey(), Json.str(pv.getValue(), "logic.keys.presets.values", 32)); }
-                    k.presets.add(p);
-                }
-                r.keys.add(k);
+            if (logic instanceof Map && ((Map<?, ?>) logic).get("keys") != null) {
+                readKeys(r, Json.arr(((Map<?, ?>) logic).get("keys"), "logic.keys", 0, 256));
             }
         } catch (Exception e) { r.keys.clear(); }
         return r;
+    }
+
+    private static void readKeys(ModelManifest r, List<Object> keys) {
+        for (Object x : keys) {
+            Map<String, Object> e = Json.obj(x, "logic.keys"); Key k = new Key();
+            k.file = (int) Json.integer(e.get("file"), "logic.keys.file", 0, 63); k.section = Json.str(e.get("section"), "logic.keys.section", 256); k.type = Json.str(e.get("type"), "logic.keys.type", 16);
+            Json.check(k.type.equals("cycle") || k.type.equals("toggle") || k.type.equals("activate") || k.type.equals("hold"), "logic.keys.type"); k.back = Json.bool(e.get("back"), "logic.keys.back", false);
+            if (e.get("bind") != null) for (Object b : Json.arr(e.get("bind"), "logic.keys.bind", 0, 8)) k.binds.add(Json.str(b, "logic.keys.bind", 128));
+            if (e.get("presets") != null) for (Object x2 : Json.arr(e.get("presets"), "logic.keys.presets", 0, 64)) {
+                Map<String, Object> po = Json.obj(x2, "logic.keys.presets"); Preset p = new Preset(); p.special = Json.bool(po.get("special"), "logic.keys.presets.special", false);
+                for (Map.Entry<String, Object> pv : Json.obj(po.get("values"), "logic.keys.presets.values").entrySet()) { Json.check(pv.getKey().startsWith("$") && pv.getKey().length() <= 64, "logic.keys.presets.values"); p.values.put(pv.getKey(), Json.str(pv.getValue(), "logic.keys.presets.values", 32)); }
+                k.presets.add(p);
+            }
+            r.keys.add(k);
+        }
     }
 
     /** texture.json (format "gibox-texture-mod"): name, generation, character, variants, source. */
@@ -180,6 +186,22 @@ public final class ModelManifest {
         }
         Object s = m.get("source");
         if (s != null) { Map<String, Object> so = Json.obj(s, "source"); if (so.get("path") instanceof String) r.sourcePath = (String) so.get("path"); if (so.get("signature") instanceof String) r.sourceSignature = (String) so.get("signature"); }
+        if ("source.ini".equals(m.get("gpuIni"))) {
+            try {
+                List<String> texts = new ArrayList<>();
+                int count = m.get("gpuIncludes") == null ? 1 : 1 + Json.arr(m.get("gpuIncludes"), "gpuIncludes", 0, 31).size();
+                long remaining = 2L << 20;
+                for (int i = 0; i < count; ++i) {
+                    File file = new File(dir, i == 0 ? "source.ini" : "source-" + i + ".ini");
+                    long length = java.nio.file.Files.size(file.toPath());
+                    Json.check(length <= remaining, "INI 辅助文件过大");
+                    remaining -= length;
+                    texts.add(ModConfig.source(file));
+                }
+                readKeys(r, ModelConverter.logicKeys(texts));
+                r.mainKeyFile = 0;
+            } catch (Exception ignored) { r.keys.clear(); }
+        }
         return r;
     }
 

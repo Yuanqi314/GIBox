@@ -180,16 +180,17 @@ public final class Control {
      *  smart cycle resyncs), whether an activate / toggle / hold key is on (active) and whether its values are in effect (matches). */
     public static final class KeyState {
         public String section = "";
+        public int file = -1;
         public int current = -1;
         public boolean active, matches;
 
         @Override public boolean equals(Object other) {
             if (!(other instanceof KeyState)) return false;
             KeyState key = (KeyState) other;
-            return current == key.current && active == key.active && matches == key.matches && section.equals(key.section);
+            return file == key.file && current == key.current && active == key.active && matches == key.matches && section.equals(key.section);
         }
 
-        @Override public int hashCode() { return java.util.Objects.hash(section, current, active, matches); }
+        @Override public int hashCode() { return java.util.Objects.hash(file, section, current, active, matches); }
     }
     public static Status status(String pkg) {
         Status st = new Status();
@@ -202,7 +203,7 @@ public final class Control {
             JSONObject keys = j.optJSONObject("keys");
             if (keys != null) for (java.util.Iterator<String> it = keys.keys(); it.hasNext(); ) {
                 String model = it.next(); JSONArray list = keys.optJSONArray(model); if (list == null) continue; List<KeyState> out = new ArrayList<>();
-                for (int i = 0; i < list.length(); i++) { JSONObject x = list.optJSONObject(i); KeyState k = new KeyState(); if (x != null) { k.section = x.optString("section", ""); k.current = x.optInt("current", -1); k.active = x.optBoolean("active", false); k.matches = x.optBoolean("matches", false); } out.add(k); }
+                for (int i = 0; i < list.length(); i++) { JSONObject x = list.optJSONObject(i); KeyState k = new KeyState(); if (x != null) { k.file = x.optInt("file", -1); k.section = x.optString("section", ""); k.current = x.optInt("current", -1); k.active = x.optBoolean("active", false); k.matches = x.optBoolean("matches", false); } out.add(k); }
                 st.keys.put(model, out);
             }
             JSONObject live = j.optJSONObject("liveVariables");

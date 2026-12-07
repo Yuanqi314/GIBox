@@ -3714,6 +3714,24 @@ static void earlySkinTrial(){
  assert(native==4&&modDispatches==1&&tracker.skinDispatches==extra+1&&!dev.skin.sharedOutput.at({output,91}).nativeOutput);
  std::cout<<"Vulkan pre-dispatch skinning: PASS (GIMI hashes, verified reuse, distinct-input fallback, identity invalidation, incremental catalog)\n";
 }
+static void renderKeyTrial(){
+ using namespace ms::vkcap;
+ TextureProgram::Original asset;
+ asset.appKeyFiles={"","nested.ini"};
+ const std::string settings="[Constants]\nglobal $x=0\nglobal $y=3\n[KeyLook]\nkey=P\ntype=cycle\n$x=0,1\n$y=3,5\n";
+ migoto::Engine engine;
+ engine.load({{"",settings},{"nested.ini","namespace = Other\n"+settings}},true);
+ engine.start();
+ deliverRenderKeys(engine,asset,"Geometry",{{"Geometry","KeyLook",1,1},{"Other","KeyLook",0,1}},nullptr);
+ engine.frame(1);
+ assert(engine.global("$x","")->value==0&&engine.global("$x","Other")->value==1);
+ assert(engine.global("$y","Other")->value==5);
+ ModelLogicStatus status;
+ deliverRenderKeys(engine,asset,"Geometry",{},&status);
+ assert(status.keys.size()==2&&std::count_if(status.keys.begin(),status.keys.end(),[](const auto& key){
+  return key.name=="KeyLook"&&key.file==1&&key.current==1;
+ })==1);
+}
 static void skinDescriptorRangesTrial(){
  using namespace ms::vkcap;
  auto& tracker=T();tracker.hotReload=true;tracker.skinnedModel=true;
@@ -3950,6 +3968,7 @@ int main(){
  partialTextureTrial();
  gpuLifetimeTrial();
  earlySkinTrial();
+ renderKeyTrial();
  skinDescriptorRangesTrial();
  startupTextureBudgetTrial();
  animationFrameTrial();

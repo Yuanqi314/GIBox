@@ -358,31 +358,18 @@ public:
  // back: the key's back event (a cycle's previous preset), for a key the converter lists with back =.
  // One App input for a [Key] of the model (control.json "keys"): a press (down and up; a hold's down or up alone), the
  // previous preset of a cycle with back =, or a cycle's preset by index (the App's direct choice, as PC tools offer).
- enum class KeyInput {Press,Back,Select,HoldDown,HoldUp};
+ using KeyInput=migoto::Engine::KeyInput;
  migoto::KeySection* keyOf(const LogicSpec::Key& k){if(k.file>=spec.files.size())return nullptr;std::string full=k.section;
   const auto& ns=spec.files[k.file].ns;
   if(!ns.empty()){migoto::namespacedSection(k.section,ns,full);}
   full=migoto::lower(full);
   for(auto& key:engine.keys){if(migoto::lower(key.name)==full)return key.type==k.type?&key:nullptr;}
   return nullptr;}
- bool input(const LogicSpec::Key& k,KeyInput in,int index=-1){auto* key=keyOf(k);if(!key)return false;
-  switch(in){
-   case KeyInput::Back:if(!k.back||key->type!="cycle")return false;engine.keyBack(key->name);break;
-   case KeyInput::Select:{
-    if(key->type!="cycle"||index<0||size_t(index)>=key->presets.size())return false;
-    const auto& first=key->presets.front();
-    const auto sameTargets=[](const auto& a,const auto& b){
-     return a.size()==b.size()&&std::equal(a.begin(),a.end(),b.begin(),[](const auto& x,const auto& y){return x.first==y.first;});
-    };
-    if(first.vars.empty()&&first.params.empty())return false;
-    if(std::any_of(key->presets.begin(),key->presets.end(),[&](const auto& preset){
-        return preset.conditional||preset.run||!sameTargets(first.vars,preset.vars)||!sameTargets(first.params,preset.params);
-       }))return false;
-    engine.keySelect(key->name,index);break;}
-   case KeyInput::HoldDown:if(key->type!="hold")return false;engine.keyDown(key->name);break;
-   case KeyInput::HoldUp:if(key->type!="hold")return false;engine.keyUp(key->name);break;
-   case KeyInput::Press:if(key->type=="hold")return false;engine.keyDown(key->name);engine.keyUp(key->name);break;}
-  stats.keys++;return true;}
+ bool input(const LogicSpec::Key& k,KeyInput in,int index=-1){
+  const auto* key=keyOf(k);
+  if(!key||(in==KeyInput::Back&&!k.back)||!engine.appKey(*key,in,index))return false;
+  stats.keys++;return true;
+ }
  bool press(const LogicSpec::Key& k,bool back=false){return input(k,back?KeyInput::Back:KeyInput::Press);}
  // The state of each of the model's keys (spec order), for the App: see migoto::Engine::keyStates.
  std::vector<migoto::Engine::KeyState> keyStates(){std::vector<migoto::Engine::KeyState> out;auto all=engine.keyStates();

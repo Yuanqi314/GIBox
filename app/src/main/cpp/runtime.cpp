@@ -1010,8 +1010,7 @@ struct Runtime::Impl {
   }
   }
   for(const auto& m:models)if(std::find(ctl.selected.begin(),ctl.selected.end(),m.name)!=ctl.selected.end()){
-   auto v=ctl.variables.find(m.name);
-   if(!drawn(m.replaceWhen,pick(m.variants,v==ctl.variables.end()?Assignment{}:v->second)))continue;
+   if(!modelSwitchOn(m))continue;
    if(capture.hasSkin(m.name)){
     if(!capture.enabled)return "Vulkan 入口不可用，见运行日志";
     if(capture.textureUpload.load(std::memory_order_relaxed)<0)return "Vulkan 资源准备失败，见运行日志";
@@ -1023,7 +1022,14 @@ struct Runtime::Impl {
   return {};
  }
  // A selected model left out only because its own switch (replaceWhen) is off.
- bool switchedOff(){for(auto& n:ctl.selected)for(auto& m:models)if(m.name==n){auto v=ctl.variables.find(m.name);if(!drawn(m.replaceWhen,pick(m.variants,v==ctl.variables.end()?std::map<std::string,int>{}:v->second)))return true;}return false;}
+ bool modelSwitchOn(const ModelInfo& model)const{
+  if(model.replaceWhen.vars.empty())return true;
+  const auto selected=ctl.variables.find(model.name);
+  Assignment values=selected==ctl.variables.end()?Assignment{}:selected->second;
+  vkcap::tracker().effectiveSkinVariables(model.name,values);
+  return drawn(model.replaceWhen,pick(model.variants,values));
+ }
+ bool switchedOff(){for(const auto& n:ctl.selected)for(const auto& m:models)if(m.name==n&&!modelSwitchOn(m))return true;return false;}
  Ptr avatarRoot(Ptr renderer){Owned tmp;Ptr root=0;
   try{Ptr ba=bonesGet(renderer);pin(tmp,ba);auto bones=pointers(ba,512);Ptr t=bones.empty()?0:bones[0];
    for(unsigned i=0;i<24&&alive(t);i++){auto n=meshName(name(t));if(n.compare(0,7,"avatar_")==0){root=t;break;}if(n.compare(0,11,"npc_avatar_")==0)root=t;t=e.get(abi::getParent,t);}
@@ -1242,8 +1248,7 @@ struct Runtime::Impl {
   if(ch.entity&&capture.allSkins&&capture.enabled&&capture.routesReady.load(std::memory_order_acquire)){
    for(const auto& m:models){
     if(m.id!=ch.config||!capture.hasSkin(m.name)||std::find(ctl.selected.begin(),ctl.selected.end(),m.name)==ctl.selected.end())continue;
-    const auto vars=ctl.variables.find(m.name);
-    if(drawn(m.replaceWhen,pick(m.variants,vars==ctl.variables.end()?Assignment{}:vars->second))&&outfitMatchesWorld(m)){
+    if(modelSwitchOn(m)&&outfitMatchesWorld(m)){
      mine=true;
      break;
     }
@@ -1292,7 +1297,7 @@ struct Runtime::Impl {
   std::string ks,vars;
   auto keysOf=[&](const auto& name,const auto& keys){
    std::string one;
-   for(const auto& k:keys)one+=std::string(one.empty()?"":",")+"{\"section\":"+quote(k.name)+",\"current\":"+std::to_string(k.current)+",\"active\":"+(k.active?"true":"false")+",\"matches\":"+(k.matches?"true":"false")+"}";
+   for(const auto& k:keys)one+=std::string(one.empty()?"":",")+"{\"file\":"+std::to_string(k.file)+",\"section\":"+quote(k.name)+",\"current\":"+std::to_string(k.current)+",\"active\":"+(k.active?"true":"false")+",\"matches\":"+(k.matches?"true":"false")+"}";
    ks+=std::string(ks.empty()?"":",")+quote(name)+":["+one+"]";
   };
   for(const auto& [name,model]:logic){
@@ -1361,7 +1366,7 @@ struct Runtime::Impl {
   for(const auto& [mod,input]:ctl.keys){
    auto& seen=keySeen[mod];
    if(std::none_of(input.begin(),input.end(),[&](const auto& key){return key.seq>seen;}))continue;
-   if(!capture.hasSkin(mod))continue;
+   if(!capture.hasSkin(mod)&&!capture.ownsRenderMod(mod))continue;
    const bool active=ctl.enabled&&std::find(ctl.selected.begin(),ctl.selected.end(),mod)!=ctl.selected.end();
    for(const auto& key:input){
     if(key.seq<=seen)continue;

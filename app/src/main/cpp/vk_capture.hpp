@@ -295,7 +295,7 @@ SkinChoiceEdits skinChoiceEditsOf(const Json& doc){
 }
 struct LogicPersist {std::string main;std::map<std::string,float> values;std::map<std::string,uint64_t> appEdits{};};
 struct SkinKey {std::string mod,section;size_t file=0;int select=-1,hold=0;bool back=false;};
-struct LogicKeyState {std::string name;int current=-1;bool active=false,matches=false;};
+struct LogicKeyState {std::string name;int current=-1;bool active=false,matches=false;size_t file=0;};
 struct ModelLogicStatus {std::vector<LogicKeyState> keys;std::map<std::string,int> variables;};
 inline constexpr uint32_t paimonBodyHash=0x5b4cdc9cu;
 // A narrow test route. Do not allow a partial match (instances, index format, range or base vertex).
@@ -1158,6 +1158,12 @@ public:
  }
  std::map<std::string,ModelLogicStatus> logicStatus(){
   std::lock_guard<std::mutex> lock(m);return modelLogicStatus;
+ }
+ void effectiveSkinVariables(const std::string& mod,std::map<std::string,int>& variables){
+  std::lock_guard<std::mutex> lock(m);
+  if(auto status=modelLogicStatus.find(mod);status!=modelLogicStatus.end()){
+   for(const auto& [name,value]:status->second.variables){variables.insert_or_assign(name,value);}
+  }
  }
  std::optional<std::map<std::string,float>> savedLogic(const std::string& file,const std::string& main,bool pendingOnly=false){
   const auto value=logicState(file,main,pendingOnly);
