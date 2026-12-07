@@ -499,6 +499,7 @@ struct Runtime::Impl {
              <<",\"generation\":"<<item.resource.generation<<",\"offset\":"<<item.resource.offset<<",\"size\":";
        if(item.resource.size==UINT64_MAX){report<<"null";}else{report<<item.resource.size;}
        report<<",\"hash\":"<<quote(item.hash?hex8(*item.hash):"");
+       if(item.writer){report<<",\"writeSerial\":"<<item.writer;}
        if(item.slot.kind==vkcap::ResourceKind::Constant){
         report<<",\"words\":";
         if(item.words.empty()){report<<"null";}
@@ -574,6 +575,7 @@ struct Runtime::Impl {
      "，已匹配原版蒙皮 "+std::to_string(capture.originalSkinJobs.load(std::memory_order_relaxed))+
      "，Dispatch 前识别 "+std::to_string(capture.earlySkinMatches.load(std::memory_order_relaxed))+
      "，单次原版蒙皮复用 "+std::to_string(capture.nativeSkinReused.load(std::memory_order_relaxed))+
+     "，已生成姿态的后续换绑 "+std::to_string(capture.sharedPoseDraws.load(std::memory_order_relaxed))+
      "，MOD 蒙皮 "+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed))+"，换绑 "+std::to_string(capture.sharedDraws.load(std::memory_order_relaxed))+
      "，光照贴图换绑 "+std::to_string(capture.lightMapDraws.load(std::memory_order_relaxed))+"，法线贴图换绑 "+std::to_string(capture.normalMapDraws.load(std::memory_order_relaxed))+
      "，保持原样 "+std::to_string(capture.sharedMisses.load(std::memory_order_relaxed))+models);

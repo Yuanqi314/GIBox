@@ -2367,14 +2367,14 @@ drawindexedinstanced = auto
                                                 {bones,0,64ull*seen.bones},{output,0,40ull*seen.vertices}}};
  skin.storage=fake<VkDescriptorSetLayout>(906);skin.uniform=fake<VkDescriptorSetLayout>(907);skin.pool=fake<VkDescriptorPool>(908);
  auto& gpu=skin.profiles[1];gpu.count=fake<VkDescriptorSet>(902);
- skin.sharedRemaps[{output,bones,1}]=fake<VkDescriptorSet>(909);
+ skin.sharedRemaps[{output,bones,1,0,64ull*seen.bones,0}]=fake<VkDescriptorSet>(909);
  upCmdPipelineBarrier=+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){};
  static unsigned dispatches=0;
  upCmdDispatch=+[](VkCommandBuffer,uint32_t x,uint32_t y,uint32_t z){assert(x==1&&y==1&&z==1);++dispatches;};
  tintCmdBindDescriptorSets=+[](VkCommandBuffer,VkPipelineBindPoint,VkPipelineLayout,uint32_t,uint32_t,const VkDescriptorSet*,uint32_t,const uint32_t*){};
  profile.mesh->vertices=30;
  sharedSkinDispatch(d,c,state,dev,job,{},(seen.vertices+63)/64,[]{});
- assert(dispatches==1&&skin.sharedOutput.at({output,1}).revision==skin.seenOutputs.at(output).revision);
+ assert(dispatches==1&&skin.sharedOutput.at({output,1}).revision==state.skinSources.at(output).revision);
  T().iniSkinRules[ms::vkcap::paimonBodyHash]={{1,0,0,26226}};
  upCmdBindVertexBuffers=+[](VkCommandBuffer,uint32_t,uint32_t n,const VkBuffer* buffers,const VkDeviceSize*){
   assert(n==3);call.push_back(reinterpret_cast<uintptr_t>(buffers[0]));};
@@ -3705,7 +3705,7 @@ static void earlySkinTrial(){
  dev.skin.sharedOutput.at({output,91}).buffer={fake<VkBuffer>(9033),{},40,40};
  dev.skin.pool=fake<VkDescriptorPool>(9034);dev.skin.storage=fake<VkDescriptorSetLayout>(9035);dev.skin.uniform=fake<VkDescriptorSetLayout>(9036);
  dev.skin.profiles[0].count=fake<VkDescriptorSet>(9037);
- dev.skin.sharedRemaps[{output,palette,91}]=fake<VkDescriptorSet>(9038);
+ dev.skin.sharedRemaps[{output,palette,91,0,64,0}]=fake<VkDescriptorSet>(9038);
  static unsigned modDispatches=0;
  upCmdDispatch=+[](VkCommandBuffer,uint32_t x,uint32_t y,uint32_t z){assert(x==1&&y==1&&z==1);++modDispatches;};
  upCmdPipelineBarrier=+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){};
@@ -3713,6 +3713,46 @@ static void earlySkinTrial(){
  sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,[&]{assert(modDispatches==0);++native;});
  assert(native==4&&modDispatches==1&&tracker.skinDispatches==extra+1&&!dev.skin.sharedOutput.at({output,91}).nativeOutput);
  std::cout<<"Vulkan pre-dispatch skinning: PASS (GIMI hashes, verified reuse, distinct-input fallback, identity invalidation, incremental catalog)\n";
+}
+static void skinDescriptorRangesTrial(){
+ using namespace ms::vkcap;
+ auto& tracker=T();tracker.hotReload=true;tracker.skinnedModel=true;
+ const auto command=uintptr_t(9400),secondary=uintptr_t(9401);
+ const auto storage=uint32_t(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+ std::array<uint8_t,128> position{};position[0]=9;position[64]=17;
+ const std::array<uint32_t,3> count{71,1,66};
+ auto create=[&](uint64_t buffer,uint32_t flags,size_t size,const void* bytes=nullptr){
+  tracker.created(buffer,size,flags);tracker.bound(buffer,buffer+40,0);
+  if(bytes)tracker.mapped(buffer+40,0,size,bytes);
+ };
+ create(9402,storage,128,position.data());create(9403,storage,96);
+ create(9404,storage,256);create(9405,storage|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,40);
+ create(9406,VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,sizeof(count),count.data());
+ const auto layout=std::array<VkDescriptorBufferInfo,4>{{
+  {fake<VkBuffer>(9402),64,40},{fake<VkBuffer>(9403),64,32},
+  {fake<VkBuffer>(9404),128,64},{fake<VkBuffer>(9405),0,40}
+ }};
+ VkDescriptorBufferInfo uniform{fake<VkBuffer>(9406),4,4};
+ assert(validateSkinDescriptors(secondary,layout,uniform,1));
+ assert(!validateSkinDescriptors(secondary,layout,{uniform.buffer,0,4},1));
+ auto invalid=layout;invalid[2].offset=224;
+ assert(!validateSkinDescriptors(secondary,invalid,uniform,1));
+ const auto first=tracker.skinInput(secondary,9402,40,true);
+ const auto second=tracker.skinInput(secondary,9402,40,true,64);
+ assert(first.generation==second.generation&&first.offset!=second.offset&&first.hash!=second.hash);
+ assert(tracker.equalMappedBuffer(secondary,9402,position.data()+64,40,64));
+ assert(!tracker.equalMappedBuffer(secondary,9402,position.data()+64,40));
+ tracker.updated(secondary,9405,0,40,nullptr);
+ const auto pose=tracker.skinProducer(secondary,9405,0,40);
+ assert(pose.revision&&pose.generation);
+ tracker.executeCommands(command,secondary);
+ assert(tracker.skinProducer(command,9405,0,40)==pose);
+ tracker.submitted(command);
+ assert(tracker.skinProducer(0,9405,0,40)==pose);
+ tracker.updated(command,9405,0,4,nullptr);
+ assert(!(tracker.skinProducer(command,9405,0,40)==pose));
+ tracker.beginCommands(command);tracker.beginCommands(secondary);
+ for(uint64_t i=9402;i<=9406;i++){tracker.unmapped(i+40);tracker.destroyed(i);}
 }
 static void startupTextureBudgetTrial(){
  auto& tracker=T();
@@ -3910,6 +3950,7 @@ int main(){
  partialTextureTrial();
  gpuLifetimeTrial();
  earlySkinTrial();
+ skinDescriptorRangesTrial();
  startupTextureBudgetTrial();
  animationFrameTrial();
 #endif
