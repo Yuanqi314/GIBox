@@ -4799,6 +4799,26 @@ bool skinFits(const SharedSkin& skin,const SkinSource& source,unsigned profile){
  if(skin.generic()||(skin.originalVertices==source.vertices&&skin.bones==source.bones))return true;
  T().noteSkinMiss(ms::vkcap::SkinMiss::SkinOutput);return false;
 }
+bool skinOriginLive(VkBuffer output,const SkinSource& source){
+ if(!source.vertices)return false;
+ if(!T().hotReload)return true;
+ const auto& view=source.outputIdentity;
+ const auto binding=T().skinBufferView(gpuHandle(output),view.offset,view.bytes,VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+ return binding&&binding->generation==view.generation;
+}
+void learnSkinAssociation(SkinDevice& skin,const SkinSource& source,unsigned profile){
+ if(T().hotReload&&(!source.restIdentity.generation||!source.blendIdentity.generation))return;
+ const auto key=std::make_pair(source.rest,source.weights);
+ if(T().hotReload){
+  const auto inputs=SkinInputPair{source.restIdentity,source.blendIdentity};
+  const auto previous=skin.sourceVersions.find(key);
+  if(skin.earlySources.erase(key)||(previous!=skin.sourceVersions.end()&&previous->second!=inputs)){
+   skin.sourceProfiles.erase(key);
+  }
+  skin.sourceVersions.insert_or_assign(key,inputs);
+ }
+ if(skin.sourceProfiles[key].insert(profile).second){T().skinMatches.fetch_add(1,std::memory_order_relaxed);}
+}
 const ms::Assignment& skinAssignment(SharedGpuSkin& gpu,const SharedSkin& skin,unsigned profile){
  const auto choices=std::atomic_load(&T().skinChoices);
  if(!choices)return skin.variants.defaults;
@@ -10683,23 +10703,14 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     if(frameSource){miss(SkinMiss::Graphics);return;}
     plan.newVertex[0]=plan.newVertex[2]=buffers.input[Rest].buffer;
    }else{
-    if(!frameSource||!frameSource->vertices){miss(SkinMiss::SkinOutput);return;}
+    if(!frameSource||!skinOriginLive(state.vertex[0],*frameSource)){miss(SkinMiss::SkinOutput);return;}
     source=frameSource;
+    if(!skinFits(profile,*source,shared.profile))return;
+    learnSkinAssociation(s,*source,shared.profile);
+    T().noteSkinTime(shared.profile,SkinPhase::Association);
     if(!validPose(state.vertex[0],*source)){
      miss(SkinMiss::PoseOrder);return;
     }
-    if(!skinFits(profile,*source,shared.profile))return;
-    const auto sourceKey=std::make_pair(source->rest,source->weights);
-    if(!T().hotReload||(source->restIdentity.generation&&source->blendIdentity.generation)){
-     if(T().hotReload){
-      if(s.earlySources.erase(sourceKey)){s.sourceProfiles.erase(sourceKey);}
-      s.sourceVersions[sourceKey]={source->restIdentity,source->blendIdentity};
-     }
-     if(s.sourceProfiles[sourceKey].insert(shared.profile).second){
-      T().skinMatches.fetch_add(1,std::memory_order_relaxed);
-     }
-    }
-    T().noteSkinTime(shared.profile,SkinPhase::Association);
     if(!T().skinActive(shared.profile))return;
     const auto current=pose(state.vertex[0],shared.profile,source->revision);
     poseReady=current!=s.sharedOutput.end();
