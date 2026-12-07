@@ -213,6 +213,25 @@ public class ImporterTest {
   ok(new File(modelsB,"Clash (2)/model.json").isFile()&&!new File(modelsB,"Clash").exists(),"the renamed mod's model follows it");
   File[] lib=shared.listFiles(f->!f.getName().startsWith("."));ok(lib!=null&&lib.length==4,"four shared entries: "+Arrays.toString(lib));
   Importer.deleteModel("Clash (2)",modelsB);ok(!new File(modelsB,"Clash (2)").exists(),"another game's model deleted");
+  {
+   File current=new File(base,"digest-shared"),previous=new File(base,"digest-legacy");
+   Files.createDirectories(new File(current,"SameSize/deep").toPath());
+   Files.createDirectories(new File(previous,"SameSize/deep").toPath());
+   Files.createDirectories(new File(current,"Unreadable/hidden").toPath());
+   GimiPatternsTest.put(new File(current,"SameSize"),"deep/asset.buf",new byte[]{1,2});
+   GimiPatternsTest.put(new File(previous,"SameSize"),"deep/asset.buf",new byte[]{2,1});
+   GimiPatternsTest.put(new File(current,"Unreadable"),"hidden/asset.buf",new byte[]{3});
+   File unreadable=new File(previous,"Unreadable/hidden/asset.buf");
+   unreadable.getParentFile().mkdirs();
+   Files.createSymbolicLink(unreadable.toPath(),unreadable.toPath().resolveSibling("missing"));
+   StringBuilder digestLog=new StringBuilder();
+   Importer.mergeMods(current,previous,new File(base,"digest-models"),digestLog);
+   ok(Arrays.equals(new byte[]{2,1},Files.readAllBytes(new File(current,"SameSize (2)/deep/asset.buf").toPath())),
+       "same name, paths and sizes with different bytes must keep both copies");
+   ok(Files.isSymbolicLink(new File(current,"Unreadable (2)/hidden/asset.buf").toPath())
+       && new File(current,"Unreadable/hidden/asset.buf").isFile()
+       && digestLog.toString().contains("无法核对内容"),"an entry that cannot be read keeps both packages");
+  }
   {File source=new File(base,"loading-source");source.mkdirs();
    GimiPatternsTest.put(source,"LSMod.ini","[Constants]\nglobal $skip_ui = 1\n[ResourceLS.0]\nfilename = bg.dds\n[ResourceLS.1]\nfilename = bg2.dds\n");
    GimiPatternsTest.put(source,"DarkModeFix.ini","[ShaderRegexLoadingScreenDarkMode]\nshader_model = ps_5_0\n");GimiPatternsTest.put(source,"bg.dds",new byte[128]);GimiPatternsTest.put(source,"bg2.dds",new byte[128]);

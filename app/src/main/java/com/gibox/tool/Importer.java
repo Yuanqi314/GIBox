@@ -306,14 +306,24 @@ public final class Importer {
         for (File d : entries) {
             File dest = new File(modsRoot, d.getName());
             if (!dest.exists()) { Files.move(d.toPath(), dest.toPath()); log.append("迁移：").append(d.getName()).append('\n'); continue; }
-            if (dest.isDirectory() && ModLibrary.contentKey(d).equals(ModLibrary.contentKey(dest))) { ModelConverter.remove(d); log.append("重复，保留一份：").append(d.getName()).append('\n'); continue; }
+            boolean duplicate = false, verified = true;
+            if (dest.isDirectory()) {
+                try {
+                    duplicate = ModLibrary.contentKey(d).equals(ModLibrary.contentKey(dest));
+                } catch (java.io.IOException | SecurityException | UnsupportedOperationException ex) {
+                    verified = false;
+                    log.append("无法核对内容，保留两份：").append(d.getName()).append("（").append(ex.getMessage()).append("）\n");
+                }
+            }
+            if (duplicate) { ModelConverter.remove(d); log.append("重复，保留一份：").append(d.getName()).append('\n'); continue; }
             Map<String, String> o = ModLibrary.overrides(d); String model = ModLibrary.modelName(o.containsKey("name") ? o.get("name") : d.getName());
             String free = freeName(modsRoot, modelsRoot, d.getName());
             dest = new File(modsRoot, free); Files.move(d.toPath(), dest.toPath());
             if (o.containsKey("name")) ModLibrary.setOverride(dest, "name", free);
             File oldModel = new File(modelsRoot, model), newModel = new File(modelsRoot, free);
             if (oldModel.isDirectory() && !newModel.exists()) Files.move(oldModel.toPath(), newModel.toPath());
-            renamed.add(new Renamed(model, free)); log.append("同名但内容不同，改名：").append(d.getName()).append(" → ").append(free).append('\n');
+            renamed.add(new Renamed(model, free));
+            log.append(verified ? "同名但内容不同，改名：" : "无法判重，改名：").append(d.getName()).append(" → ").append(free).append('\n');
         }
         File[] left = legacy.listFiles(); if (left == null || left.length == 0) legacy.delete();
         return renamed;
