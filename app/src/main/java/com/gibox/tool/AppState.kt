@@ -989,12 +989,12 @@ class AppState private constructor(private val context: Context) {
                 val options = ModelConverter.Options().mapping(mapping).variants(variants).replace(true)
                 options.indexedVulkan = true
                 val out = ModelConverter.convert(File(src), File(bones), dest, id, options, decoder, log)
-                Pair(out, out.flatMap { shared.publish(it) })
+                Pair(out, shared.publish(out))
             }
         }) { (out, failures) ->
             AppLog.info(game, "converter", "manual-convert-done $out")
             refresh()
-            prompt = Prompt("转换结束", (out.map { it.toString() } + failures).joinToString("\n"))
+            prompt = Prompt("转换结束", (listOf(out.toString()) + failures).joinToString("\n"))
         }
     }
 
