@@ -50,11 +50,9 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
     val manifest = modelDetails?.manifest
     val keys = manifest?.keys.orEmpty()
     val modEnabled = mod?.converted == true && state.selected(name)
-    val useUnity = remember(pkg, revision) { state.useUnityModels() }
-    val logicCore = remember(revision) { state.experiment("logicCore") }
     val steps = remember(revision) { state.experiment("keySteps") }
-    val showKeyPanel = modEnabled && (!useUnity || logicCore) && keys.isNotEmpty()
-    if (active && modEnabled && (showKeyPanel || !useUnity && modelDetails?.variants != null)) LaunchedEffect(pkg, name) {
+    val showKeyPanel = modEnabled && keys.isNotEmpty()
+    if (active && modEnabled && (showKeyPanel || modelDetails?.variants != null)) LaunchedEffect(pkg, name) {
         while (isActive) {
             state.acceptStatus(pkg, withContext(Dispatchers.IO) { Control.status(pkg) })
             delay(500)
@@ -97,7 +95,7 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
             }
         }
         val variants = modelDetails?.variants
-        if (variants != null && (useUnity || manifest?.driven != true)) {
+        if (variants != null && manifest?.driven != true) {
             val choices = state.variantChoices(variants, name)
             val keyVariables = if (showKeyPanel && state.status.keys.containsKey(name)) {
                 keys.filter { it.file == manifest?.mainKeyFile }.flatMap { key -> key.presets.flatMap { it.values.keys } }.toSet()

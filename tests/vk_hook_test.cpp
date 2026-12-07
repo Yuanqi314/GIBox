@@ -3431,8 +3431,7 @@ static void registryReloadTrial(){
  }
  ms::vkhook::stageVulkanRegistry(shared,selected,{});
  assert(!tracker.ownsRenderMod("Texture69"));
- const auto restore=[](const auto&){return true;};
- assert(!ms::vkhook::publishVulkanRegistry(true,false,selected,{},"cover",restore).empty());
+ assert(!ms::vkhook::publishVulkanRegistry(true,selected,{},"cover").empty());
  assert(tracker.ownsRenderMod("Texture69")&&std::atomic_load(&tracker.activeRenderMods)->count(69));
  assert(tracker.drawStats().size()==91&&tracker.takeIndexUploads().second.count(69));
  std::vector<ms::vkcap::IndexIdentity> identities;
@@ -3453,25 +3452,23 @@ static void registryReloadTrial(){
  const auto unchanged=sharedImages.front().file;
  write(selected.back(),"second-version");
  ms::vkhook::stageVulkanRegistry(shared,selected,{});
- assert(ms::vkhook::publishVulkanRegistry(true,false,selected,{},"original",[](const auto&){return false;}).empty());
- assert(tracker.registryVersion==version&&sharedImages.back().file->generation=="first");
  const auto pending=std::atomic_load(&stagedCatalog);
  assert(pending&&pending->replaceTextures.count(69));
  tracker.textureUpload=1;
- assert(ms::vkhook::publishVulkanRegistry(true,false,selected,{},"original",restore).empty());
+ assert(ms::vkhook::publishVulkanRegistry(true,selected,{},"original").empty());
  pending->gpuPrepared=true;
- assert(!ms::vkhook::publishVulkanRegistry(true,false,selected,{},"original",restore).empty());
+ assert(!ms::vkhook::publishVulkanRegistry(true,selected,{},"original").empty());
  tracker.textureUpload=0;
  assert(tracker.registryVersion==version+1&&sharedImages.front().file==unchanged&&sharedImages.back().file->generation=="second-version");
  std::filesystem::remove_all(shared+"/models/"+selected.back());
  ms::vkhook::stageVulkanRegistry(shared,selected,{});
- assert(!ms::vkhook::publishVulkanRegistry(true,false,selected,{},"original",restore).empty());
+ assert(!ms::vkhook::publishVulkanRegistry(true,selected,{},"original").empty());
  assert(!tracker.ownsRenderMod("Texture69")&&tracker.ownsRenderMod("Texture68"));
  ms::vkhook::stageVulkanRegistry(shared,{},{});
- ms::vkhook::publishVulkanRegistry(false,false,{},{}, "original",restore);
+ ms::vkhook::publishVulkanRegistry(false,{},{}, "original");
  assert(std::atomic_load(&tracker.activeRenderMods)->empty()&&sharedImages.empty());
  std::filesystem::remove_all(shared);
- std::cout<<"Vulkan live registry: PASS (preexisting uploads, more than 64 rules and mods, refusable handoff, reconvert and delete)\n";
+ std::cout<<"Vulkan live registry: PASS (preexisting uploads, more than 64 rules and mods, GPU preparation, reconvert and delete)\n";
 }
 static void partialTextureTrial(){
  using namespace ms;
@@ -3509,12 +3506,9 @@ static void partialTextureTrial(){
   {"file":"images/0.rgba","width":2,"height":2}],"vulkan":{"matchVulkan":"tex1.3:12345678,ps:23456789","vertexCount":6,"aspect":2}})json");
  const std::vector<std::string> selected{name,"Profile","Loading"};
  vkhook::stageVulkanRegistry(shared,selected,{});
- unsigned restored=0;
- const auto notes=vkhook::publishVulkanRegistry(true,false,selected,{},"original",[&](const auto& owners){
-  restored+=unsigned(owners.size());return owners==selected;
- });
+ const auto notes=vkhook::publishVulkanRegistry(true,selected,{},"original");
  auto contains=[&](const auto& token){return std::any_of(notes.begin(),notes.end(),[&](const auto& row){return row.find(token)!=row.npos;});};
- assert(restored==3&&T().ownsRenderMod(name)&&T().ownsRenderMod("Profile")&&T().ownsRenderMod("Loading"));
+ assert(T().ownsRenderMod(name)&&T().ownsRenderMod("Profile")&&T().ownsRenderMod("Loading"));
  assert(contains("A broken binding：转换包缺少贴图 missing")&&contains("Face diffuse：PC 贴图对应的部件缺少原始 IB")&&
         contains("Unknown PC texture")&&contains("namecard"));
  assert(texturePrograms.size()==3&&texturePrograms[0].rules.size()==2&&texturePrograms[1].rules.size()==1&&sharedImages.size()==6);
@@ -3534,7 +3528,7 @@ static void partialTextureTrial(){
  const auto invalid=readSkinImages({sharedImages[0]},{VK_FORMAT_ASTC_6x6_SRGB_BLOCK})[0].first;
  assert(invalid&&invalid->storage==TextureStorage::Rgba8&&invalid->pixels==fallback->pixels);
  vkhook::stageVulkanRegistry(shared,{},{});
- vkhook::publishVulkanRegistry(false,false,{},{}, "original",[](const auto&){return true;});
+ vkhook::publishVulkanRegistry(false,{},{}, "original");
  write(dir+"/texture.json",R"json({"format":"gibox-texture-mod","version":2,"name":"Mixed","generation":"g4","character":{"id":1},
   "gpuIni":"source.ini","gpuIncludes":[{"file":"source-1.ini","path":"helper.ini"}],"variants":{},
   "textures":[{"resource":"resource\\paintlib\\color","file":"textures/0.rgba","width":2,"height":2}],
@@ -3544,7 +3538,7 @@ static void partialTextureTrial(){
  write(dir+"/source-1.ini","namespace = PaintLib\n[CommandListApply]\nResourceCopy = copy ResourceColor\n"
                            "this = ref ResourceCopy\n[ResourceColor]\nfilename = Pigment.dds\n[ResourceCopy]\n");
  vkhook::stageVulkanRegistry(shared,{name},{});
- assert(!vkhook::publishVulkanRegistry(true,false,{name},{}, "original",[](const auto&){return true;}).empty());
+ assert(!vkhook::publishVulkanRegistry(true,{name},{}, "original").empty());
  assert(texturePrograms.size()==1&&texturePrograms[0].rules.empty()&&texturePrograms[0].original&&
         texturePrograms[0].original->overrides.size()==1&&texturePrograms[0].original->overrides[0].textureHash==0x12345678u&&T().ownsRenderMod(name));
  const auto& original=*texturePrograms[0].original;
@@ -3562,7 +3556,7 @@ static void partialTextureTrial(){
   "textures":[{"slot":"this","resource":"resourcecolor","role":"diffuse"}]}]}})json");
  write(dir+"/source.ini","[TextureOverrideFace]\nhash = 98765432\nthis = ResourceColor\n[ResourceColor]\nfilename = Face.dds\n");
  vkhook::stageVulkanRegistry(shared,{name},{});
- auto directNotes=vkhook::publishVulkanRegistry(true,false,{name},{}, "original",[](const auto&){return true;});
+ auto directNotes=vkhook::publishVulkanRegistry(true,{name},{}, "original");
  assert(texturePrograms[0].rules.empty()&&texturePrograms[0].original&&texturePrograms[0].original->hashes.count(0x98765432u)&&
         texturePrograms[0].original->staticTextures.at(0x98765432u)==0&&
         std::none_of(directNotes.begin(),directNotes.end(),[](const auto& note){return note.find("IB")!=note.npos;}));
@@ -3576,7 +3570,7 @@ static void partialTextureTrial(){
                          "[ResourceGeometry]\nfilename = Scene.ib\nformat = DXGI_FORMAT_R16_UINT\n");
  write(dir+"/texture.json",geometry);
  vkhook::stageVulkanRegistry(shared,{name},{});
- assert(!vkhook::publishVulkanRegistry(true,false,{name},{}, "original",[](const auto&){return true;}).empty());
+ assert(!vkhook::publishVulkanRegistry(true,{name},{}, "original").empty());
  assert(texturePrograms.size()==1&&T().ownsRenderMod(name)&&sharedImages.empty());
  const auto& asset=*texturePrograms[0].original->buffers.at("resourcegeometry");
  assert(asset.range(1,2)==std::make_optional(IniGeometry::Range{1,7})&&!asset.range(1,3));
@@ -3586,7 +3580,7 @@ static void partialTextureTrial(){
  assert(large.range(128,256)==std::make_optional(IniGeometry::Range{0,9})&&
         large.range(257,128)==std::make_optional(IniGeometry::Range{0,20}));
  vkhook::stageVulkanRegistry(shared,{},{});
- vkhook::publishVulkanRegistry(false,false,{},{}, "original",[](const auto&){return true;});
+ vkhook::publishVulkanRegistry(false,{},{}, "original");
  std::filesystem::remove_all(shared);
  std::cout<<"Vulkan mixed texture packs: PASS (verified IB spans without an Android texture hash, independent rules, isolated UI roles and ownership)\n";
 }

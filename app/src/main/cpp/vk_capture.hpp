@@ -1668,7 +1668,6 @@ void preparePaimonTextures(const std::string& modelDir,bool skin=false);
 void configureVulkanProbes(std::vector<uint32_t> probes);
 std::string missingPublicLibraries(const std::string& shared,const std::string& converted);
 void stageVulkanRegistry(const std::string& shared,const std::vector<std::string>& selected,const std::vector<std::string>& compatibility);
-std::vector<std::string> publishVulkanRegistry(bool enabled,bool unity,const std::vector<std::string>& selected,
-                                             const std::vector<std::string>& compatibility,const std::string& fit,
-                                             const std::function<bool(const std::vector<std::string>&)>& restoreUnity);
+std::vector<std::string> publishVulkanRegistry(bool enabled,const std::vector<std::string>& selected,
+                                             const std::vector<std::string>& compatibility,const std::string& fit);
 }

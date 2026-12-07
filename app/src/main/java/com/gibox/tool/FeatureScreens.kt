@@ -121,17 +121,15 @@ internal fun AccessibilityScreen(state: AppState, target: String?) {
         ClientRow(state, showIcon = false)
         val revision = state.revision
         val values = remember(state.game, revision) {
-            listOf(state.hideUid(), state.npcModels(), state.synthesisButton(), state.cameraFade() == "disabled")
+            listOf(state.hideUid(), state.synthesisButton(), state.cameraFade() == "disabled")
         }
         val fit = remember(state.game, revision) { state.loadingFit() }
         Group {
             ToggleRow("隐藏用户UID", values[0], modifier = focusRow("隐藏用户UID", target), change = state::setHideUid)
             Divider()
-            ToggleRow("角色 MOD 同时替换对应 NPC", values[1], modifier = focusRow("角色 MOD 同时替换对应 NPC", target), change = state::setNpcModels)
+            ToggleRow("随身合成台", values[1], "在游戏右上角显示合成台图标", modifier = focusRow("随身合成台", target), change = state::setSynthesisButton)
             Divider()
-            ToggleRow("随身合成台", values[2], "在游戏右上角显示合成台图标", modifier = focusRow("随身合成台", target), change = state::setSynthesisButton)
-            Divider()
-            ToggleRow("取消角色渐隐", values[3], modifier = focusRow("取消角色渐隐", target)) { state.setCameraFade(if (it) "disabled" else "original") }
+            ToggleRow("取消角色渐隐", values[2], modifier = focusRow("取消角色渐隐", target)) { state.setCameraFade(if (it) "disabled" else "original") }
             Divider()
             ChoiceRow("加载图片比例", fit, Control.LOADING_FITS.zip(Control.LOADING_FIT_LABELS),
                 modifier = focusRow("加载图片比例", target), change = state::setLoadingFit)
@@ -176,28 +174,9 @@ internal fun DebugScreen(state: AppState, target: String?) {
     PreferencePage("调试", state::back) {
         ClientRow(state, showIcon = false)
         val revision = state.revision
-        val useUnity = remember(state.game, revision) { state.useUnityModels() }
-        val strategy = remember(state.game, revision) { state.textureMods("strategy", "auto") }
-        val animation = remember(state.game, revision) { state.experimentInt("animationMode").toString() }
-        val logicCore = remember(state.game, revision) { state.experiment("logicCore") }
         val skip3dm = remember(state.game, revision) { state.experiment("skip3dmConversion") }
         val keySteps = remember(state.game, revision) { state.experiment("keySteps") }
         Group {
-            ToggleRow("使用 Unity 替换", useUnity, "关闭时，所有模型仅使用 Vulkan 替换",
-                modifier = focusRow("使用 Unity 替换", target), change = state::setUseUnityModels)
-            Divider()
-            ChoiceRow("替换方式", strategy, listOf("auto" to "自动（默认）", "diagnose" to "只检查，不替换",
-                "direct" to "直接改游戏材质", "clone" to "复制材质再改"),
-                "其他方式用于对比排查，切换前会先还原", modifier = focusRow("替换方式", target)) { state.setTextureMods("strategy", it) }
-            Divider()
-            ChoiceRow("动画播放方式", animation, listOf("0" to "缓存帧网格", "1" to "动态网格", "2" to "暂停（初始帧）"),
-                "切换后自动重建，只影响带动画的 MOD", modifier = focusRow("动画播放方式", target)) { state.setExperiment("animationMode", it.toInt()) }
-            Divider()
-            if (useUnity) {
-                ToggleRow("Unity 逻辑核心驱动", logicCore,
-                    modifier = focusRow("逻辑核心驱动", target)) { state.setExperiment("logicCore", it) }
-                Divider()
-            }
             ToggleRow("不使用 3DMigoto 转换", skip3dm, "开启后使用内置转换器。应用到已有 MOD 需重新转换",
                 modifier = focusRow("不使用 3DMigoto 转换", target)) { state.setExperiment("skip3dmConversion", it) }
             Divider()

@@ -2163,7 +2163,7 @@ UploadPixels readSkinImages(const std::vector<SkinImage>& images,const std::set<
     out[i]={std::make_shared<ms::Texture>(ms::Texture{w,h,std::move(bytes),image.ref.mips,image.ref.color}),image.linear};
     continue;
    }
-   ms::Texture pixels=image.circle?ms::ProfileReader::circleAvatar(w,h,std::move(bytes)):ms::Texture{w,h,std::move(bytes),1,image.ref.color};
+   ms::Texture pixels=image.circle?ms::circleAvatar(w,h,std::move(bytes)):ms::Texture{w,h,std::move(bytes),1,image.ref.color};
    if(image.aspect&&image.fit!=2){
     const unsigned edge=std::max(w,h);
     const unsigned ow=image.aspect>=1?edge:std::max(1l,std::lround(edge*image.aspect));
@@ -13289,16 +13289,14 @@ void stageVulkanRegistry(const std::string& shared,const std::vector<std::string
  (void)shared;(void)selected;(void)compatibility;
 #endif
 }
-std::vector<std::string> publishVulkanRegistry(bool enabled,bool unity,const std::vector<std::string>& selected,
-                                             const std::vector<std::string>& compatibility,const std::string& fit,
-                                             const std::function<bool(const std::vector<std::string>&)>& restoreUnity){
+std::vector<std::string> publishVulkanRegistry(bool enabled,const std::vector<std::string>& selected,
+                                             const std::vector<std::string>& compatibility,const std::string& fit){
 #ifdef GIBOX_VK_TINT
  auto next=std::atomic_load(&stagedCatalog);
  if(!next||next->selected!=selected||next->compatibility!=compatibility)return {};
- const bool gpuReplacement=(!unity&&!next->replaceSkins.empty())||!next->replaceTextures.empty();
+ const bool gpuReplacement=!next->replaceSkins.empty()||!next->replaceTextures.empty();
  if(enabled&&gpuReplacement&&T().textureUpload.load(std::memory_order_relaxed)==1&&
     !next->gpuPrepared.load(std::memory_order_acquire))return {};
- if(!restoreUnity(next->renderMods))return {};
  std::unique_lock<std::shared_mutex> lock(T().registryMutex);
  // The worker may already have staged a newer conversion. Leave that publication for the next tick.
  auto expected=next;
@@ -13329,7 +13327,7 @@ std::vector<std::string> publishVulkanRegistry(bool enabled,bool unity,const std
   }
  }
  ++T().registryVersion;
- T().setSkinReplacement(enabled,!unity,selected);T().setRenderReplacement(enabled,selected,fit);
+ T().setSkinReplacement(enabled,true,selected);T().setRenderReplacement(enabled,selected,fit);
  if(resetAnimation){
   selectSkinFrames(nullptr);
   tintObserve([&](auto& state){
@@ -13341,7 +13339,7 @@ std::vector<std::string> publishVulkanRegistry(bool enabled,bool unity,const std
  }
  return std::move(next->notes);
 #else
- (void)enabled;(void)unity;(void)selected;(void)compatibility;(void)fit;(void)restoreUnity;return {};
+ (void)enabled;(void)selected;(void)compatibility;(void)fit;return {};
 #endif
 }
 void preparePaimonTextures(const std::string& modelDir,bool skin){

@@ -610,7 +610,7 @@ class AppState private constructor(private val context: Context) {
     )
     internal fun variantChoices(variants: Variants, model: String): Map<String, Int> {
         val stored = variants.choices(currentControl, model)
-        val live = if (useUnityModels() || !selected(model)) null else status.liveVariables[model]
+        val live = if (!selected(model)) null else status.liveVariables[model]
         return if (live == null) stored else stored + live
     }
 
@@ -656,32 +656,11 @@ class AppState private constructor(private val context: Context) {
     fun setCameraFade(value: String) = savePreference("保存角色渐隐设置") { pkg -> Control.setCameraFade(pkg, value) }
     fun loadingFit(): String = Control.loadingFit(currentControl)
     fun setLoadingFit(value: String) = savePreference("保存加载图片比例") { pkg -> Control.setLoadingFit(pkg, value) }
-    fun npcModels(): Boolean = currentControl.optBoolean("npcModels", false)
-    fun setNpcModels(on: Boolean) = savePreference("保存") { pkg ->
-        Control.setNpcModels(pkg, on)
-        AppLog.info(pkg, LOGGER, "npc-models $on")
-    }
     /** Material experiments (debug): read back on every recomposition through `revision`. */
     fun experiment(key: String): Boolean = currentControl.optJSONObject("experiments")?.optBoolean(key, false) ?: false
-    fun experimentInt(key: String): Int = currentControl.optJSONObject("experiments")?.optInt(key, 0) ?: 0
     fun setExperiment(key: String, value: Any) = savePreference("保存实验设置") { pkg ->
         Control.setExperiment(pkg, key, value)
         AppLog.info(pkg, LOGGER, "experiment $key = $value")
-    }
-    /** Texture-only mods: strategy and LOD option (control.json "textureMods"), and a run of the test rounds. */
-    fun textureMods(key: String, fallback: String): String = currentControl.optJSONObject("textureMods")?.optString(key, fallback) ?: fallback
-    fun setTextureMods(key: String, value: String) = savePreference("保存纯贴图设置") { pkg ->
-        Control.setTextureMods(pkg, key, value)
-        AppLog.info(pkg, LOGGER, "texture-option $key = $value")
-    }
-    fun textureModsFlag(key: String): Boolean = currentControl.optJSONObject("textureMods")?.optBoolean(key, false) ?: false
-    fun setTextureModsFlag(key: String, value: Boolean) = savePreference("保存纯贴图设置") { pkg ->
-        Control.setTextureMods(pkg, key, value)
-        AppLog.info(pkg, LOGGER, "texture-option $key = $value")
-    }
-    fun useUnityModels(): Boolean = currentControl.optBoolean("useUnityModels", false)
-    fun setUseUnityModels(on: Boolean) = savePreference("保存模型替换后端") { pkg ->
-        Control.setUseUnityModels(pkg, on)
     }
     fun hashMode(): String = Control.hashMode(currentControl)
     fun setHashMode(mode: String) = savePreference("保存 hash 模式") { pkg ->
@@ -1007,7 +986,9 @@ class AppState private constructor(private val context: Context) {
         work("手动转换", "正在转换...", { log ->
             val shared = sharedModels ?: configureShared()
             shared.convert {
-                val out = ModelConverter.convert(File(src), File(bones), dest, id, mapping, variants, decoder, log)
+                val options = ModelConverter.Options().mapping(mapping).variants(variants).replace(true)
+                options.indexedVulkan = true
+                val out = ModelConverter.convert(File(src), File(bones), dest, id, options, decoder, log)
                 Pair(out, out.flatMap { shared.publish(it) })
             }
         }) { (out, failures) ->

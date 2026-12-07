@@ -15,7 +15,7 @@ Texture transformLevel(Texture level,bool flip,bool circle,unsigned width,unsign
   }
  }
  if(circle){
-  auto cropped=ProfileReader::circleAvatar(level.w,level.h,std::move(level.pixels));
+  auto cropped=circleAvatar(level.w,level.h,std::move(level.pixels));
   cropped.color=level.color;
   return cropped;
  }

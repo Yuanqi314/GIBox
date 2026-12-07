@@ -89,26 +89,19 @@ public final class Control {
     public static String loadingFit(String pkg){return loadingFit(load(pkg));}
     static String loadingFit(JSONObject control){String v=control.optString("loadingFit","original");for(String s:LOADING_FITS)if(s.equals(v))return v;return "original";}
     public static synchronized void setLoadingFit(String pkg,String value)throws Exception{boolean valid=false;for(String s:LOADING_FITS)valid|=s.equals(value);if(!valid)throw new IllegalArgumentException("加载图片比例无效");JSONObject j=load(pkg);j.put("loadingFit",value);save(pkg,j);}
-    public static boolean npcModels(String pkg) { return load(pkg).optBoolean("npcModels", false); }
-    public static synchronized void setNpcModels(String pkg, boolean on) throws Exception { JSONObject j=load(pkg); j.put("npcModels", on); save(pkg,j); }
     public static synchronized void setEnabled(String pkg, boolean on) throws Exception { JSONObject j = load(pkg); j.put("enabled", on); save(pkg, j); }
-    public static synchronized void setUseUnityModels(String pkg, boolean on) throws Exception { JSONObject j = load(pkg); j.put("useUnityModels", on); save(pkg, j); }
     /** Log file verbosity, as in XXMI: disabled / warning / info / debug (control.json "logLevel", read by the game too). */
     public static final String[] LOG_LEVELS = {"disabled", "warning", "info", "debug"};
     public static final String[] LOG_LEVEL_LABELS = {"禁用", "警告", "信息", "调试"};
     public static String logLevel(String pkg) { String s = load(pkg).optString("logLevel", "info"); for (String l : LOG_LEVELS) if (l.equals(s)) return s; return "info"; }
     public static int logThreshold(String pkg) { return AppLog.threshold(logLevel(pkg)); }
     public static synchronized void setLogLevel(String pkg, String level) throws Exception { JSONObject j = load(pkg); j.put("logLevel", level); save(pkg, j); }
-    /** Experiments (control.json "experiments"; read by the game): animationMode (0 cached frame meshes, 1 dynamic,
-     *  2 paused) and logicCore (boolean: the mod's own INI logic picks the frame shown), keySteps for the App. The rest
-     *  are retired (below); slotTextures, gameMaterials and glowTrace are no longer read by the game (0.7.92, 0.7.93). */
     public static boolean experiment(String pkg, String key) { JSONObject x = load(pkg).optJSONObject("experiments"); return x != null && x.optBoolean(key, false); }
-    public static int experimentInt(String pkg, String key) { JSONObject x = load(pkg).optJSONObject("experiments"); return x == null ? 0 : x.optInt(key, 0); }
     /** Experiments the App no longer offers: slot textures, the first material re-copy time, neutral vertex colours,
      *  zeroed UV2, unmerged draws (0.7.47); the game's own materials on the model and the material write trace (0.7.93).
      *  A value left in control.json by an earlier version is taken out, so none stays on without a switch to turn it
      *  off; the runtime then keeps their defaults. */
-    static final String[] RETIRED_EXPERIMENTS = {"slotTextures", "firstRefreshMs", "neutralColors", "noUv2", "separateDraws", "gameMaterials", "glowTrace"};
+    static final String[] RETIRED_EXPERIMENTS = {"slotTextures", "firstRefreshMs", "neutralColors", "noUv2", "separateDraws", "gameMaterials", "glowTrace", "animationMode", "logicCore"};
     public static synchronized void retireExperiments(String pkg) throws Exception {
         if (!new File(shared(pkg), "control.json").isFile()) return;
         JSONObject j = load(pkg); JSONObject x = j.optJSONObject("experiments"); if (x == null) return; boolean changed = false;
@@ -119,16 +112,6 @@ public final class Control {
         JSONObject j = load(pkg); JSONObject x = j.optJSONObject("experiments"); if (x == null) x = new JSONObject();
         x.put(key, value); j.put("experiments", x); save(pkg, j);
     }
-    /** Texture-only mods (control.json "textureMods", read by the game): "strategy" auto (default: the game's own instance
-     *  written in place, an asset or shared material copied) / diagnose (match and log, no writes) / direct (the game's
-     *  material gets the texture) / clone (a copy of the material does); "lod" full (only a
-     *  slot confirmed on the full mesh is written) / migrate (a confirmed slot also on a checked lower LOD); "testRequest"
-     *  a counter: each new value runs the test rounds over "testStrategies", "observeMs" each (save, apply, read back,
-     *  observe, restore, verify; a failed restore stops them); "ibHash" true: the index-buffer hash diagnostic (Vulkan,
-     *  read-only), read by the game only when it starts; "capture" true: every character's index buffers against the
-     *  PC database (hash-report.txt, hash-map.json), also read only at the game's start. */
-    public static String textureMods(String pkg, String key, String fallback) { JSONObject x = load(pkg).optJSONObject("textureMods"); return x == null ? fallback : x.optString(key, fallback); }
-    public static boolean textureModsFlag(String pkg, String key) { JSONObject x = load(pkg).optJSONObject("textureMods"); return x != null && x.optBoolean(key, false); }
     /** "hashMode" (1.0.3, read by the game at its start): off / match (each index upload hashed once, as uploaded, against
      *  the mods' rules, like XXMI in normal play) / collect (also every shown mesh, characters, NPCs and monsters, into
      *  hash-map.json and hash-report.txt) / full (every hash form, ib-hashes.txt, per-mesh candidates). Without it, the
@@ -143,9 +126,6 @@ public final class Control {
         if (!(mode.equals("off") || mode.equals("match") || mode.equals("collect") || mode.equals("full"))) throw new IllegalArgumentException("hash 模式无效：" + mode);
         JSONObject j = load(pkg); JSONObject x = j.optJSONObject("textureMods"); if (x == null) x = new JSONObject();
         x.put("hashMode", mode); x.remove("ibHash"); x.remove("capture"); j.put("textureMods", x); save(pkg, j);
-    }
-    public static synchronized void setTextureMods(String pkg, String key, Object value) throws Exception {
-        JSONObject j = load(pkg); JSONObject x = j.optJSONObject("textureMods"); if (x == null) x = new JSONObject(); x.put(key, value); j.put("textureMods", x); save(pkg, j);
     }
     /** Variant choice per model, read by the runtime from control.json "variables". */
     public static synchronized void setVariable(String pkg, String model, String var, int value) throws Exception {

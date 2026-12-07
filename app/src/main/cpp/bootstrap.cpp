@@ -37,29 +37,6 @@ uint64_t now(){return std::chrono::duration_cast<std::chrono::milliseconds>(std:
 void onTick(void*,DobbyRegisterContext*){
  if(auto* p=published.load(std::memory_order_acquire))p->tick(now());
 }
-// The game's async model hand-off (abi::receive): attach before its own callback, check after (Runtime::spawned).
-using ReceiveFn=void(*)(uintptr_t,uint64_t,bool,uint32_t,uintptr_t,uintptr_t);
-ReceiveFn receiveOriginal=nullptr;
-void onReceive(uintptr_t self,uint64_t key,bool ok,uint32_t handle,uintptr_t asset,uintptr_t method){
- auto* p=published.load(std::memory_order_acquire);const bool handled=p&&ok&&asset;
- if(handled)p->spawned(asset);
- receiveOriginal(self,key,ok,handle,asset,method);
- if(handled)p->spawnedAfter();
-}
-// The game's own mesh + bone binding: the mesh argument is swapped before the original runs (Runtime::bindMesh). Up to
-// eight integer arguments and x0 are passed through untouched; neither entry takes floating-point arguments.
-using BindFn=uint64_t(*)(uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t);
-BindFn lodBindOriginal=nullptr,meshBonesOriginal=nullptr;
-uint64_t onLodBind(uintptr_t loader,uintptr_t mesh,uintptr_t renderer,uintptr_t a3,uintptr_t a4,uintptr_t a5,uintptr_t a6,uintptr_t a7){
- if(auto* p=published.load(std::memory_order_acquire))mesh=p->bindMesh(renderer,mesh);
- auto result=lodBindOriginal(loader,mesh,renderer,a3,a4,a5,a6,a7);
- if(auto* p=published.load(std::memory_order_acquire))p->meshBound(renderer);
- return result;}
-uint64_t onMeshBones(uintptr_t renderer,uintptr_t mesh,uintptr_t hashes,uintptr_t bones,uintptr_t a4,uintptr_t a5,uintptr_t a6,uintptr_t a7){
- if(auto* p=published.load(std::memory_order_acquire))mesh=p->bindMesh(renderer,mesh);
- auto result=meshBonesOriginal(renderer,mesh,hashes,bones,a4,a5,a6,a7);
- if(auto* p=published.load(std::memory_order_acquire))p->meshBound(renderer);
- return result;}
 // UID hiding (uid_hide.hpp): Text.set_text runs, then a Text that now shows a UID label is switched off; a Text laid
 // out with one draws nothing. Neither changes the string; ms::uid::on is the live switch.
 using TextSetFn=void(*)(uintptr_t,uintptr_t,uintptr_t);using PopulateFn=void(*)(uintptr_t,uintptr_t,uintptr_t);
@@ -85,23 +62,6 @@ void onSynthesisClick(uintptr_t event,uintptr_t method){
 void onSynthesisFrame(void*,DobbyRegisterContext* ctx){
  if(auto* p=published.load(std::memory_order_acquire))p->synthesisFrame(ctx->general.regs.x0,now());
 }
-using LoadingFrameFn=void(*)(uintptr_t);LoadingFrameFn loadingRenderOriginal=nullptr;
-void onLoadingRender(uintptr_t method){if(auto* p=published.load(std::memory_order_acquire))p->loadingFrame();loadingRenderOriginal(method);}
-UiLifeFn loadingStartOriginal=nullptr,loadingDestroyOriginal=nullptr,imageEnableOriginal=nullptr,imageDisableOriginal=nullptr;
-UiLifeFn profileOriginal[2]{};
-UiLifeFn loginSceneOriginal=nullptr;
-void onLoginSceneUpdate(uintptr_t scene,uintptr_t method){
- loginSceneOriginal(scene,method);
- if(auto* p=published.load(std::memory_order_acquire))p->loginFrame(scene,now());
-}
-template<unsigned Page> void onProfileInit(uintptr_t self,uintptr_t method){
- profileOriginal[Page](self,method);
- if(auto* p=published.load(std::memory_order_acquire))p->profileView(self,now());
-}
-void onLoadingStart(uintptr_t self,uintptr_t method){loadingStartOriginal(self,method);if(auto* p=published.load(std::memory_order_acquire))if(self)p->loadingCanvas(self,ms::load<uintptr_t>(self+0x28));}
-void onLoadingDestroy(uintptr_t self,uintptr_t method){if(auto* p=published.load(std::memory_order_acquire))p->loadingDestroyed(self);loadingDestroyOriginal(self,method);}
-void onImageEnable(uintptr_t self,uintptr_t method){imageEnableOriginal(self,method);if(auto* p=published.load(std::memory_order_acquire))p->loadingImage(self,true);}
-void onImageDisable(uintptr_t self,uintptr_t method){imageDisableOriginal(self,method);if(auto* p=published.load(std::memory_order_acquire))p->loadingImage(self,false);}
 // The recorded entry bytes (7.1) against this build's: equal, except the immediates that move with the code's address
 // (ADRP / ADR pages, B / BL / conditional branch offsets, literal loads, and the low 12 bits of a load / store / add
 // off a register other than SP: an ADRP's page offset). 7.2's get_gameObject and resource receiver differ only there.
@@ -151,13 +111,12 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
  auto pkg=jstringValue(env,jp),priv=jstringValue(env,jd);auto icon=readSynthesisIcon(env,iconData);if(env->ExceptionCheck())return;ms::require(pkg=="com.miHoYo.Yuanshen"||pkg=="com.miHoYo.ys.bilibili"||pkg=="com.miHoYo.GenshinImpact","不支持的包名");if(started.exchange(true))return;
  // Prepare Vulkan even in Unity mode so the backend switch can take effect in the running game.
  {auto mode=ms::vkcap::Mode::Off;std::vector<uint32_t> probes;std::vector<std::string> selected;bool paimonTint=false,master=false,skinned=false,sharedSkins=false;std::string paimonTextureMod;
-  bool useUnityModels=false;std::string loadingFit;std::vector<std::string> compatibility;
+  std::string loadingFit;std::vector<std::string> compatibility;
   auto& tracker=ms::vkcap::tracker();std::string detail;bool installed=false;
   auto install=[&](){
    try{installed=ms::vkhook::install(detail);}catch(const std::exception& e){detail=e.what();}
   };
   try{auto c=ms::JsonParser(ms::text(sharedDir(pkg)+"/control.json")).parse();const auto& t=c.at("textureMods");
-   const auto& unity=c.at("useUnityModels");useUnityModels=unity.type==ms::Json::Bool&&unity.boolean;
    if(t.type==ms::Json::Object||t.type==ms::Json::Null){auto flag=[&](const char* k){return t.at(k).type==ms::Json::Bool&&t.at(k).boolean;};
     mode=ms::vkcap::modeFrom(t.at("hashMode").type==ms::Json::String?t.at("hashMode").string:std::string(),flag("ibHash"),flag("capture"));
     master=c.at("enabled").type==ms::Json::Bool&&c.at("enabled").boolean;
@@ -206,7 +165,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
    tracker.tintHooks=true;tracker.paimonTextureMod=paimonTextureMod;
    tracker.skinnedModel=skinned&&!paimonTextureMod.empty();
    tracker.setDrawHashes(probes);
-   tracker.setPaimonReplacement(master&&!(skinned&&useUnityModels),paimonTint,paimonTextureMod);
+   tracker.setPaimonReplacement(master,paimonTint,paimonTextureMod);
    install();
   }else{
    tracker.hotReload=true;tracker.allSkins=true;tracker.skinnedModel=true;tracker.renderTextures=true;tracker.tintHooks=true;
@@ -218,7 +177,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
    tracker.perf.enabled.store(installed,std::memory_order_relaxed);
    if(installed)try{
     ms::vkhook::stageVulkanRegistry(sharedDir(pkg),selected,compatibility);
-    for(const auto& note:ms::vkhook::publishVulkanRegistry(master,useUnityModels,selected,compatibility,loadingFit,[](const auto&){return true;})){
+    for(const auto& note:ms::vkhook::publishVulkanRegistry(master,selected,compatibility,loadingFit)){
      const auto split=note.find(' ');bootLog(pkg,note.substr(0,split),note.substr(split+1));
     }
    }catch(const std::exception& e){bootLog(pkg,"vulkan-reload-error",e.what());}
@@ -263,35 +222,6 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
   else if(DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::synthesisClick)),reinterpret_cast<dobby_dummy_func_t>(onSynthesisClick),reinterpret_cast<dobby_dummy_func_t*>(&synthesisClickOriginal))!=0||!synthesisClickOriginal)bootLog(pkg,"synthesis-disabled","合成台点击挂钩失败");
   else if(DobbyInstrument(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::synthesisHudFrame)),onSynthesisFrame)!=0)bootLog(pkg,"synthesis-disabled","合成台界面挂钩失败");
  }
- // Loading backgrounds: only this build's verified entries; the tiny get_bgImg getter is not patched.
- if(ms::abi::at(ms::abi::loadingStart)<ms::abi::notFound){
-  struct UiHook{ms::abi::Offset offset;UiLifeFn replacement;UiLifeFn* original;};
-  bool installed=true;size_t hookIndex=0;for(const auto& h:{UiHook{ms::abi::loadingStart,onLoadingStart,&loadingStartOriginal},UiHook{ms::abi::loadingDestroy,onLoadingDestroy,&loadingDestroyOriginal},UiHook{ms::abi::imageEnable,onImageEnable,&imageEnableOriginal},UiHook{ms::abi::imageDisable,onImageDisable,&imageDisableOriginal}}){
-   if(!codeMatches(image.base,ms::abi::loadingChecks[hookIndex++])){installed=false;bootLog(pkg,"loading-image-hook-error","加载界面入口代码不符");continue;}
-   auto address=image.base+ms::abi::at(h.offset);if(DobbyHook(reinterpret_cast<void*>(address),reinterpret_cast<dobby_dummy_func_t>(h.replacement),reinterpret_cast<dobby_dummy_func_t*>(h.original))!=0||!*h.original){installed=false;bootLog(pkg,"loading-image-hook-error","加载图片界面事件挂钩失败");}
-  }
-  if(!codeMatches(image.base,ms::abi::loadingChecks[4])||DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::loadingRender)),reinterpret_cast<dobby_dummy_func_t>(onLoadingRender),reinterpret_cast<dobby_dummy_func_t*>(&loadingRenderOriginal))!=0||!loadingRenderOriginal){installed=false;bootLog(pkg,"loading-image-hook-error","加载界面渲染事件挂钩失败");}
-  if(installed)bootLog(pkg,"loading-image-hook","加载界面事件已安装");}
- {const UiLifeFn hooks[]={onProfileInit<0>,onProfileInit<1>};
-  for(size_t i=0;i<std::size(ms::abi::profileChecks);i++){
-   const auto& check=ms::abi::profileChecks[i];
-   if(!codeMatches(image.base,check)||DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(check.rva)),reinterpret_cast<dobby_dummy_func_t>(hooks[i]),reinterpret_cast<dobby_dummy_func_t*>(&profileOriginal[i]))!=0||!profileOriginal[i])
-    bootLog(pkg,"profile-image-hook-error","个人资料页入口 "+std::to_string(i+1)+" 挂钩失败");
-  }}
- if(!codeMatches(image.base,ms::abi::loginSceneCheck)||DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::loginSceneUpdate)),reinterpret_cast<dobby_dummy_func_t>(onLoginSceneUpdate),reinterpret_cast<dobby_dummy_func_t*>(&loginSceneOriginal))!=0||!loginSceneOriginal)
-  bootLog(pkg,"login-door-hook-error","登录场景入口挂钩失败");
- else bootLog(pkg,"login-door-hook","已安装登录场景更新入口");
- // Replacement at the hand-off; without it the scan still replaces, just not before activation.
- {std::string bad;for(auto& c:ms::abi::handoffChecks)if(!codeMatches(image.base,c)){char b[24];std::snprintf(b,sizeof(b),"0x%llx ",static_cast<unsigned long long>(ms::abi::at(c.rva)));bad+=b;}
-  if(!bad.empty())bootLog(pkg,"spawn-hook-disabled","代码不符："+bad);
-  else if(DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::receive)),reinterpret_cast<dobby_dummy_func_t>(onReceive),reinterpret_cast<dobby_dummy_func_t*>(&receiveOriginal))!=0||!receiveOriginal)bootLog(pkg,"spawn-hook-disabled","DobbyHook 失败");
-  else bootLog(pkg,"spawn-hook","已安装");}
- // Mesh + bone binding: each entry is hooked only when its own code bytes match.
- for(size_t i=0;i<std::size(ms::abi::bindChecks);i++){auto& c=ms::abi::bindChecks[i];const bool lod=i==0;const char* what=lod?"lod-bind-hook":"mesh-bones-hook";
-  if(!ms::abi::found(ms::abi::at(c.rva))){bootLog(pkg,std::string(what)+"-disabled","本版本尚未找到偏移");continue;}
-  if(!codeMatches(image.base,c)){bootLog(pkg,std::string(what)+"-disabled","代码不符");continue;}
-  auto replacement=lod?reinterpret_cast<dobby_dummy_func_t>(onLodBind):reinterpret_cast<dobby_dummy_func_t>(onMeshBones);auto* original=reinterpret_cast<dobby_dummy_func_t*>(lod?&lodBindOriginal:&meshBonesOriginal);
-  if(DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(c.rva)),replacement,original)!=0||!*original)bootLog(pkg,std::string(what)+"-disabled","DobbyHook 失败");else bootLog(pkg,what,"已安装");}
  }catch(const std::exception& e){bootStatus(pkg,"error",e.what());}}).detach();
  }catch(const std::exception& e){exception(env,e);} }
 // The converter's 3DMigoto backend: what the INI draws (logic_import.hpp drawsJson), UTF-8 JSON in and out.

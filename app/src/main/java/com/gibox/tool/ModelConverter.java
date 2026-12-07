@@ -2492,7 +2492,7 @@ public final class ModelConverter {
             // among them in the game (real clock, the App's keys). Without outfits to pick it would show only the start.
             if(driven!=null){check(!shown.isEmpty(),driven+"；也没有可在游戏里选择的款式变量，只能显示初始状态，所以不转换");
                 log.append("Present 程序跟随游戏（时钟、游戏的绘制等），无法预演播放顺序：按款式变量的全部取值转换。")
-                    .append("有实时 INI 记录时，Vulkan 自动按游戏时序和按键选择款式；Unity 由“Unity 逻辑核心驱动”开关控制。原因：")
+                    .append("有实时 INI 记录时，Vulkan 自动按游戏时序和按键选择款式。原因：")
                     .append(driven).append('\n');}
             boolean runtimeDraw=ini.sections.values().stream().flatMap(section->section.lines.stream()).map(ModelConverter::kv)
                 .anyMatch(field->field!=null&&(field[0].matches("(?:(?:pre|post)\\s+)?drawindexedinstanced")||
