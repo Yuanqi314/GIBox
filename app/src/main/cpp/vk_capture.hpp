@@ -467,6 +467,7 @@ private:
  std::mutex m;std::unordered_map<uint64_t,Buffer> buffers;std::unordered_map<uint64_t,Mapping> maps;std::vector<Blob> out;Stats st;uint64_t seq=0;
  struct MemoryBindings {std::multimap<uint64_t,uint64_t> offsets;uint64_t widest=0;};
  std::unordered_map<uint64_t,MemoryBindings> bindingsByMemory;
+ std::unordered_set<uint64_t> mappedMemory;
  std::unordered_map<uintptr_t,IndexBinding> drawBindings;
  std::unordered_map<uint64_t,Image> images;
  std::unordered_map<uint64_t,View> views;
@@ -1196,6 +1197,36 @@ public:
      (!last||size_t(last-pending.at(command).ordered.data())<opaque->second))return {};
   return {state.generation,last?last->serial:state.skinWriteEpoch==skinWriteEpoch?state.writer:0,bytes,{},offset};
  }
+ // nullopt means the recording leaves this range alone. An empty identity means its last write is unproven.
+ std::optional<SkinInputIdentity> skinRecordedWrite(uintptr_t command,const ResourceBinding& range){
+  std::lock_guard<std::mutex> lock(m);
+  const auto found=buffers.find(range.handle);
+  if(pendingOverflow.count(command)||found==buffers.end()||!found->second.bound||
+     found->second.generation!=range.generation||!range.size||range.offset>=found->second.size||
+     range.size>found->second.size-range.offset)return SkinInputIdentity{};
+  const auto* last=latestWrite(command,false,range.handle,[&](const auto& write){
+   return write.generation==range.generation&&overlaps(range.offset,range.size,write.offset,write.size);
+  });
+  if(const auto opaque=opaqueSkinWrites.find(command);opaque!=opaqueSkinWrites.end()&&
+     (!last||size_t(last-pending.at(command).ordered.data())<opaque->second))return SkinInputIdentity{};
+  if(!last)return {};
+  return SkinInputIdentity{range.generation,last->serial,range.size,{},range.offset};
+ }
+ bool skinHostMapped(const ResourceBinding& range){
+  std::lock_guard<std::mutex> lock(m);
+  const auto at=buffers.find(range.handle);
+  return at==buffers.end()||mappedMemory.count(at->second.memory);
+ }
+ uint64_t skinCommittedWrite(const ResourceBinding& range,uint64_t recordedWriter,bool allowMapped=false){
+  std::lock_guard<std::mutex> lock(m);
+  const auto at=buffers.find(range.handle);
+  if(at==buffers.end()||!at->second.bound||at->second.generation!=range.generation||
+     !range.size||range.offset>=at->second.size||range.size>at->second.size-range.offset||
+     (!allowMapped&&mappedMemory.count(at->second.memory))||
+     at->second.skinWriteEpoch!=skinWriteEpoch||!recordedWriter||at->second.writer!=recordedWriter)return 0;
+  // remember() increments this even when the same recorded command is executed a second time.
+  return at->second.readVersion;
+ }
  void opaqueComputeWrite(uintptr_t command){
   std::lock_guard<std::mutex> lock(m);
   opaqueSkinWrites[command]=pendingWriteCount(command);
@@ -1309,6 +1340,8 @@ public:
  std::atomic<uint64_t> earlySkinMatches{0},nativeSkinReused{0},sharedPoseDraws{0};
  std::array<std::atomic<uint64_t>,2> tintDraws{},tintMisses{};
  std::atomic<uint64_t> skinDispatches{0};
+ std::atomic<uint64_t> skinCrossDraws{0};
+ std::atomic<uint64_t> skinHostEpoch{1};
  std::atomic<uint64_t> skinOriginalVertices{0},skinModVertices{0},skinPackedVertices{0};
  std::atomic<uint64_t> skinUsageSets{0},skinUsedVertices{0},skinUsageOmitted{0};
 private:
@@ -1469,6 +1502,7 @@ public:
  void freedMemory(uint64_t memory){
   std::lock_guard<std::mutex> lock(m);
   maps.erase(memory);
+  mappedMemory.erase(memory);
   dedicatedBuffers.erase(memory);
   if(auto aliases=bindingsByMemory.find(memory);aliases!=bindingsByMemory.end()){
    for(const auto& [offset,handle]:aliases->second.offsets){
@@ -1488,8 +1522,11 @@ public:
   ++b->second.skinRevision;b->second.signatures.clear();b->second.readVersion=++resourceVersion;b->second.skinWriteEpoch=skinWriteEpoch;
   auto& aliases=bindingsByMemory[memory];aliases.offsets.emplace(offset,buffer);aliases.widest=std::max(aliases.widest,b->second.size);
  }
- void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){std::lock_guard<std::mutex> l(m);maps[memory]={static_cast<const uint8_t*>(p),offset,size,++resourceVersion};}
- void unmapped(uint64_t memory){std::lock_guard<std::mutex> l(m);maps.erase(memory);}
+ void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){std::lock_guard<std::mutex> l(m);
+  skinHostEpoch.fetch_add(1,std::memory_order_release);
+  mappedMemory.insert(memory);maps[memory]={static_cast<const uint8_t*>(p),offset,size,++resourceVersion};
+ }
+ void unmapped(uint64_t memory){std::lock_guard<std::mutex> l(m);maps.erase(memory);skinHostEpoch.fetch_add(1,std::memory_order_release);}
  // A copy into an index buffer: each region's source bytes, as written into the staging memory before the copy.
  void copied(uint64_t src,uint64_t dst,const Copy* regions,uint32_t count,uintptr_t command=0){
   std::lock_guard<std::mutex> l(m);auto d=buffers.find(dst);if(d==buffers.end())return;auto s=buffers.find(src);

@@ -3810,6 +3810,116 @@ static void skinDescriptorRangesTrial(){
  tracker.destroyed(9414);tracker.descriptorLayoutDestroyed(9415);tracker.descriptorReleased(9416);
  for(uint64_t i=9402;i<=9406;i++){tracker.unmapped(i+40);tracker.destroyed(i);}
 }
+static void skinSubmissionTrial(){
+ using namespace ms::vkcap;
+ auto& tracker=T();tracker.enabled=true;tracker.hotReload=true;tracker.allSkins=true;tracker.skinnedModel=true;
+ const auto device=fake<VkDevice>(9500);
+ const auto pool=fake<VkCommandPool>(9501);
+ const auto queue=fake<VkQueue>(9502),otherQueue=fake<VkQueue>(9503);
+ const auto first=fake<VkCommandBuffer>(9504),second=fake<VkCommandBuffer>(9505),consumer=fake<VkCommandBuffer>(9506),
+            otherFrame=fake<VkCommandBuffer>(9507),child=fake<VkCommandBuffer>(9508),parent=fake<VkCommandBuffer>(9509);
+ const auto native=fake<VkBuffer>(9510),previous=fake<VkBuffer>(9511),rest=fake<VkBuffer>(9512),blend=fake<VkBuffer>(9513),
+            output=fake<VkBuffer>(9514),old=fake<VkBuffer>(9515),otherOutput=fake<VkBuffer>(9516);
+ auto& state=tintState();auto& dev=state.devices[device];
+ dev.singleSkinQueue=true;dev.upload.queued=true;dev.upload.usedFamily=9;dev.skinVersion=tracker.skinVersion;
+ state.queues[queue]={device,9};state.queues[otherQueue]={device,9};
+ for(auto cmd:{first,second,consumer,otherFrame,child,parent}){state.commands[cmd]={device,TintCmd{pool}};}
+ tracker.skinMods={"Synthetic"};
+ tracker.setSkinReplacement(true,true,{"Synthetic"});
+ const auto makeBuffer=[&](VkBuffer buffer,size_t bytes,uint64_t allocation,uint64_t offset=0){
+  const auto storage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+  tracker.created(gpuHandle(buffer),bytes,storage);tracker.bound(gpuHandle(buffer),allocation,offset);
+ };
+ makeBuffer(native,120,9530);makeBuffer(previous,120,9531);
+ makeBuffer(rest,120,9532);makeBuffer(blend,96,9533);
+ const auto build=[&](VkCommandBuffer cmd,VkBuffer vertex,VkBuffer replacement,uint64_t revision){
+  tracker.updated(gpuHandle(cmd),gpuHandle(vertex),0,120,nullptr);
+  const auto writer=tracker.skinProducer(gpuHandle(cmd),gpuHandle(vertex),0,120,true);
+  SkinSource origin{rest,blend,3,2,revision,tracker.skinInput(gpuHandle(cmd),gpuHandle(rest),120,false),
+                    tracker.skinInput(gpuHandle(cmd),gpuHandle(blend),96,false),writer};
+  auto& cmdState=state.commands.at(cmd).second;
+  cmdState.skinSources[vertex]=origin;cmdState.sharedProduced[{vertex,44}]={revision,replacement};
+  return SkinNeed{{vertex,44},replacement,{ResourceKind::Vertex,gpuHandle(vertex),0,120,writer.generation},
+                  rest,blend,origin.restIdentity,origin.blendIdentity,3,2};
+ };
+ const auto current=build(first,native,output,1),prior=build(child,previous,old,2);
+ build(second,native,otherOutput,3);
+ tracker.executeCommands(gpuHandle(parent),gpuHandle(child));trackExecutedResources(parent,1,&child);
+ std::array<VkDrawIndexedIndirectCommand,2> args{},secondArgs{};
+ auto record=[&](VkCommandBuffer cmd,std::array<VkDrawIndexedIndirectCommand,2>& data){
+  auto& rec=state.commands.at(cmd).second.skinGates;
+  rec=std::make_unique<SkinGateRecording>();rec->catalog=tracker.skinVersion;
+  rec->page=std::make_shared<SkinGatePage>();rec->page->mapped=data.data();
+  rec->gates.push_back({{current,prior},{2,5},0,0,false});
+ };
+ record(consumer,args);record(otherFrame,secondArgs);
+ const auto check=[&](std::initializer_list<SkinSubmitCommand> batch,bool part,VkQueue q){
+  resolveSkinSubmission(q,batch);
+  assert(args[0].instanceCount==(part?0:2)&&args[1].instanceCount==(part?5:0));
+ };
+ check({{consumer},{first},{parent}},false,queue); // recording alone establishes neither pose
+ check({{second},{first},{parent},{consumer}},true,queue); // last producer in submit order, including a secondary
+ check({{first},{second},{parent},{consumer}},false,queue); // another output is actually last
+ submittedCommand(queue,first);submittedCommand(queue,parent);
+ const auto initial=dev.skin.submittedOutputs.at(current.key).execution;
+ check({{consumer}},true,queue);
+ check({{consumer}},false,otherQueue);
+ check({{consumer,false}},false,queue);
+ tracker.setSkinReplacement(true,true,{});
+ check({{consumer}},false,queue);
+ tracker.setSkinReplacement(true,true,{"Synthetic"});
+ check({{consumer}},true,queue);
+ restoreSkinGate(consumer);
+ assert(args[0].instanceCount==2&&args[1].instanceCount==0);
+ std::array<uint8_t,120> hostOutput{};
+ tracker.mapped(9530,0,hostOutput.size(),hostOutput.data());
+ check({{consumer}},false,queue);
+ dev.trackedSkinHostAccess=true;
+ auto epoch=tracker.skinHostEpoch.load();
+ submittedCommand(queue,first,true,epoch);
+ check({{consumer}},true,queue);
+ VkCommandBufferSubmitInfo commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,nullptr,consumer,1};
+ VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2,nullptr,0,0,nullptr,1,&commandInfo,0,nullptr};
+ resolveSkinSubmit2(queue,1,&submit);
+ assert(args[0].instanceCount==0&&args[1].instanceCount==5);
+ submit.flags=VK_SUBMIT_PROTECTED_BIT;
+ resolveSkinSubmit2(queue,1,&submit);
+ assert(args[0].instanceCount==2&&args[1].instanceCount==0);
+ check({{consumer,true,true}},false,queue);
+ state.commands.at(consumer).second.waitsForHost=true;
+ check({{consumer}},false,queue);
+ state.commands.at(consumer).second.waitsForHost=false;
+ tracker.skinHostEpoch.fetch_add(1);
+ check({{consumer}},false,queue);
+ check({{first},{consumer}},true,queue);
+ tracker.unmapped(9530);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ // Another frame has a different mapped range even while the previous command is in flight.
+ check({{consumer}},true,queue);
+ submittedCommand(queue,consumer);
+ resolveSkinSubmission(queue,{{otherFrame}});
+ assert(args[1].instanceCount==5&&secondArgs[1].instanceCount==5);
+ submittedCommand(queue,first,true,tracker.skinHostEpoch.load()); // a new execution of the same recorded writer
+ assert(dev.skin.submittedOutputs.at(current.key).execution!=initial);
+ auto& gate=state.commands.at(otherFrame).second.skinGates->gates.front();
+ makeBuffer(fake<VkBuffer>(9517),20,9530,20);
+ tracker.updated(gpuHandle(second),9517,0,4,nullptr);
+ resolveSkinSubmission(queue,{{second},{otherFrame}});
+ assert(!gate.replacement&&secondArgs[0].instanceCount==2&&secondArgs[1].instanceCount==0);
+ tracker.opaqueComputeWrite(gpuHandle(second));
+ resolveSkinSubmission(queue,{{second},{otherFrame}});
+ assert(!gate.replacement);
+ tracker.destroyed(gpuHandle(native));makeBuffer(native,120,9530);
+ resolveSkinSubmission(queue,{{otherFrame}});
+ assert(!gate.replacement);
+ for(auto cmd:{first,second,consumer,otherFrame,child,parent}){
+  tracker.beginCommands(gpuHandle(cmd));state.commands.erase(cmd);
+ }
+ for(auto buffer:{native,previous,rest,blend,fake<VkBuffer>(9517)}){tracker.destroyed(gpuHandle(buffer));}
+ tracker.freedMemory(9530);
+ state.queues.erase(queue);state.queues.erase(otherQueue);state.devices.erase(device);
+ std::cout<<"Vulkan skin submit selection: PASS (ordered and swapped batches, previous pose, secondary, replay, overwrite and fallback)\n";
+}
 static void startupTextureBudgetTrial(){
  auto& tracker=T();
  sharedSkins.assign(3,SharedSkin{});
@@ -4009,6 +4119,7 @@ int main(){
  renderKeyTrial();
  skinWorkTrial();
  skinDescriptorRangesTrial();
+ skinSubmissionTrial();
  startupTextureBudgetTrial();
  animationFrameTrial();
 #endif

@@ -576,6 +576,7 @@ struct Runtime::Impl {
      "，Dispatch 前识别 "+std::to_string(capture.earlySkinMatches.load(std::memory_order_relaxed))+
      "，单次原版蒙皮复用 "+std::to_string(capture.nativeSkinReused.load(std::memory_order_relaxed))+
      "，已生成姿态的后续换绑 "+std::to_string(capture.sharedPoseDraws.load(std::memory_order_relaxed))+
+     "，已验证跨命令缓冲换绑 "+std::to_string(capture.skinCrossDraws.load(std::memory_order_relaxed))+
      "，MOD 蒙皮 "+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed))+"，换绑 "+std::to_string(capture.sharedDraws.load(std::memory_order_relaxed))+
      "，光照贴图换绑 "+std::to_string(capture.lightMapDraws.load(std::memory_order_relaxed))+"，法线贴图换绑 "+std::to_string(capture.normalMapDraws.load(std::memory_order_relaxed))+
      "，保持原样 "+std::to_string(capture.sharedMisses.load(std::memory_order_relaxed))+models);
