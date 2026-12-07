@@ -21,6 +21,7 @@
 #include <array>
 #include <cfloat>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -29,6 +30,7 @@
 #include <memory>
 #include <deque>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -541,7 +543,8 @@ public:
  uint64_t attachmentScope=0;
  std::set<std::string> publicOverrides;                       // enabled public rules already routed by the adapter
  std::map<std::string,float> host;                            // host keyword values the adapter provides
- std::function<float()> uniform;                              // [0,1) for random(); upstream seeds from frame and clock
+ std::function<float()> uniform;                              // optional [0,1) source for deterministic tests
+ std::unique_ptr<std::mt19937> randomSource;
  double nowSeconds=0;float frameTime=0,fps=0;uint64_t frameNumber=0;bool persistDirty=false;
  std::map<Var*,Transition> varTransitions;std::map<std::pair<int,char>,Transition> paramTransitions;
  struct GlobalSave {float save=0;int refcount=0;};std::map<Var*,GlobalSave> globalSaves;std::map<std::pair<int,char>,GlobalSave> globalParamSaves;
@@ -553,6 +556,18 @@ public:
  void note(Event::Kind k,const std::string& where,const std::string& detail,float before=0,float after=0){if(trace)trace->push_back({k,where,detail,before,after});}
  void limitation(const std::string& where,const std::string& m){diag.add(Diagnostic::Limitation,where,m);}
  void warning(const std::string& where,const std::string& m){diag.add(Diagnostic::Warning,where,m);}
+ void seedRandom(uint32_t seed){randomSource=std::make_unique<std::mt19937>(seed);}
+ float randomUnit(){
+  if(uniform)return uniform();
+  if(!randomSource){
+   uint32_t seed=uint32_t(std::chrono::steady_clock::now().time_since_epoch().count());
+   static std::atomic<uint32_t> sequence{0};
+   seed^=sequence.fetch_add(0x9e3779b9u,std::memory_order_relaxed);
+   try{seed^=std::random_device{}();}catch(const std::exception&){}
+   seedRandom(seed);
+  }
+  return float((*randomSource)()>>8)/16777216.0f;
+ }
 
  // ---- lookups
  Var* privateGlobal(const std::string& lowName,const std::string& ns){if(!ns.empty()){auto it=globals.find(namespacedVar(lowName,ns));if(it!=globals.end())return &it->second;}
@@ -572,6 +587,7 @@ public:
  }
  void releasePublicReferences(){
   if(!publicScope)return;
+  releasePublicOverrides();
   auto& refs=publicScope->customResources;
   for(auto it=refs.begin();it!=refs.end();){
    if(it->second.owner==resourceOwner){it=refs.erase(it);}
@@ -851,26 +867,45 @@ public:
  void checkSlot(RunState& s,const std::string& slot,bool together,const std::string& where);
  void activate(const std::string& name,Preset& p,bool hold);
  void deactivate(Preset& p);
+ void releasePublicOverrides();
  void resetFramePresets(){
   for(auto& [name,preset]:framePresets){preset.settings.active=false;preset.triggers={};}
  }
  void schedule(const std::map<Var*,float>& vars,const std::map<std::pair<int,char>,float>& ps,int time,bool cosine){
-  for(auto& v:vars){Transition t;t.start=v.first->value;t.target=v.second;t.activation=nowSeconds;t.time=time;t.cosine=cosine;varTransitions[v.first]=t;}
+  for(auto& v:vars){scheduleVariable(v.first,v.second,time,cosine);}
   for(auto& v:ps){Transition t;t.start=params[v.first];t.target=v.second;t.activation=nowSeconds;t.time=time;t.cosine=cosine;paramTransitions[v.first]=t;}}
  static float step(Transition& t,double now){if(t.time==-1)return FLT_MAX;if(t.time==0){t.time=-1;return t.target;}
   float percent=float((now-t.activation)*1000.0/t.time);if(percent>=1.0f){t.time=-1;return t.target;}
   if(t.cosine)percent=float((1.0-std::cos(percent*3.14159265358979323846))/2.0);
   return t.target*percent+t.start*(1.0f-percent);}
- void updateTransitions(){
-  for(auto it=paramTransitions.begin();it!=paramTransitions.end();){params[it->first]=step(it->second,nowSeconds);if(it->second.time==-1)it=paramTransitions.erase(it);else ++it;}
-  for(auto it=varTransitions.begin();it!=varTransitions.end();){float v=step(it->second,nowSeconds);
+ void stepVariables(double seconds){
+  for(auto it=varTransitions.begin();it!=varTransitions.end();){
+   if(seconds<it->second.activation){++it;continue;}
+   float v=step(it->second,seconds);
    if(it->first->value!=v){note(Event::Assign,"transition",it->first->name,it->first->value,v);it->first->value=v;dirty(it->first);}
    if(it->second.time==-1)it=varTransitions.erase(it);else ++it;}
+ }
+ void updateTransitions(){
+  for(auto it=paramTransitions.begin();it!=paramTransitions.end();){params[it->first]=step(it->second,nowSeconds);if(it->second.time==-1)it=paramTransitions.erase(it);else ++it;}
+  stepVariables(nowSeconds);
+  if(publicScope){publicScope->stepVariables(std::max(nowSeconds,publicScope->nowSeconds));}
   auto pending=pendingPost;pendingPost.clear();for(auto* l:pending){RunState s(*this);s.post=true;s.bindings=&contextBindings;runList(*l,s);}}
- float currentOrTarget(Var* v){auto it=varTransitions.find(v);return it!=varTransitions.end()&&it->second.time!=-1?it->second.target:v->value;}
+ float currentOrTarget(Var* v){auto& changes=variableScope(v).varTransitions;auto it=changes.find(v);return it!=changes.end()&&it->second.time!=-1?it->second.target:v->value;}
  float currentOrTarget(const std::pair<int,char>& p){auto it=paramTransitions.find(p);return it!=paramTransitions.end()&&it->second.time!=-1?it->second.target:params[p];}
 
 private:
+ Engine& variableScope(Var* var){return publicScope&&publicScope->privateGlobal(var->name,"")==var?*publicScope:*this;}
+ void scheduleVariable(Var* var,float target,int time,bool cosine){
+  auto& scope=variableScope(var);
+  scope.varTransitions[var]={var->value,target,std::max(nowSeconds,scope.nowSeconds),time,cosine};
+ }
+ void restoreVariable(Preset& preset,Var* var){
+  auto& saves=variableScope(var).globalSaves;
+  const auto found=saves.find(var);
+  if(found!=saves.end()&&--found->second.refcount==0){
+   preset.saved[var]=found->second.save;saves.erase(found);
+  }
+ }
  struct Scope {std::deque<std::map<std::string,Var*>> levels;};
  // section: the namespaced name, or the name as the MOD writes it when only one file has a key of that name.
  void queue(const std::string& section,Input::Kind k,int index=-1){std::vector<size_t> hits;
@@ -1352,11 +1387,34 @@ struct ClearAttachment:Command {
  }
 };
 // dst = [options] src. A slot gets the source as the draw sees it; a [Resource] keeps what the source held then.
-struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string dst,src,options,where,ns;bool dstResource=false,reference=false,unlessNull=false,copyOption=false,transform=false;
+enum CopyOption : uint16_t {
+ CopyData=1<<0, CopyReference=1<<1, CopyUnlessNull=1<<2, CopyResolveMsaa=1<<3,
+ CopyMono=1<<5, CopyStereoToMono=1<<6, CopyDescription=1<<7, CopySetViewport=1<<8,
+ CopyNoViewCache=1<<9, CopyRawView=1<<10, CopyStereo=1<<11
+};
+inline constexpr uint16_t copyMask=CopyData|CopyResolveMsaa|CopyStereoToMono|CopyDescription;
+inline constexpr uint16_t copyTypeMask=copyMask|CopyReference;
+inline constexpr uint16_t unmappedCopyOptions=CopyResolveMsaa|CopyMono|CopyStereoToMono|CopyStereo|CopyRawView;
+struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string dst,src,where,ns;bool dstResource=false;
+ uint16_t options=0;
  ResourcePool *dstPool=nullptr,*srcPool=nullptr;
  Expression dstIndex,srcIndex,dstLast,srcLast;
  bool vulkanCopies=false,all=false;
- bool copies()const{return copyOption||(dstResource&&!reference&&src!="null");}
+ bool has(CopyOption bit)const{return options&bit;}
+ bool copies()const{return options&copyMask;}
+ bool plainCopy()const{return copies()&&!(options&(CopyDescription|unmappedCopyOptions));}
+ void inferCopyType(){
+  if((options&copyTypeMask)||src=="null")return;
+  const auto slotType=[](std::string_view key){
+   if(key.size()>=4&&key[2]=='-')return key[3];
+   return key.empty()?'\0':key.front();
+  };
+  const auto target=slotType(dst),source=slotType(src);
+  if(dstResource){options|=CopyData;}
+  else if(outputSlot(dst)||startsWith(src,"resource")||target==source||dst=="this"||src=="this"||
+          (target=='t'&&(src=="ini_params"||src=="cursor_mask"||src=="cursor_color"))){options|=CopyReference;}
+  else{options|=CopyData;}
+ }
  void run(RunState& s)override{
   auto* destination=dstPool?&dstPool->root():nullptr;
   auto* source=srcPool?&srcPool->root():nullptr;
@@ -1406,7 +1464,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   const auto& from=source?dynamicSource:(sourceSlot=="this"?s.thisSlot:sourceSlot);
   const auto& to=destination?dynamicDestination:(targetSlot=="this"?s.thisSlot:targetSlot);
   const bool live=vulkanCopies||(s.draw&&s.draw->live);
-  const bool description=options=="copy_desc"||options=="copy_desc unless_null"||options=="unless_null copy_desc";
+  const bool description=has(CopyDescription);
   Ref r=resolveResource(s,sourceSlot=="this"?sourceSlot:from);
   if(backBufferSlot(to)){resourceUnsupported(s,where,"交换链目标只能作为源资源引用");return;}
   if(backBufferSlot(from)&&r.kind!=Ref::Attachment){
@@ -1419,11 +1477,15 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    return;
   }
   if(!resourceVisible(s,r,where))return;
-  if(unlessNull){
+  if(has(CopyUnlessNull)){
    if(r.kind==Ref::None||r.kind==Ref::Null)return;
    // A bare INI section may be backed by an asset in the converted package.
    if(r.kind==Ref::Mod&&(!r.owner||r.owner==s.e.resourceOwner)&&s.draw&&s.draw->hasModAsset&&
       emptyResource(s.e,r)&&!s.draw->hasModAsset(r))return;
+  }
+  // Vulkan views are bound from the current resource identity. No D3D cached-view reference is retained by Bind.
+  if(live&&(options&unmappedCopyOptions)&&r.kind!=Ref::Null){
+   resourceUnsupported(s,where+" "+line,"当前 Vulkan 后端不支持该资源格式转换选项");return;
   }
   if(destination){
    const auto index=poolSlot(s,*destination,dstAt,true,physical);
@@ -1436,17 +1498,20 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   }
   if(live&&outputSlot(to)){
    const auto slot=outputIndex(to);
-   const bool setViewport=options=="set_viewport"||options=="set_viewport no_view_cache"||options=="no_view_cache set_viewport";
+   const bool setViewport=has(CopySetViewport);
    const bool presentViewport=s.draw&&s.draw->presentGraphics&&to=="o0"&&backBufferSlot(from)&&setViewport;
-   if(!slot||(copies()&&!presentViewport)||(r.kind!=Ref::Attachment&&r.kind!=Ref::Null)){
+   if(!slot||(setViewport&&!presentViewport)||(copies()&&!presentViewport)||(r.kind!=Ref::Attachment&&r.kind!=Ref::Null)){
     resourceUnsupported(s,where,"Vulkan 输出槽位需要有效的附件引用或 null");return;
    }
    bindOutput(s,*slot,r,where);
    return;
   }
-  const bool attachmentCopy=live&&dstResource&&r.kind==Ref::Attachment&&copies()&&!transform;
+  if(live&&has(CopySetViewport)&&r.kind!=Ref::Null){
+   resourceUnsupported(s,where+" "+line,"当前 Vulkan 后端仅支持 Present 交换链目标的 set_viewport");return;
+  }
+  const bool attachmentCopy=live&&dstResource&&r.kind==Ref::Attachment&&plainCopy();
   bool bufferOperation=false;
-  if(live&&dstResource&&r.kind!=Ref::Null&&r.kind!=Ref::Attachment&&(description||(copies()&&!transform))&&s.draw){
+  if(live&&dstResource&&r.kind!=Ref::Null&&r.kind!=Ref::Attachment&&(description||plainCopy())&&s.draw){
    ResourceAllocation found;
    if(r.buffer){found.ref=r;}
    else if(s.draw->resolveBuffer){found=s.draw->resolveBuffer(r);}
@@ -1517,7 +1582,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   if(vulkanCopies){
    if(copies()&&!description&&!attachmentCopy&&!bufferOperation&&r.kind!=Ref::Null){
     const auto ready=s.e.preparedCopies.find(to);
-    if(!transform&&dstResource&&r.kind==Ref::Mod&&r.resource==src&&ready!=s.e.preparedCopies.end()){
+    if(plainCopy()&&dstResource&&r.kind==Ref::Mod&&r.resource==src&&ready!=s.e.preparedCopies.end()){
      r=Ref::mod(ready->second);
     }else{
      if(s.result){
@@ -1790,7 +1855,7 @@ inline float RunState::poolValue(const std::string& name,std::optional<float> va
  return member==ResourceProperty::Filter?slotFilter(key):resourceProperty(key,member);
 }
 inline float RunState::param(int i,char c){auto it=e.params.find({i,c});return it==e.params.end()?0:it->second;}
-inline float RunState::randomValue(float max){if(max==0)return 0;float sign=max<0?-1.0f:1.0f;float u=e.uniform?e.uniform():0.5f;
+inline float RunState::randomValue(float max){if(max==0)return 0;float sign=max<0?-1.0f:1.0f;float u=e.randomUnit();
  return float(int(u*16777216.0f)&0x00ffffff)/16777216.0f*std::fabs(max)*sign;}
 
 inline void Engine::checkSlot(RunState& s,const std::string& slot,bool together,const std::string& where){
@@ -2060,22 +2125,24 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   };
   const bool dstSpan=shaderRange(key);
   if(dstResource||dstSpan||slotName(key)||key=="this"){
-   static const std::set<std::string> options={"ref","reference","copy","copy_desc","unless_null","raw","stereo","mono","stereo2mono","set_viewport","no_view_cache","resolve_msaa"};
+   static const std::map<std::string,CopyOption> options={{"ref",CopyReference},{"reference",CopyReference},
+    {"copy",CopyData},{"copy_desc",CopyDescription},{"copy_description",CopyDescription},{"unless_null",CopyUnlessNull},
+    {"no_view_cache",CopyNoViewCache},{"set_viewport",CopySetViewport},{"raw",CopyRawView},{"mono",CopyMono},
+    {"resolve_msaa",CopyResolveMsaa},{"stereo",CopyStereo},{"stereo2mono",CopyStereoToMono}};
    auto c=std::make_shared<Bind>();c->where=where;c->line=line.raw;c->ns=ns;c->vulkanCopies=referenceOnly;
    std::string rest=val;
    for(;;){
-    size_t space=rest.find(' ');const auto option=rest.substr(0,space);
-    if(space==std::string::npos||!options.count(option))break;
-    c->options+=(c->options.empty()?"":" ")+option;
-    if(option=="ref"||option=="reference"){c->reference=true;}
-    else if(option=="unless_null"){c->unlessNull=true;}
-    else{c->copyOption=true;c->transform|=option!="copy";}
+    const auto space=rest.find_first_of(" \t");const auto option=options.find(rest.substr(0,space));
+    if(space==std::string::npos||option==options.end())break;
+    c->options|=option->second;
     rest=trim(rest.substr(space+1));
    }
-   // GIMI libraries also put unless_null after the source, e.g. ref ps-t0 unless_null.
-   const auto suffix=rest.find_last_of(" \t");
-   if(suffix!=std::string::npos&&rest.substr(suffix+1)=="unless_null"){
-    c->unlessNull=true;
+   for(;;){
+    const auto suffix=rest.find_last_of(" \t");
+    if(suffix==std::string::npos)break;
+    const auto option=options.find(rest.substr(suffix+1));
+    if(option==options.end())break;
+    c->options|=option->second;
     rest=trim(rest.substr(0,suffix));
    }
    auto missingResource=[&](const std::string& resource){
@@ -2105,8 +2172,9 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     if(!destination)throw ResourceSyntaxError("找不到目标 Pool",0);
     if(rest=="null")return poolCopy(PoolCopy::Unlink,nullptr,destination);
     if(auto* source=pool(rest,ns)){
-     if(c->options=="copy_desc")return poolCopy(PoolCopy::Description,source,destination);
-     if(c->options.empty()||c->reference)return poolCopy(PoolCopy::Alias,source,destination);
+     if(c->options&unmappedCopyOptions)throw ResourceSyntaxError("Pool 不支持该资源格式转换选项",0);
+     if(c->has(CopyDescription))return poolCopy(PoolCopy::Description,source,destination);
+     if(!c->copies())return poolCopy(PoolCopy::Alias,source,destination);
      throw ResourceSyntaxError("Pool 之间仅支持引用及描述复制",0);
     }
     c->dstPool=destination;c->all=true;
@@ -2146,6 +2214,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     c->src=prefix(rest);
     if(!parseRange(rest.substr(c->src.size()+1,rest.size()-c->src.size()-2),c->srcIndex,c->srcLast))return false;
    }else return false;
+   c->inferCopyType();
    if(dstSpan||srcSpan||c->dstLast.root||c->srcLast.root){
     const bool bind=dstSpan&&((c->srcLast.root&&c->srcPool)||(!c->srcPool&&(rest=="null"||istarts(rest,"resource"))));
     const bool fetch=srcSpan&&c->dstLast.root&&c->dstPool;
@@ -2154,7 +2223,7 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
    }
    if(outputSlot(c->dst)||outputSlot(c->src)||backBufferSlot(c->src)||(dstResource&&c->copies())||c->dstPool||c->srcPool){hasRuntimeResources=true;}
    if(referenceOnly&&dstResource&&!c->dstPool){
-    const auto plainSource=c->copies()&&!c->transform&&!c->reference&&resources.count(c->src)?c->src:std::string{};
+    const auto plainSource=c->plainCopy()&&resources.count(c->src)?c->src:std::string{};
     const auto [entry,inserted]=copySources.try_emplace(c->dst,plainSource);
     if(!inserted&&entry->second!=plainSource){entry->second.clear();}
    }
@@ -2499,6 +2568,8 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
  }}
 
 inline void Engine::start(const std::map<std::string,float>& persisted){
+ releasePublicOverrides();
+ for(auto& key:keys)for(auto& preset:key.presets){preset.active=false;}
  for(auto& kv:globals)kv.second.value=initial[kv.first];
  resetFramePresets();
  varTransitions.clear();paramTransitions.clear();globalSaves.clear();globalParamSaves.clear();
@@ -2518,7 +2589,7 @@ inline void Engine::start(const std::map<std::string,float>& persisted){
 inline void Engine::activate(const std::string& name,Preset& p,bool hold){
  if(p.conditional){RunState s(*this);s.bindings=&contextBindings;if(p.condition(s)==0){note(Event::Key,name,"condition not met");return;}}
  note(Event::Key,name,hold?"activate (hold)":"activate");
- if(hold){p.active=true;for(auto& v:p.vars){float val=currentOrTarget(v.first);p.saved[v.first]=val;auto& g=globalSaves[v.first];if(!g.refcount)g.save=val;g.refcount++;}
+ if(hold){p.active=true;for(auto& v:p.vars){float val=currentOrTarget(v.first);p.saved[v.first]=val;auto& g=variableScope(v.first).globalSaves[v.first];if(!g.refcount)g.save=val;g.refcount++;}
   for(auto& v:p.params){float val=currentOrTarget(v.first);p.savedParams[v.first]=val;auto& g=globalParamSaves[v.first];if(!g.refcount)g.save=val;g.refcount++;}}
  schedule(p.vars,p.params,p.transition,p.cosine);
  if(p.run){RunState s(*this);s.bindings=&contextBindings;runList(p.run->pre,s);if(!hold)pendingPost.push_back(&p.run->post);}}
@@ -2526,10 +2597,26 @@ inline void Engine::activate(const std::string& name,Preset& p,bool hold){
 inline void Engine::deactivate(Preset& p){
  if(!p.active)return;
  p.active=false;note(Event::Key,"","deactivate");
- for(auto it=globalSaves.begin();it!=globalSaves.end();){if(p.vars.count(it->first)){if(--it->second.refcount==0){p.saved[it->first]=it->second.save;it=globalSaves.erase(it);continue;}}++it;}
+ for(const auto& v:p.vars){restoreVariable(p,v.first);}
  for(auto it=globalParamSaves.begin();it!=globalParamSaves.end();){if(p.params.count(it->first)){if(--it->second.refcount==0){p.savedParams[it->first]=it->second.save;it=globalParamSaves.erase(it);continue;}}++it;}
  schedule(p.saved,p.savedParams,p.releaseTransition,p.releaseCosine);
  if(p.run){RunState s(*this);s.post=true;s.bindings=&contextBindings;runList(p.run->post,s);}}
+
+inline void Engine::releasePublicOverrides(){
+ if(!publicScope)return;
+ const auto release=[&](Preset& p){
+  if(!p.active)return;
+  p.active=false;
+  for(const auto& [var,value]:p.vars){
+   (void)value;
+   if(&variableScope(var)!=publicScope.get())continue;
+   restoreVariable(p,var);
+   scheduleVariable(var,p.saved.at(var),p.releaseTransition,p.releaseCosine);
+  }
+ };
+ for(auto& key:keys)for(auto& preset:key.presets){release(preset);}
+ for(auto& [name,preset]:framePresets){(void)name;release(preset.settings);}
+}
 
 inline void Engine::frame(double seconds,bool preHandled){
  if(!preHandled){beginFrame(seconds);}
@@ -2589,7 +2676,7 @@ inline void Engine::advanceFrame(){
   if(in.kind==Input::Down){
    if(k.type=="toggle"){if(p.conditional){RunState s(*this);s.bindings=&contextBindings;if(p.condition(s)==0){note(Event::Key,k.name,"toggle: condition not met");continue;}}
     if(p.active)deactivate(p);else activate(k.name,p,true);}
-   else if(k.type=="hold"&&!p.active)activate(k.name,p,true);
+   else if(k.type=="hold"){if(!p.active)activate(k.name,p,true);}
    else activate(k.name,p,false);}
   else if(k.type=="hold")deactivate(p);}
  // XXMI updates named presets in section order after input events and before stepping transitions.

@@ -455,6 +455,40 @@ draw = $value, 0
  if(!sampled.draws.empty()){CHECK_EQ(sampled.draws.front().args.front(),13.f);}
 }
 
+static void sharedOverridesAndRandom(){
+ auto publicEngine=std::make_shared<Engine>();
+ publicEngine->load({{"","namespace = Common\n[Constants]\nglobal persist $held = 3\n"}},true);
+ publicEngine->start();
+ Engine first,second;
+ first.linkPublic(publicEngine);second.linkPublic(publicEngine);
+ first.load({{"","[Constants]\nglobal $local = 1\n[KeyHold]\nkey=H\ntype=hold\n$\\Common\\held = 5\n$local=8\ntransition=1000\n"}},true);
+ second.load({{"","[Constants]\nglobal $local = 9\n[KeyHold]\nkey=H\ntype=hold\n$\\Common\\held = 7\nrelease_transition=1000\n"}},true);
+ first.start();second.start();
+ auto frame=[&](double at){publicEngine->beginFrame(at);first.frame(at);second.frame(at);publicEngine->advanceFrame();publicEngine->finishFrame();};
+ first.keyDown("KeyHold");frame(1);frame(1.5);
+ CHECK_EQ(var(*publicEngine,"$\\common\\held"),4.f);
+ CHECK_EQ(var(second,"$local"),9.f);
+ second.keyDown("KeyHold");frame(1.5);frame(1.75);
+ CHECK_EQ(var(*publicEngine,"$\\common\\held"),7.f);
+ first.keyUp("KeyHold");frame(2);
+ CHECK_EQ(var(*publicEngine,"$\\common\\held"),3.f);
+ second.keyUp("KeyHold");frame(2.25);frame(3.25);
+ CHECK_EQ(var(*publicEngine,"$\\common\\held"),3.f);
+ first.keyDown("KeyHold");frame(4);frame(5);
+ first.releasePublicReferences();frame(6);
+ CHECK_EQ(var(*publicEngine,"$\\common\\held"),3.f);
+
+ Engine random=loaded({{"","[Constants]\nglobal $value = 0\n[Present]\n$value = random(1)\n"}});
+ std::set<float> values;
+ for(int i=0;i<32;i++){random.frame(i);values.insert(var(random,"$value"));}
+ CHECK(values.size()>1&&*values.begin()>=0&&*values.rbegin()<1);
+ random.seedRandom(41);
+ random.frame(33);const auto seeded=var(random,"$value");
+ random.frame(34);CHECK(seeded!=var(random,"$value"));
+ random.seedRandom(41);
+ random.frame(35);CHECK_EQ(var(random,"$value"),seeded);
+}
+
 static void attachmentClearCommands(){
  const std::string ini=R"ini(
 [ResourceMesh]
@@ -515,10 +549,10 @@ global $value = -1
 [TextureOverrideBuffers]
 hash = 11223344
 $seen = 1
-ResourceSource = ref ps-cb0
-ResourceDescription = copy_desc ResourceSource
-ResourceDescription = copy_desc ps-cb1 unless_null
-ResourceSaved = copy ResourceSource
+ResourceSource = no_view_cache ref ps-cb0 unless_null
+ResourceDescription = copy_description no_view_cache ResourceSource
+ResourceDescription = copy_desc ps-cb1 unless_null no_view_cache
+ResourceSaved = ref copy ResourceSource no_view_cache
 ResourceSaved = copy ResourceEmpty unless_null
 store = $value, ResourceSaved, 1
 ResourceOriginalIB = ref ib
@@ -1641,6 +1675,7 @@ endif
 }
 
 int main(){
+ sharedOverridesAndRandom();
  namedPresets();
  resourcePools();
  poolAliasesAndRanges();
