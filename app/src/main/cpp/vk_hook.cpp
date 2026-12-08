@@ -52,6 +52,17 @@
 #include "vk_custom_shader.hpp"
 #endif
 
+#if !defined(VK_VERSION_1_4) && defined(VK_KHR_map_memory2)
+using PFN_vkMapMemory2 = PFN_vkMapMemory2KHR;
+using PFN_vkUnmapMemory2 = PFN_vkUnmapMemory2KHR;
+using VkMemoryMapInfo = VkMemoryMapInfoKHR;
+using VkMemoryUnmapInfo = VkMemoryUnmapInfoKHR;
+#endif
+
+#ifndef VK_API_VERSION_1_4
+#define VK_API_VERSION_1_4 VK_MAKE_API_VERSION(0, 1, 4, 0)
+#endif
+
 namespace {
 // The few Vulkan declarations used (vulkan_core.h; LP64 layout, VKAPI_CALL is empty on arm64).
 using VkResult=int32_t;using PFN=void(*)();
