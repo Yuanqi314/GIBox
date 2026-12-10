@@ -3932,9 +3932,9 @@ static void selectedSkinVerticesTrial(){
  using ms::vkcap::SkinChoiceSnapshot;
  SharedSkin skin;
  skin.mesh->vertices=512;skin.mesh->indexBytes=2;skin.mesh->indices={4,0,63,0,65,0,127,0,240,1,250,1};
- const ms::When left{{"$look"},{{0}}},right{{"$look"},{{1},{2}}};
+ const ms::When left{{"$look"},{{0}}},right{{"$look"},{{1}}},alternateMaterial{{"$look"},{{2}}};
  skin.variants.vars={{"$look",{0,1,2}}};skin.variants.defaults["$look"]=1;
- skin.iniDraws={{{{0,2},left},{{4,2},right}},{{{2,2},left}}};
+ skin.iniDraws={{{{0,2},left},{{4,2},right,{1,~0u,~0u}},{{4,2},alternateMaterial,{2,~0u,~0u}}},{{{2,2},left}}};
  for(auto& rows:skin.iniDraws)for(auto& row:rows){row.vertices=packedRowVertices(*skin.mesh,row.range);}
  auto& capture=T();
  const auto names=capture.skinMods;
@@ -3951,6 +3951,7 @@ static void selectedSkinVerticesTrial(){
  const auto window=skinStorageWindow(rightRange,512,256);
  assert(rightRange.first==496&&rightRange.end==507&&window.first==480&&window.end==507);
  const SkinProduction partial{1,fake<VkBuffer>(777),window};
+ assert(skin.iniDraws[0][1].images!=skin.iniDraws[0][2].images);
  assert(partial.coverage.covers(skinVertexDemand(gpu,skin,0,choose(2,1))));
  assert(partial.coverage.covers(skinVertexDemand(gpu,skin,0,choose(1,2))));
  assert(!partial.coverage.covers(leftRange));
@@ -4151,6 +4152,11 @@ static void skinSubmissionTrial(){
  assert(guarded.failure==SkinOrder::Coverage);
  guarded.needs[0].required={2,3};
  check({{first},{parent},{consumer}},true,queue);
+ auto& past=state.commands.at(parent).second.sharedProduced.at(prior.key);
+ past.coverage={1,3};guarded.needs[1].required={0,1};
+ check({{first},{parent},{consumer}},false,queue);
+ assert(guarded.failure==SkinOrder::Coverage);
+ past.coverage={0,3};guarded.needs[1].required={};
  // A hidden part records just the native indirect fallback.
  guarded.instances.resize(1);args[1].instanceCount=0;
  resolveSkinSubmission(queue,{{first},{parent},{consumer}});
