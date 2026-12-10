@@ -7616,6 +7616,7 @@ bool requestTemporaryGroup(TintDevice& device,const TemporaryImageGroupKey& keys
  return false;
 }
 bool requestTransparencyLayers(TintDevice& device,const TintCmd& command,DeferredRecording& scene,unsigned count){
+ if(!count||count>scene.layers.size())return false;
  // The same graphics queue executes the clears and draws in submission order.
  constexpr uint64_t scope=UINT64_MAX;
  const auto& catalog=device.targets;
@@ -7628,25 +7629,30 @@ bool requestTransparencyLayers(TintDevice& device,const TintCmd& command,Deferre
   keys.emplace_back(scope,std::move(name),*spec);
   return true;
  };
+ // Both geometry layers survive until native scene replay. The sampled depth
+ // and lighting targets are cleared and consumed within each serial replay.
+ if(!add("TexFx transparent sampled depth",{}))return false;
+ for(unsigned j=0;j<scene.layers[0].lighting.size();++j){
+  if(!add("TexFx transparent lighting "+std::to_string(j),0,"r11g11b10_float"))return false;
+ }
  for(unsigned i=0;i<count;++i){
   const auto& side=scene.layers[i];
   const auto prefix="TexFx transparent layer "+std::to_string(i)+"/";
   for(unsigned j=0;j<side.material.size();++j){
    if(!add(prefix+"material "+std::to_string(j),j<3?j:0))return false;
   }
-  if(!add(prefix+"depth",{})||!add(prefix+"sampled depth",{}))return false;
-  for(unsigned j=0;j<side.lighting.size();++j){
-   if(!add(prefix+"lighting "+std::to_string(j),0,"r11g11b10_float"))return false;
-  }
+  if(!add(prefix+"depth",{}))return false;
  }
  if(!requestTemporaryGroup(device,keys))return false;
  size_t next=0;
  const auto take=[&]{return device.temporaryImages.at(keys[next++]).reference;};
+ const auto sampledDepth=take();
+ decltype(DeferredLayer::lighting) lighting{};
+ for(auto& output:lighting){output=take();}
  for(unsigned i=0;i<count;++i){
   auto& side=scene.layers[i];
   for(auto& output:side.material){output=take();}
-  side.depth=take();side.depthSample=take();
-  for(auto& output:side.lighting){output=take();}
+  side.depth=take();side.depthSample=sampledDepth;side.lighting=lighting;
  }
  return true;
 }

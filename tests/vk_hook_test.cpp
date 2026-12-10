@@ -1031,7 +1031,7 @@ static void temporaryGroupBudgetTrial(){
  upBeginCommandBuffer.store(+[](VkCommandBuffer,const VkCommandBufferBeginInfo*)->::VkResult{return VK_SUCCESS;});
  upEndCommandBuffer.store(+[](VkCommandBuffer)->::VkResult{return VK_SUCCESS;});
  upCmdPipelineBarrier.store(+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,
-     uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t count,const VkImageMemoryBarrier*){assert(count==8);});
+     uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t count,const VkImageMemoryBarrier*){assert(count==8||count==5);});
  upCreateFence.store(+[](VkDevice,const VkFenceCreateInfo*,const VkAllocationCallbacks*,VkFence* out)->::VkResult{
   *out=fake<VkFence>(++serial);return VK_SUCCESS;
  });
@@ -1040,34 +1040,65 @@ static void temporaryGroupBudgetTrial(){
  upQueueSubmit.store(+[](VkQueue,uint32_t,const VkSubmitInfo*,VkFence)->::VkResult{++submits;return VK_SUCCESS;});
  TintDevice dev;
  dev.shaders.physical=fake<VkPhysicalDevice>(9912);
+ TintCmd command;
+ command.pool=fake<VkCommandPool>(9913);
+ dev.unprotectedPools.insert(command.pool);dev.families[command.pool]=0;
+ dev.upload.queued=true;dev.upload.usedFamily=0;
+ constexpr VkExtent2D extent{2376,1080};
+ const auto pass=fake<VkRenderPass>(9914);
+ const auto frame=fake<VkFramebuffer>(9915);
+ command.targets={pass,frame,{{0,0},extent},1,2,0,true};
+ auto& targetPass=dev.targets.passes[pass];
+ targetPass.generation=1;
+ auto& subpass=targetPass.subpasses.emplace_back();
+ subpass.colorCount=3;
+ subpass.simpleOutputs=true;
+ auto& targetFrame=dev.targets.framebuffers[frame];
+ targetFrame.size=extent;targetFrame.layers=1;targetFrame.generation=2;
+ for(unsigned i=0;i<4;++i){
+  const auto image=fake<VkImage>(9920+i);
+  const auto imageView=fake<VkImageView>(9930+i);
+  const auto usage=i==3?VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT:VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  const auto attachment=i==3?VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+  const auto format=i==3?VK_FORMAT_D32_SFLOAT:VK_FORMAT_R8G8B8A8_UNORM;
+  const auto aspect=i==3?VK_IMAGE_ASPECT_DEPTH_BIT:VK_IMAGE_ASPECT_COLOR_BIT;
+  const VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,nullptr,0,VK_IMAGE_TYPE_2D,format,
+   {extent.width,extent.height,1},1,1,VK_SAMPLE_COUNT_1_BIT,VK_IMAGE_TILING_OPTIMAL,usage,
+   VK_SHARING_MODE_EXCLUSIVE,0,nullptr,VK_IMAGE_LAYOUT_UNDEFINED};
+  dev.targets.image(image,ci);
+  dev.targets.view(imageView,{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,image,VK_IMAGE_VIEW_TYPE_2D,format,{}, {aspect,0,1,0,1}});
+  targetFrame.views.emplace_back(imageView,dev.targets.views.at(imageView).generation);
+  targetPass.attachments.push_back({0,format,VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_LOAD,VK_ATTACHMENT_STORE_OP_STORE,
+   VK_ATTACHMENT_LOAD_OP_DONT_CARE,VK_ATTACHMENT_STORE_OP_DONT_CARE,attachment,attachment});
+  if(i==3){subpass.depth={i,attachment};}else{subpass.color[i]={i,attachment};}
+ }
  dev.upload.memory.memoryTypeCount=1;
  dev.upload.memory.memoryTypes[0].propertyFlags=VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
- const attachments::ImageSpec spec{VK_FORMAT_R8G8B8A8_UNORM,{2376,1080},VK_SAMPLE_COUNT_1_BIT,
-  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,1,1,{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
- TemporaryImageGroupKey group;
- for(unsigned i=0;i<8;++i){group.emplace_back(70,std::to_string(i),spec);}
- auto doubled=group;
- for(unsigned i=8;i<16;++i){doubled.emplace_back(70,std::to_string(i),spec);}
+ DeferredRecording single,dual;
+ const auto one=[&]{return requestTransparencyLayers(dev,command,single,1);};
+ const auto two=[&]{return requestTransparencyLayers(dev,command,dual,2);};
  const auto tick=[&](uint64_t budget){
   serviceTemporaryImages(device,queue,0,dev,{},budget);
   if(dev.upload.fence){releaseUploadStaging(device,dev.upload);}
   ++dev.upload.clock;
  };
- assert(!requestTemporaryGroup(dev,group));
+ assert(!one()&&dev.temporaryGroups.size()==1&&dev.temporaryGroups.begin()->first.size()==8);
  tick(96ull<<20);
- assert(requestTemporaryGroup(dev,group)&&allocated==8&&submits==1&&dev.temporaryImageBytes==8*bytes);
- const auto first=dev.temporaryImages.at(group.front()).gpu.view;
+ assert(one()&&allocated==8&&submits==1&&dev.temporaryImageBytes==8*bytes);
+ const auto first=single.layers[0].material[0];
  const auto originalCreates=created;
  for(unsigned frame=0;frame<600;++frame){
-  assert(requestTemporaryGroup(dev,group)&&!requestTemporaryGroup(dev,doubled));
+  assert(one()&&!two());
   tick(128ull<<20);
  }
  assert(allocated==8&&submits==1&&created==originalCreates&&dev.temporaryImageBytes==8*bytes);
- for(unsigned frame=0;frame<121&&!requestTemporaryGroup(dev,doubled);++frame)tick(192ull<<20);
- assert(requestTemporaryGroup(dev,doubled)&&allocated==16&&submits==2&&dev.temporaryImageBytes==16*bytes);
- assert(dev.temporaryImages.at(group.front()).gpu.view==first);
- for(unsigned frame=0;frame<600;++frame){assert(requestTemporaryGroup(dev,doubled));tick(192ull<<20);}
- assert(allocated==16&&submits==2);
+ for(unsigned frame=0;frame<121&&!two();++frame)tick(144ull<<20);
+ assert(two()&&allocated==13&&submits==2&&dev.temporaryImageBytes==13*bytes);
+ assert(dual.layers[0].material[0]==first&&dual.layers[0].material[0]!=dual.layers[1].material[0]);
+ assert(dual.layers[0].depth!=dual.layers[1].depth&&dual.layers[0].depthSample==dual.layers[1].depthSample);
+ assert(dual.layers[0].lighting==dual.layers[1].lighting&&single.layers[0].lighting==dual.layers[0].lighting);
+ for(unsigned frame=0;frame<600;++frame){assert(two());tick(144ull<<20);}
+ assert(allocated==13&&submits==2);
  for(const auto& [key,image]:dev.temporaryImages)releaseTemporaryImage(device,dev,image.gpu);
  assert(dev.temporaryImageBytes==0);
  std::cout<<"Vulkan temporary groups: PASS (600 rejected frames without reallocating, existing layer reused, 600 ready frames)\n";
