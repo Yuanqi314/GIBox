@@ -126,6 +126,17 @@ public final class DirectImportTest {
                 require(Json.arr(logic.get("files"),"files",2,2).size()==2,"original INI scope was split");
             }
 
+            File uiCollection=new File(root,"Texture and profile");
+            write(uiCollection,"Texture.ini","[TextureOverrideDiffuse]\nhash = 1d1a05b8\nthis = ResourceDiffuse\n[ResourceDiffuse]\nfilename = Diffuse.png\n");
+            write(uiCollection,"Profile.ini","[ShaderOverrideAvatar]\nhash = 683a3517523f9dee\nps-t0 = ResourceAvatar\n[ResourceAvatar]\nfilename = Avatar.png\n");
+            byte[] png=java.nio.ByteBuffer.allocate(20).putLong(0x89504e470d0a1a0aL).putInt(0).putInt(0x49444154).putInt(0).array();
+            Files.write(new File(uiCollection,"Diffuse.png").toPath(),png);
+            Files.write(new File(uiCollection,"Avatar.png").toPath(),png);
+            File uiOutput=Importer.convertAuto(uiCollection,models,emptyBones,decoder,new StringBuilder(),false).model;
+            List<File> uiParts=ModelManifest.bundleParts(uiOutput);
+            require(uiParts.size()==2&&TextureMod.is(uiParts.get(0))&&LoadingImages.Profile.is(uiParts.get(1)),
+                "independent texture and dedicated UI were not retained together");
+
             float[] weights={1.0f,1.0e-8f,0f,0f};
             int[] indices={1,13,-1,-1};
             ModelConverter.validateIndexedWeights(weights,indices,14);

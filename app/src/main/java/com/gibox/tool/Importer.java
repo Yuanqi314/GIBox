@@ -162,21 +162,23 @@ public final class Importer {
         List<File> entries=new ArrayList<>();
         for(File ini:ModConfig.activeInis(mod))if(ModConfig.executable(ini))entries.add(ini);
         File glider=GliderMod.ini(mod), loading=LoadingImages.ini(mod), profile=LoadingImages.Profile.ini(mod);
-        File special=glider!=null?glider:loading!=null?loading:profile;
-        if(special!=null&&entries.stream().allMatch(special::equals)){
+        int dedicated=(glider!=null?1:0)+(loading!=null?1:0)+(profile!=null?1:0);
+        Set<File> dedicatedInis=new HashSet<>(Arrays.asList(glider,loading,profile));
+        dedicatedInis.remove(null);
+        if(dedicated==1&&entries.stream().allMatch(ini->dedicatedInis.contains(ini)&&!ModConfig.geometry(ini))){
             if(glider!=null)return GliderMod.install(mod,dest,decoder,log);
             if(loading!=null)return LoadingImages.install(mod,dest,decoder,log);
             return LoadingImages.Profile.install(mod,profile,dest,decoder,log);
         }
-        Json.check(!entries.isEmpty(),"未找到可执行的 MOD INI");
+        Json.check(!entries.isEmpty()||dedicated!=0,"未找到可执行的 MOD INI");
         List<File> meshes=new ArrayList<>();
         for(File ini:entries){
             if(!ModConfig.geometry(ini))continue;
             ModelConverter.Ini parsed=new ModelConverter.Ini(ini.getParentFile(),ini);
             if(!ModelConverter.independentGeometry(parsed))meshes.add(ini);
         }
-        File main=meshes.isEmpty()?entries.get(0):meshes.get(0);
-        if(meshes.isEmpty()){
+        File main=meshes.isEmpty()?(entries.isEmpty()?null:entries.get(0)):meshes.get(0);
+        if(meshes.isEmpty()&&dedicated==0){
             ModelConverter.Options options=directOptions(mod,main,shared,use3dm,false);
             options.allTextureInis=true;
             File src=ModConfig.switchedOn(mod,main);
@@ -185,7 +187,7 @@ public final class Importer {
             result.summary="已安装 Vulkan MOD，按原始 INI 匹配 GPU 资源";
             return result;
         }
-        if(meshes.size()==1&&entries.size()==1&&!ModConfig.standaloneTextures(main)){
+        if(meshes.size()==1&&entries.size()==1&&dedicated==0&&!ModConfig.standaloneTextures(main)){
             File src=ModConfig.switchedOn(mod,main);
             if(SceneModels.otherHashes(ModelConverter.overrideHashes(src,main))){
                 return SceneModels.convert(mod,src,main,dest,shared,decoder,log);
@@ -208,37 +210,61 @@ public final class Importer {
                 ModelConverter.convert(mod,null,output,0,options,decoder,log);
                 parts.add(path);
             }
-            File companion=meshes.stream().filter(ModConfig::standaloneTextures).findFirst().orElse(null);
             for(File ini:entries){
-                if(meshes.contains(ini))continue;
-                String path=Integer.toString(parts.size());
-                File output=new File(staging,path);
-                if(ini.equals(glider))GliderMod.install(mod,output,decoder,log);
-                else if(ini.equals(loading))LoadingImages.install(mod,output,decoder,log);
-                else if(ini.equals(profile))LoadingImages.Profile.install(mod,profile,output,decoder,log);
-                else{if(companion==null)companion=ini;continue;}
-                parts.add(path);
+                if(dedicatedInis.contains(ini)||meshes.contains(ini))continue;
+                main=ini;
+                break;
             }
+            File companion=main!=null&&!dedicatedInis.contains(main)&&!meshes.contains(main)?main:
+                meshes.stream().filter(ModConfig::standaloneTextures).findFirst().orElse(null);
             if(companion!=null){
                 String path=Integer.toString(parts.size());
                 File src=ModConfig.switchedOn(mod,companion);
                 ModelConverter.Options options=directOptions(mod,companion,shared,use3dm,true);
                 options.allTextureInis=true;
-                for(File geometry:meshes){
-                    for(ModTargets.Rule rule:ModTargets.rules(geometry)){
-                        if(rule.resource.equals("ib")&&!rule.hash.isEmpty())options.packedHashes.add(rule.hash);
+                for(Object part:parts){
+                    File file=new File(staging,part+"/model.json");
+                    Map<String,Object> model=Json.obj(Json.read(file,4L<<20),"model");
+                    for(Object member:Json.arr(model.get("parts"),"parts",1,64)){
+                        Object draws=Json.obj(member,"part").get("sourceDraws");
+                        if(!(draws instanceof List))continue;
+                        for(Object draw:(List<?>)draws){
+                            Map<String,Object> rule=Json.obj(draw,"draw");
+                            for(String key:new String[]{"ib","logicIb"}){
+                                Object hash=rule.get(key);
+                                if(hash instanceof String)options.packedHashes.add((String)hash);
+                            }
+                        }
+                    }
+                }
+                for(File entry:dedicatedInis){
+                    for(ModTargets.Rule rule:ModTargets.rules(entry)){
+                        if(!rule.hash.isEmpty())options.packedHashes.add(rule.hash);
                     }
                 }
                 TextureMod.install(src,new ModelConverter.Ini(src,companion),0,new File(staging,path),options,decoder,log);
                 parts.add(path);
             }
+            if(glider!=null){
+                String path=Integer.toString(parts.size());
+                GliderMod.install(mod,new File(staging,path),decoder,log);parts.add(path);
+            }
+            if(loading!=null){
+                String path=Integer.toString(parts.size());
+                LoadingImages.install(mod,new File(staging,path),decoder,log);parts.add(path);
+            }
+            if(profile!=null){
+                String path=Integer.toString(parts.size());
+                LoadingImages.Profile.install(mod,profile,new File(staging,path),decoder,log);parts.add(path);
+            }
+            Json.check(!parts.isEmpty()&&parts.size()<=32,"合集转换产物数量无效");
             Map<String,Object> manifest=Json.of("format","gibox-mod-bundle","version",1,"name",name,
                 "generation",UUID.randomUUID().toString(),"parts",parts);
             Files.write(new File(staging,ModelManifest.BUNDLE).toPath(),Json.write(manifest).getBytes(java.nio.charset.StandardCharsets.UTF_8));
             ModelConverter.commit(staging,dest,true);
         }finally{ModelConverter.remove(staging);}
         Result result=new Result();result.model=dest;
-        result.summary="已安装一个 MOD，包含 "+entries.size()+" 份有效 INI";
+        result.summary="已安装一个 MOD，包含原始模型、贴图或 UI 配置";
         return result;
     }
 
