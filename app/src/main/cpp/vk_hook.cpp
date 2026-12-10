@@ -587,6 +587,7 @@ struct TextureGpu {
  VkFormat format=VK_FORMAT_UNDEFINED;unsigned mips=0;uint64_t payload=0,submittedAt=0;
 };
 using TemporaryImageKey=std::tuple<uint64_t,std::string,attachments::ImageSpec>;
+using TemporaryImageGroupKey=std::vector<TemporaryImageKey>;
 using ResumeKey=std::pair<VkRenderPass,uint64_t>;
 using OutputFramebufferKey=std::tuple<ResumeKey,VkFramebuffer,uint64_t,std::vector<std::pair<VkImageView,uint64_t>>,std::optional<uint16_t>,bool>;
 struct OwnedRenderTarget : customShader::RenderTarget {
@@ -637,8 +638,14 @@ struct TemporaryImage {
  TextureGpu gpu;
  migoto::Ref reference;
  uint64_t lastUse=0,retryAt=0;
+ uint64_t retainUntil=0;
  const char* error=nullptr;
  const char* waiting="Vulkan 临时附件尚未就绪";
+};
+struct TemporaryImageGroup {
+ uint64_t lastUse=0,retryAt=0;
+ const char* error=nullptr;
+ bool queued=false;
 };
 struct SkinImageFile {std::string dir,generation;uint64_t size=0;std::string manifest{};};
 struct SkinImage {
@@ -1472,6 +1479,8 @@ struct TintDevice {
  std::map<OutputFramebufferKey,OutputFramebufferRequest> outputFramebufferRequests;
  std::map<TemporaryImageKey,TemporaryImage> temporaryImages;
  std::set<TemporaryImageKey> temporaryRequests;
+ std::map<TemporaryImageGroupKey,TemporaryImageGroup> temporaryGroups;
+ std::map<attachments::ImageSpec,VkDeviceSize> temporaryRequirements;
  std::set<VkFormat> filterableTemporaryAttachments;
  std::map<VkImageView,VkImageView> temporaryDepthViews;
  uint64_t temporaryImageBytes=0;
@@ -2350,10 +2359,8 @@ void freeClone(VkDevice device,TintDevice& dev,std::map<VkDescriptorSet,TintDevi
   dev.clones.erase(it);--dev.allocated;
  }
 }
-void evictImages(VkDevice device,TintDevice& dev,const CommandPins& pins,uint64_t demand,uint64_t limit,bool idle=false){
- auto& u=dev.upload;
- if(u.fence)return; // The current batch may still be writing an image.
- if(!idle&&u.imageBytes<=limit&&demand<=limit-u.imageBytes)return;
+std::set<VkImageView> pinnedImages(const TintDevice& dev,const CommandPins& pins,bool keepWarm=false){
+ const auto& u=dev.upload;
  std::set<VkImageView> pinned;
  for(auto set:pins.sets){
   if(auto clone=dev.clones.find(set);clone!=dev.clones.end()){
@@ -2363,6 +2370,19 @@ void evictImages(VkDevice device,TintDevice& dev,const CommandPins& pins,uint64_
  if(dev.preparingCatalog&&dev.preparingCatalog->gpuPrepared.load(std::memory_order_acquire)){
   for(auto id:dev.preparedImages){if(id<u.images.size()&&u.images[id].view){pinned.insert(u.images[id].view);}}
  }
+ if(keepWarm){
+  for(const auto* workingSet:{&u.protectedWarm,&u.presentWarm}){
+   for(auto id:*workingSet){if(id<u.images.size()&&u.images[id].view){pinned.insert(u.images[id].view);}}
+  }
+ }
+ return pinned;
+}
+void evictImages(VkDevice device,TintDevice& dev,const CommandPins& pins,uint64_t demand,uint64_t limit,
+                 bool idle=false,bool keepWarm=false){
+ auto& u=dev.upload;
+ if(u.fence)return; // The current batch may still be writing an image.
+ if(!idle&&u.imageBytes<=limit&&demand<=limit-u.imageBytes)return;
+ const auto pinned=pinnedImages(dev,pins,keepWarm);
  std::set<VkImageView> warm;
  for(auto id:u.protectedWarm){
   if(id<u.images.size()&&u.images[id].view){warm.insert(u.images[id].view);}
@@ -2544,6 +2564,7 @@ void collectTemporaryImages(VkDevice device,TintDevice& dev,bool pressure,const 
  for(auto it=dev.temporaryImages.begin();it!=dev.temporaryImages.end();){
   const auto& image=it->second;
   if(&image==pending||image.reference.attachmentLease.use_count()>1||dev.temporaryRequests.count(it->first)||
+     dev.upload.clock<image.retainUntil||
      (!pressure&&dev.upload.clock-image.lastUse<120)){
    ++it;continue;
   }
@@ -2700,20 +2721,20 @@ void collectCompositionUniforms(VkDevice device,TintDevice& dev){
   at=dev.compositionUniforms.erase(at);
  }
 }
-migoto::AttachmentAllocation requestTemporaryImage(TintDevice& dev,const TintCmd& command,uint64_t scope,
-                                                  const std::string& name,migoto::AttachmentRef source,
-                                                  std::string_view format,bool storage=false){
+std::optional<attachments::ImageSpec> temporaryImageSpec(TintDevice& dev,const TintCmd& command,
+                                                          migoto::AttachmentRef source,std::string_view format,
+                                                          bool storage=false){
  if(!dev.unprotectedPools.count(command.pool)||!command.targets.inlineCommands||!graphicsRecordingQueue(dev,command)){
-  return {{},"copy_desc 缺少可验证的非受保护 Vulkan 绘制上下文"};
+  return {};
  }
  auto spec=dev.targets.temporarySpec(reinterpret_cast<VkImageView>(uintptr_t(source.view)),source.generation);
- if(!spec)return {{},"copy_desc 的源附件已失效或格式不可用"};
+ if(!spec)return {};
  if(!format.empty()){
   constexpr std::string_view prefix="dxgi_format_";
   if(format.substr(0,prefix.size())==prefix){format.remove_prefix(prefix.size());}
   const auto replacement=iniTypedFormat(format);
   if(replacement==VK_FORMAT_UNDEFINED||spec->range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT){
-   return {{},"当前 Vulkan 仅支持已知颜色附件格式的描述覆盖"};
+   return {};
   }
   spec->format=replacement;
  }
@@ -2726,6 +2747,13 @@ migoto::AttachmentAllocation requestTemporaryImage(TintDevice& dev,const TintCmd
    spec->usage=usage;
   }
  }
+ return spec;
+}
+migoto::AttachmentAllocation requestTemporaryImage(TintDevice& dev,const TintCmd& command,uint64_t scope,
+                                                  const std::string& name,migoto::AttachmentRef source,
+                                                  std::string_view format,bool storage=false){
+ const auto spec=temporaryImageSpec(dev,command,source,format,storage);
+ if(!spec)return {{},"copy_desc 缺少可用的附件描述或绘制上下文"};
  const TemporaryImageKey key{scope,name,*spec};
  auto it=dev.temporaryImages.find(key);
  if(it==dev.temporaryImages.end()){
@@ -2739,70 +2767,28 @@ migoto::AttachmentAllocation requestTemporaryImage(TintDevice& dev,const TintCmd
  if(entry.retryAt<=dev.upload.clock&&dev.temporaryRequests.size()<32){dev.temporaryRequests.insert(key);}
  return {{},entry.waiting};
 }
-void serviceTemporaryImages(VkDevice device,VkQueue queue,uint32_t family,TintDevice& dev,const CommandPins& pins){
- if(dev.temporaryRequests.empty()||dev.upload.fence)return;
- auto job=dev.temporaryRequests.extract(dev.temporaryRequests.begin());
- auto& target=dev.temporaryImages.at(job.value());
- if(dev.upload.clock-target.lastUse>120)return;
- target.retryAt=dev.upload.clock+8;
- const auto& spec=std::get<2>(job.value());
- const auto ci=spec.create();
- const auto getProperties=upGetPhysicalDeviceImageFormatProperties.load();
+bool describesTemporaryImage(VkPhysicalDevice physical,const VkImageCreateInfo& ci){
+ const auto query=upGetPhysicalDeviceImageFormatProperties.load();
  VkImageFormatProperties properties{};
- if(!getProperties||!dev.shaders.physical||
-    getProperties(dev.shaders.physical,ci.format,ci.imageType,ci.tiling,ci.usage,ci.flags,&properties)!=VK_SUCCESS||
-    ci.extent.width>properties.maxExtent.width||ci.extent.height>properties.maxExtent.height||
-    ci.mipLevels>properties.maxMipLevels||ci.arrayLayers>properties.maxArrayLayers||!(properties.sampleCounts&ci.samples)){
-  target.error="设备不支持按源描述创建 Vulkan 临时附件";
-  return;
- }
- const auto lease=std::make_shared<const char>(0);
- TextureGpu image{};
- target.waiting="设备暂时无法分配 Vulkan 临时附件";
- if(upCreateImage.load()(device,&ci,nullptr,&image.image)!=VK_SUCCESS)return;
- VkMemoryRequirements req{};
- upGetImageMemoryRequirements.load()(device,image.image,&req);
- const auto fits=[&]{
-  const auto base=skinBytes(dev)+dev.temporaryImageBytes;
-  return base<=gpuBudget&&req.size<=gpuBudget-base&&dev.upload.imageBytes<=gpuBudget-base-req.size;
- };
- if(!fits()){
-  collectTemporaryImages(device,dev,true,&target);
-  const auto base=skinBytes(dev)+dev.temporaryImageBytes;
-  if(base<=gpuBudget&&req.size<=gpuBudget-base){evictImages(device,dev,pins,req.size,gpuBudget-base);}
- }
- if(!fits()){
-  target.waiting="Vulkan 显存预算不足，临时附件等待回收";
-  destroyGpuImage(device,image);return;
- }
- if(!uploadMemory(device,dev.upload,req,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,image.memory)||
-    upBindImageMemory.load()(device,image.image,image.memory,0)!=VK_SUCCESS){
-  destroyGpuImage(device,image);return;
- }
+ return query&&physical&&query(physical,ci.format,ci.imageType,ci.tiling,ci.usage,ci.flags,&properties)==VK_SUCCESS&&
+        ci.extent.width<=properties.maxExtent.width&&ci.extent.height<=properties.maxExtent.height&&
+        ci.mipLevels<=properties.maxMipLevels&&ci.arrayLayers<=properties.maxArrayLayers&&(properties.sampleCounts&ci.samples);
+}
+void publishTemporaryImage(VkDevice device,TintDevice& dev,const TemporaryImageKey& key,TextureGpu image,
+                           const std::shared_ptr<const void>& lease,bool group){
+ const auto& spec=std::get<2>(key);
+ const auto ci=spec.create();
  const VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,image.image,VK_IMAGE_VIEW_TYPE_2D,
                                  spec.format,{},spec.range};
- if(tintCreateImageView.load()(device,&view,nullptr,&image.view)!=VK_SUCCESS){
-  image.view={};
-  destroyGpuImage(device,image);return;
- }
- // Defined layout from the first submission, with undefined contents until a write. The same graphics queue
- // subsequently executes every command plan that can use this view.
- if(!submitUploadCommands(device,queue,family,dev.upload,[&](VkCommandBuffer command){
-  const VkImageMemoryBarrier transition{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,0,
-   VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,
-   VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,image.image,spec.range};
-  upCmdPipelineBarrier.load()(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,1,&transition);
- })){
-  releaseUploadStaging(device,dev.upload);destroyGpuImage(device,image);return;
- }
- dev.upload.initializingResource=lease;
- image.bytes=req.size;image.format=ci.format;image.mips=ci.mipLevels;
  dev.targets.image(image.image,ci);
  dev.targets.view(image.view,view);
  const auto& captured=dev.targets.views.at(image.view);
+ auto& target=dev.temporaryImages[key];
  target.gpu=image;
  target.reference=migoto::Ref::attached({gpuHandle(image.view),captured.generation});
  target.reference.attachmentLease=lease;
+ target.lastUse=dev.upload.clock;
+ if(group){target.retainUntil=dev.upload.clock+120;}
  if(spec.samples==VK_SAMPLE_COUNT_1_BIT){
   VkFormatProperties format{};
   if(const auto query=upGetPhysicalDeviceFormatProperties.load()){query(dev.shaders.physical,spec.format,&format);}
@@ -2811,14 +2797,150 @@ void serviceTemporaryImages(VkDevice device,VkQueue queue,uint32_t family,TintDe
   if((ci.usage&VK_IMAGE_USAGE_SAMPLED_BIT)&&spec.range.aspectMask==(VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT)){
    auto depth=view;depth.subresourceRange.aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT;
    VkImageView sampled{};
-   if(tintCreateImageView.load()(device,&depth,nullptr,&sampled)==VK_SUCCESS){
-    dev.temporaryDepthViews.emplace(image.view,sampled);
-   }
+   if(tintCreateImageView.load()(device,&depth,nullptr,&sampled)==VK_SUCCESS){dev.temporaryDepthViews.emplace(image.view,sampled);}
   }
  }
- dev.temporaryImageBytes+=req.size;
- T().noteTextureEvent("vulkan-ini-temporary-attachment",std::get<1>(job.value())+" "+std::to_string(ci.extent.width)+"x"+
-                      std::to_string(ci.extent.height)+" format="+std::to_string(ci.format)+" bytes="+std::to_string(req.size));
+ dev.temporaryImageBytes+=image.bytes;
+ T().temporaryAllocations.fetch_add(1,std::memory_order_relaxed);
+ const auto peak=T().temporaryPeakBytes.load(std::memory_order_relaxed);
+ if(dev.temporaryImageBytes>peak){T().temporaryPeakBytes.store(dev.temporaryImageBytes,std::memory_order_relaxed);}
+ T().noteTextureEvent("vulkan-ini-temporary-attachment",std::get<1>(key)+" "+std::to_string(ci.extent.width)+"x"+
+                      std::to_string(ci.extent.height)+" format="+std::to_string(ci.format)+" bytes="+std::to_string(image.bytes));
+}
+bool fitsTemporaryBudget(uint64_t budget,uint64_t base,uint64_t textures,uint64_t demand){
+ return base<=budget&&textures<=budget-base&&demand<=budget-base-textures;
+}
+bool reserveTemporaryImages(VkDevice device,TintDevice& dev,const CommandPins& pins,uint64_t demand,uint64_t budget,
+                            bool group,const TemporaryImage* pending){
+ const auto geometry=skinBytes(dev);
+ if(fitsTemporaryBudget(budget,geometry+dev.temporaryImageBytes,dev.upload.imageBytes,demand))return true;
+ if(group){
+  // Decide whether releasing any idle resources could make room before disturbing the active texture working set.
+  const auto pinned=pinnedImages(dev,pins,true);
+  uint64_t textures=0,temporary=0;
+  for(const auto& [key,image]:dev.upload.resident){if(pinned.count(image.gpu.view)){textures+=image.gpu.bytes;}}
+  for(const auto& [key,image]:dev.temporaryImages){
+   if(image.reference.attachmentLease.use_count()>1||dev.upload.clock<image.retainUntil||dev.temporaryRequests.count(key)){
+    temporary+=image.gpu.bytes;
+   }
+  }
+  const auto shared=dev.temporaryImageBytes;
+  uint64_t reclaimable=0;
+  for(const auto& [key,image]:dev.temporaryImages){reclaimable+=image.gpu.bytes;}
+  if(!fitsTemporaryBudget(budget,geometry+shared-reclaimable+temporary,textures,demand))return false;
+ }
+ collectTemporaryImages(device,dev,true,pending);
+ const auto base=skinBytes(dev)+dev.temporaryImageBytes;
+ if(base<=budget&&demand<=budget-base){evictImages(device,dev,pins,demand,budget-base,false,group);}
+ return fitsTemporaryBudget(budget,base,dev.upload.imageBytes,demand);
+}
+enum class TemporaryResult { Ready, Budget, Unavailable, Unsupported };
+TemporaryResult prepareTemporaryImages(VkDevice device,VkQueue queue,uint32_t family,TintDevice& dev,const CommandPins& pins,
+                                       const TemporaryImageGroupKey& keys,bool group,uint64_t budget,
+                                       const TemporaryImage* pending=nullptr){
+ struct Job {
+  const TemporaryImageKey* key;
+  TextureGpu image{};
+  VkMemoryRequirements requirement{};
+ };
+ struct Jobs {
+  VkDevice device;
+  std::vector<Job> items{};
+  ~Jobs(){for(const auto& job:items){destroyGpuImage(device,job.image);}}
+ } jobs{device};
+ std::vector<std::shared_ptr<const void>> existing;
+ for(const auto& key:keys){
+  const auto at=dev.temporaryImages.find(key);
+  if(at!=dev.temporaryImages.end()&&at->second.gpu.view){
+   existing.push_back(at->second.reference.attachmentLease);
+   continue;
+  }
+  jobs.items.push_back({&key});
+ }
+ if(jobs.items.empty())return TemporaryResult::Ready;
+ const auto create=[&](Job& job){
+  const auto ci=std::get<2>(*job.key).create();
+  if(!describesTemporaryImage(dev.shaders.physical,ci))return TemporaryResult::Unsupported;
+  if(upCreateImage.load()(device,&ci,nullptr,&job.image.image)!=VK_SUCCESS)return TemporaryResult::Unavailable;
+  upGetImageMemoryRequirements.load()(device,job.image.image,&job.requirement);
+  if(dev.temporaryRequirements.size()<128){
+   dev.temporaryRequirements.insert_or_assign(std::get<2>(*job.key),job.requirement.size);
+  }
+  return TemporaryResult::Ready;
+ };
+ uint64_t demand=0;
+ for(auto& job:jobs.items){
+  const auto known=dev.temporaryRequirements.find(std::get<2>(*job.key));
+  if(known!=dev.temporaryRequirements.end()){demand+=known->second;continue;}
+  if(const auto status=create(job);status!=TemporaryResult::Ready)return status;
+  demand+=job.requirement.size;
+ }
+ if(!reserveTemporaryImages(device,dev,pins,demand,budget,group,pending))return TemporaryResult::Budget;
+ demand=0;
+ for(auto& job:jobs.items){
+  if(!job.image.image){if(const auto status=create(job);status!=TemporaryResult::Ready)return status;}
+  demand+=job.requirement.size;
+ }
+ if(!fitsTemporaryBudget(budget,skinBytes(dev)+dev.temporaryImageBytes,dev.upload.imageBytes,demand))return TemporaryResult::Budget;
+ auto leases=std::make_shared<std::vector<std::shared_ptr<const void>>>();
+ leases->reserve(jobs.items.size());
+ std::vector<VkImageMemoryBarrier> transitions;
+ transitions.reserve(jobs.items.size());
+ for(auto& job:jobs.items){
+  const auto& spec=std::get<2>(*job.key);
+  auto& image=job.image;
+  const auto& req=job.requirement;
+  if(!uploadMemory(device,dev.upload,req,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,image.memory)||
+     upBindImageMemory.load()(device,image.image,image.memory,0)!=VK_SUCCESS)return TemporaryResult::Unavailable;
+  const VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,image.image,VK_IMAGE_VIEW_TYPE_2D,
+                                   spec.format,{},spec.range};
+  if(tintCreateImageView.load()(device,&view,nullptr,&image.view)!=VK_SUCCESS){
+   image.view={};return TemporaryResult::Unavailable;
+  }
+  image.bytes=req.size;image.format=spec.format;image.mips=spec.mips;
+  leases->push_back(std::make_shared<const char>(0));
+  transitions.push_back({VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,0,VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,
+   VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,image.image,spec.range});
+ }
+ if(!submitUploadCommands(device,queue,family,dev.upload,[&](VkCommandBuffer command){
+  upCmdPipelineBarrier.load()(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                              0,0,nullptr,0,nullptr,uint32_t(transitions.size()),transitions.data());
+ })){
+  releaseUploadStaging(device,dev.upload);return TemporaryResult::Unavailable;
+ }
+ dev.upload.initializingResource=leases;
+ for(size_t i=0;i<jobs.items.size();++i){
+  auto& job=jobs.items[i];publishTemporaryImage(device,dev,*job.key,std::exchange(job.image,{}),(*leases)[i],group);
+ }
+ return TemporaryResult::Ready;
+}
+void serviceTemporaryImages(VkDevice device,VkQueue queue,uint32_t family,TintDevice& dev,const CommandPins& pins,
+                            uint64_t budget=gpuBudget){
+ if(dev.upload.fence)return;
+ for(auto& [keys,group]:dev.temporaryGroups){
+  if(!group.queued)continue;
+  group.queued=false;
+  if(dev.upload.clock-group.lastUse>120)continue;
+  const auto status=prepareTemporaryImages(device,queue,family,dev,pins,keys,true,budget);
+  if(status==TemporaryResult::Unsupported){group.error="透明附件组包含设备不支持的格式";}
+  if(status==TemporaryResult::Budget){
+   T().temporaryBudgetFallbacks.fetch_add(1,std::memory_order_relaxed);
+   group.retryAt=dev.upload.clock+120;
+  }
+  if(status==TemporaryResult::Unavailable){group.retryAt=dev.upload.clock+120;}
+  return;
+ }
+ if(dev.temporaryRequests.empty())return;
+ auto job=dev.temporaryRequests.extract(dev.temporaryRequests.begin());
+ auto& target=dev.temporaryImages.at(job.value());
+ if(dev.upload.clock-target.lastUse>120)return;
+ target.retryAt=dev.upload.clock+8;
+ switch(prepareTemporaryImages(device,queue,family,dev,pins,{job.value()},false,budget,&target)){
+  case TemporaryResult::Unsupported:target.error="设备不支持按源描述创建 Vulkan 临时附件";break;
+  case TemporaryResult::Budget:target.waiting="Vulkan 显存预算不足，临时附件等待回收";break;
+  case TemporaryResult::Unavailable:target.waiting="设备暂时无法分配 Vulkan 临时附件";break;
+  case TemporaryResult::Ready:break;
+ }
 }
 void serviceSkinImages(VkDevice device,VkQueue queue,uint32_t family,TintDevice& dev,const CommandPins& pins,uint64_t limit){
  auto& u=dev.upload;
@@ -3445,6 +3567,8 @@ void serviceUploads(VkQueue queue){
       it->second.pendingTexelViews.empty()&&
       it->second.shaders.parameterImageRequests.empty()&&
       !it->second.compositionRequested&&
+      std::none_of(it->second.temporaryGroups.begin(),it->second.temporaryGroups.end(),
+                   [](const auto& entry){return entry.second.queued;})&&
       it->second.temporaryRequests.empty()&&it->second.temporaryBufferRequests.empty()&&it->second.resumeRequests.empty()&&
       it->second.outputFramebufferRequests.empty()&&
       u.requested.empty()&&u.warm.empty()&&
@@ -3471,6 +3595,10 @@ void serviceUploads(VkQueue queue){
    if(maintenance||staging){collectGpuResources(d,it->second,pins);}
    if(maintenance){
     collectTemporaryImages(d,dev,false);collectTemporaryBuffers(d,dev,pins,false);collectResumedPasses(d,dev);
+    for(auto it=dev.temporaryGroups.begin();it!=dev.temporaryGroups.end();){
+     if(!it->second.queued&&u.clock-it->second.lastUse>=300){it=dev.temporaryGroups.erase(it);}
+     else{++it;}
+    }
     collectParameterImages(d,dev);
     collectCompositionUniforms(d,dev);
    }
@@ -7435,32 +7563,58 @@ std::optional<RecordedTemporaryClear> clearSceneImage(const TintDevice& device,c
  else if(!gpuCmdClearDepthStencilImage.load())return {};
  return RecordedTemporaryClear{view.image,view.range,aspects,{}, {},resource.attachmentLease};
 }
+bool requestTemporaryGroup(TintDevice& device,const TemporaryImageGroupKey& keys){
+ const auto ready=std::all_of(keys.begin(),keys.end(),[&](const auto& key){
+  const auto found=device.temporaryImages.find(key);
+  return found!=device.temporaryImages.end()&&found->second.gpu.view;
+ });
+ const auto now=device.upload.clock;
+ if(ready){
+  for(const auto& key:keys){
+   auto& image=device.temporaryImages.at(key);image.lastUse=now;image.retainUntil=now+120;
+  }
+  return true;
+ }
+ if(device.temporaryGroups.size()>=32&&!device.temporaryGroups.count(keys))return false;
+ auto& group=device.temporaryGroups[keys];
+ group.lastUse=now;
+ if(!group.error&&now>=group.retryAt){group.queued=true;}
+ return false;
+}
 bool requestTransparencyLayers(TintDevice& device,const TintCmd& command,DeferredRecording& scene,unsigned count){
  // The same graphics queue executes the clears and draws in submission order.
  constexpr uint64_t scope=UINT64_MAX;
  const auto& catalog=device.targets;
- const auto allocate=[&](std::string name,std::optional<unsigned> slot,std::string_view format={}){
+ TemporaryImageGroupKey keys;
+ const auto add=[&](std::string name,std::optional<unsigned> slot,std::string_view format={}){
   const auto source=sceneOutputRef(catalog,command.targets,slot);
-  return source.kind==migoto::Ref::Attachment?
-   requestTemporaryImage(device,command,scope,name,source.attachment,format).ref:migoto::Ref{};
+  if(source.kind!=migoto::Ref::Attachment)return false;
+  const auto spec=temporaryImageSpec(device,command,source.attachment,format);
+  if(!spec)return false;
+  keys.emplace_back(scope,std::move(name),*spec);
+  return true;
  };
- bool ready=true;
  for(unsigned i=0;i<count;++i){
-  auto& side=scene.layers[i];
+  const auto& side=scene.layers[i];
   const auto prefix="TexFx transparent layer "+std::to_string(i)+"/";
   for(unsigned j=0;j<side.material.size();++j){
-   side.material[j]=allocate(prefix+"material "+std::to_string(j),j<3?j:0);
-   ready&=side.material[j].kind==migoto::Ref::Attachment;
+   if(!add(prefix+"material "+std::to_string(j),j<3?j:0))return false;
   }
-  side.depth=allocate(prefix+"depth",{});
-  side.depthSample=allocate(prefix+"sampled depth",{});
-  ready&=side.depth.kind==migoto::Ref::Attachment&&side.depthSample.kind==migoto::Ref::Attachment;
+  if(!add(prefix+"depth",{})||!add(prefix+"sampled depth",{}))return false;
   for(unsigned j=0;j<side.lighting.size();++j){
-   side.lighting[j]=allocate(prefix+"lighting "+std::to_string(j),0,"r11g11b10_float");
-   ready&=side.lighting[j].kind==migoto::Ref::Attachment;
+   if(!add(prefix+"lighting "+std::to_string(j),0,"r11g11b10_float"))return false;
   }
  }
- return ready;
+ if(!requestTemporaryGroup(device,keys))return false;
+ size_t next=0;
+ const auto take=[&]{return device.temporaryImages.at(keys[next++]).reference;};
+ for(unsigned i=0;i<count;++i){
+  auto& side=scene.layers[i];
+  for(auto& output:side.material){output=take();}
+  side.depth=take();side.depthSample=take();
+  for(auto& output:side.lighting){output=take();}
+ }
+ return true;
 }
 const customShader::ShaderPtr& sceneCull(bool back){
  static const auto make=[](VkCullModeFlags mode){

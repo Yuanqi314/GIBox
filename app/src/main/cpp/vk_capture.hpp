@@ -1336,6 +1336,7 @@ public:
  std::atomic<bool> indexedDrawSeen{false};
  std::atomic<uint64_t> deviceCreates{0},queueSubmits{0};
  std::atomic<uint64_t> gpuTextureBytes{0},gpuGeometryBytes{0},gpuEvictions{0},gpuDescriptorSets{0};
+ std::atomic<uint64_t> temporaryAllocations{0},temporaryPeakBytes{0},temporaryBudgetFallbacks{0};
  std::atomic<uint64_t> computeDispatches{0},skinKernelDispatches{0},skinOutputCaptures{0};
  std::atomic<uint64_t> earlySkinMatches{0},nativeSkinReused{0},sharedPoseDraws{0};
  std::array<std::atomic<uint64_t>,2> tintDraws{},tintMisses{};

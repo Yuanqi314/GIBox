@@ -545,6 +545,9 @@ struct Runtime::Impl {
         std::to_string(capture.gpuGeometryBytes.load(std::memory_order_relaxed)>>10)+" KiB，描述符 "+
         std::to_string(capture.gpuDescriptorSets.load(std::memory_order_relaxed))+" 个，已回收贴图 "+
         std::to_string(capture.gpuEvictions.load(std::memory_order_relaxed))+" 个");
+    log("vulkan-temporary-images","allocations="+std::to_string(capture.temporaryAllocations.load(std::memory_order_relaxed))+
+        " peak_bytes="+std::to_string(capture.temporaryPeakBytes.load(std::memory_order_relaxed))+
+        " group_budget_fallbacks="+std::to_string(capture.temporaryBudgetFallbacks.load(std::memory_order_relaxed)));
    }
    for(const auto& p:capture.drawStats()){targets+=(targets.empty()?"":"，")+hex8(p.hash)+"：上传 "+std::to_string(p.uploads)+" / 绘制样本 "+std::to_string(p.draws);}
    log("vulkan-draw-status","函数查询已包装 "+std::to_string(stats.wrapped)+
