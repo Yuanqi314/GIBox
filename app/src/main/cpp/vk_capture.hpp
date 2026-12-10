@@ -268,6 +268,7 @@ struct ShaderDrawSample {
  std::optional<EvidenceCall> evidence{};
 };
 enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,PoseOrder,Total};
+enum class SkinOrder : unsigned {Ready,Recording,Previous,SubmitContext,HostAccess,MissingWriter,Overwritten,Identity,Total};
 enum class SkinPhase : unsigned {Index,Textures,Association,Pose,FirstDraw,Total};
 using SkinChoices=std::map<std::string,std::map<std::string,int>>;
 using SkinChoiceEdits=std::map<std::string,std::map<std::string,uint64_t>>;
@@ -344,7 +345,7 @@ inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t wor
 struct RenderPerf {
  using Clock=std::chrono::steady_clock;
  enum Time { Resources,Ini,Plan,LockWait,LockHeld,Unity,Submit,TimeCount };
- enum Count { CrcCalls,CrcBytes,CrcNs,MappedEqual,SkinHit,SkinMiss,SkinUnmatched,
+ enum Count { CrcCalls,CrcBytes,CrcNs,MappedEqual,MappedResourceEqual,SkinHit,SkinMiss,SkinUnmatched,
               DrawHit,DrawMiss,DrawBinding,DrawContent,DrawOverflow,CountCount };
  std::atomic<bool> enabled{false};
  std::array<std::atomic<uint64_t>,CountCount> counts{};
@@ -376,8 +377,9 @@ struct RenderPerf {
   frameNs.fetch_add(ns,std::memory_order_relaxed);
  }
  std::string report(){
-  constexpr const char* names[]={"mapped_crc_calls","mapped_crc_bytes","mapped_crc_ns","mapped_unchanged",
+  constexpr const char* names[]={"mapped_crc_calls","mapped_crc_bytes","mapped_crc_ns","mapped_unchanged","mapped_resource_unchanged",
    "skin_cache_hit","skin_cache_miss","skin_unmatched","draw_cache_hit","draw_cache_miss","draw_binding_changed","draw_resource_changed","draw_overflow"};
+  static_assert(std::size(names)==CountCount);
   constexpr const char* timing[]={"collect","ini","plan","lock_wait","lock_held","unity_scan","submit"};
   std::string line;
   std::array<uint64_t,CountCount> measured{};
@@ -497,9 +499,16 @@ private:
  std::unordered_set<uint64_t> pcIndexBytes16,pcIndexBytes32;
  uint64_t bufferGeneration=0,writeSerial=0;
  uint64_t graphicsEpoch=1,resourceVersion=0;
- struct MappedHash {uint64_t generation,mapping;std::vector<uint8_t> data;uint32_t hash=0;uint64_t offset=0;};
- std::unordered_map<uint64_t,MappedHash> mappedSkin;
- size_t mappedSkinBytes=0;
+ struct MappedHash {
+  uint64_t generation=0,mapping=0,revision=0,used=0;
+  std::vector<uint8_t> data;
+  uint32_t hash=0;
+ };
+ using MappedRange=std::tuple<uint64_t,uint64_t,uint64_t>; // buffer, offset, exact hashed byte count
+ std::map<MappedRange,MappedHash> mappedHashes;
+ size_t mappedHashBytes=0;
+ uint64_t mappedHashClock=0;
+ static constexpr size_t mappedHashBudget=16u<<20;
  static constexpr uint32_t indexUsage=0x40,transferSrc=0x1,resourceUsages=0xf0;
  // Transfer destinations readable through ordinary descriptors or geometry. Storage, device address, and
  // extension-specific writable uses require a separate proof of the most recent writer.
@@ -537,6 +546,30 @@ private:
   const auto hash=crc32c(0,bytes,size);
   perf.count(RenderPerf::CrcCalls);perf.count(RenderPerf::CrcBytes,size);perf.count(RenderPerf::CrcNs,RenderPerf::nanos()-start);
   return hash;
+ }
+ std::optional<uint32_t> equalMappedHash(const MappedRange& key,const Buffer& buffer,const uint8_t* address){
+  const auto at=mappedHashes.find(key);
+  if(at==mappedHashes.end())return {};
+  auto& cached=at->second;
+  if(cached.generation!=buffer.generation||cached.mapping!=maps.at(buffer.memory).version||
+     cached.revision!=buffer.skinRevision||std::memcmp(cached.data.data(),address,cached.data.size()))return {};
+  cached.used=++mappedHashClock;
+  return cached.hash;
+ }
+ void rememberMappedHash(const MappedRange& key,MappedHash snapshot){
+  if(snapshot.data.size()>mappedHashBudget)return;
+  if(const auto previous=mappedHashes.find(key);previous!=mappedHashes.end()){
+   mappedHashBytes-=previous->second.data.size();mappedHashes.erase(previous);
+  }
+  while(mappedHashBytes+snapshot.data.size()>mappedHashBudget||mappedHashes.size()>=128){
+   const auto oldest=std::min_element(mappedHashes.begin(),mappedHashes.end(),[](const auto& a,const auto& b){
+    return a.second.used<b.second.used;
+   });
+   mappedHashBytes-=oldest->second.data.size();mappedHashes.erase(oldest);
+  }
+  snapshot.used=++mappedHashClock;
+  mappedHashBytes+=snapshot.data.size();
+  mappedHashes.emplace(key,std::move(snapshot));
  }
  void remember(const PendingWrite& w){
   if(w.image){auto i=images.find(w.handle);if(i==images.end()||i->second.generation!=w.generation)return;
@@ -618,7 +651,16 @@ private:
    return write.generation==b.generation&&overlaps(ref.offset,n,write.offset,write.size);
   }))return use(w->offset,w->size)?w->hash:std::nullopt;
   const auto limit=(ref.kind==ResourceKind::Constant||ref.kind==ResourceKind::Storage)&&!staging?65536:maxBlob;
-  if(useMapped&&n<=limit)if(const auto* p=host(b,ref.offset,n))return mappedCrc(p,size_t(n));
+  if(useMapped&&n<=limit)if(const auto* p=host(b,ref.offset,n)){
+   if(n<4096||n>mappedHashBudget)return mappedCrc(p,size_t(n));
+   const MappedRange key{ref.handle,ref.offset,n};
+   if(const auto hash=equalMappedHash(key,b,p)){perf.count(RenderPerf::MappedResourceEqual);return hash;}
+   MappedHash snapshot{b.generation,maps.at(b.memory).version,b.skinRevision,0,{p,p+n}};
+   const auto hash=mappedCrc(snapshot.data.data(),size_t(n));
+   snapshot.hash=hash;
+   rememberMappedHash(key,std::move(snapshot));
+   return hash;
+  }
   for(auto it=b.signatures.rbegin();it!=b.signatures.rend();++it)if(use(it->offset,it->size))return it->hash;
   return {};
  }
@@ -1110,15 +1152,12 @@ public:
     identity.hash=bufferResource(command,{ResourceKind::Vertex,handle,offset,bytes},true,false);
     return identity;
    }
-   snapshot.generation=input.generation;snapshot.mapping=maps.at(input.memory).version;
-   const auto existing=mappedSkin.find(handle);
-   if(existing!=mappedSkin.end()&&existing->second.generation==snapshot.generation&&
-      existing->second.mapping==snapshot.mapping&&existing->second.offset==offset&&existing->second.data.size()==bytes&&
-      !std::memcmp(existing->second.data.data(),address,size_t(bytes))){
-    identity.hash=existing->second.hash;perf.count(RenderPerf::MappedEqual);return identity;
+   snapshot.generation=input.generation;snapshot.mapping=maps.at(input.memory).version;snapshot.revision=input.skinRevision;
+   if(const auto hash=equalMappedHash({handle,offset,bytes},input,address)){
+    identity.hash=hash;perf.count(RenderPerf::MappedEqual);return identity;
    }
    // Copy while vkUnmapMemory/vkFreeMemory cannot retire the address. CRC only traverses the owned copy.
-   snapshot.offset=offset;snapshot.data.assign(address,address+bytes);
+   snapshot.data.assign(address,address+bytes);
   }
   snapshot.hash=mappedCrc(snapshot.data.data(),snapshot.data.size());
   std::lock_guard<std::mutex> lock(m);
@@ -1129,15 +1168,7 @@ public:
   const auto mapping=maps.find(current->second.memory);
   if(mapping==maps.end()||mapping->second.version!=snapshot.mapping)return {};
   identity.hash=snapshot.hash;
-  constexpr size_t budget=16u<<20;
-  if(snapshot.data.size()<=budget){
-   if(auto old=mappedSkin.find(handle);old!=mappedSkin.end()){
-    mappedSkinBytes-=old->second.data.size();mappedSkin.erase(old);
-   }
-   if(mappedSkinBytes+snapshot.data.size()>budget){mappedSkin.clear();mappedSkinBytes=0;}
-   const auto size=snapshot.data.size();
-   mappedSkin.emplace(handle,std::move(snapshot));mappedSkinBytes+=size;
-  }
+  rememberMappedHash({handle,offset,bytes},std::move(snapshot));
   return identity;
  }
  bool equalMappedBuffer(uintptr_t command,uint64_t handle,const void* bytes,size_t length,uint64_t offset=0){
@@ -1330,6 +1361,7 @@ public:
   uint64_t absent=0;slot.compare_exchange_strong(absent,uint64_t(now),std::memory_order_relaxed);
  }
  std::array<std::atomic<uint64_t>,unsigned(SkinMiss::Total)> skinMisses{};
+ std::array<std::atomic<uint64_t>,unsigned(SkinOrder::Total)> skinOrderFailures{};
  std::deque<std::atomic<uint32_t>> skinBoneErrors; // required in high bits, live palette in low bits
  std::atomic<bool> tintOn{false};
  std::atomic<int> textureUpload{0}; // 0 waiting, 1 queued on the only graphics queue, -1 failed
@@ -1461,6 +1493,10 @@ private:
  }
 public:
  void noteSkinMiss(SkinMiss why){skinMisses[unsigned(why)].fetch_add(1,std::memory_order_relaxed);}
+ void noteSkinOrder(SkinOrder why){
+  noteSkinMiss(SkinMiss::PoseOrder);
+  skinOrderFailures[unsigned(why)].fetch_add(1,std::memory_order_relaxed);
+ }
  void noteSkinLayout(unsigned profile,uintptr_t pipeline,const char* details){
   std::lock_guard<std::mutex> lock(m);
   if(skinLayoutMisses.size()<48)skinLayoutMisses.push_back({profile,pipeline,details});
@@ -1515,7 +1551,9 @@ public:
  }
  void destroyed(uint64_t buffer){std::lock_guard<std::mutex> l(m);if(auto old=buffers.find(buffer);old!=buffers.end()){
    unindexBinding(buffer,old->second);buffers.erase(old);++resourceVersion;}
-  if(auto old=mappedSkin.find(buffer);old!=mappedSkin.end()){mappedSkinBytes-=old->second.data.size();mappedSkin.erase(old);}}
+  for(auto it=mappedHashes.lower_bound({buffer,0,0});it!=mappedHashes.end()&&std::get<0>(it->first)==buffer;){
+   mappedHashBytes-=it->second.data.size();it=mappedHashes.erase(it);
+  }}
  void bound(uint64_t buffer,uint64_t memory,uint64_t offset){
   std::lock_guard<std::mutex> l(m);auto b=buffers.find(buffer);if(b==buffers.end())return;
   unindexBinding(buffer,b->second);

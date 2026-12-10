@@ -568,6 +568,15 @@ struct Runtime::Impl {
     for(size_t i=0;i<std::size(reasons);i++){
      const auto n=capture.skinMisses[i].load(std::memory_order_relaxed);if(n)models+="；"+std::string(reasons[i])+" "+std::to_string(n);
     }
+    static constexpr const char* orderReasons[]={"ready","recording","previous_pose","submit_context","host_access",
+                                                "missing_writer","overwritten","identity"};
+    static_assert(std::size(orderReasons)==unsigned(vkcap::SkinOrder::Total));
+    std::string order;
+    for(size_t i=1;i<std::size(orderReasons);++i){
+     const auto n=capture.skinOrderFailures[i].load(std::memory_order_relaxed);
+     if(n){order+=" "+std::string(orderReasons[i])+"="+std::to_string(n);}
+    }
+    if(!order.empty()){log("vulkan-skin-order",order.substr(1));}
     const bool ready=capture.skinBackendReady();
     log("vulkan-skin-status",std::string(!std::atomic_load(&capture.activeSkins)->empty()?"开启":"关闭")+
      (upload==1?"，资源已排入队列":upload<0?"，资源准备失败":"，等待上传")+

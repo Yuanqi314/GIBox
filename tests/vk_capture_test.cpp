@@ -325,4 +325,26 @@ int main(){
   recorded.updated(first,buffer,12,4,nullptr,word);
   assert(!recorded.recordedBufferValue(first,*view,4));
  }
+ {
+  Tracker tracker;tracker.hotReload=true;tracker.perf.enabled=true;
+  constexpr size_t bytes=349024;
+  std::vector<uint8_t> input(bytes*2,42);
+  tracker.created(100,2*bytes,0x80);tracker.bound(100,101,0);
+  tracker.mapped(101,0,input.size(),input.data());
+  tracker.bindVertex(12,0,100,0,bytes);tracker.bindVertex(12,1,100,bytes,bytes);
+  const auto expected=crc32c(0,input.data(),bytes);
+  for(unsigned i=0;i<6480;++i){assert(tracker.boundResource(12,{ResourceKind::Vertex,0,i&1})==expected);}
+  assert(tracker.perf.counts[RenderPerf::CrcBytes].load()==2*bytes);
+  assert(tracker.perf.counts[RenderPerf::MappedResourceEqual].load()==6478);
+  input.back()=43;
+  const auto changed=crc32c(0,input.data()+bytes,bytes);
+  assert(tracker.boundResource(12,{ResourceKind::Vertex,0,1})==changed&&changed!=expected);
+  assert(tracker.boundResource(12,{ResourceKind::Vertex,0,0})==expected);
+  assert(tracker.perf.counts[RenderPerf::CrcCalls].load()==3);
+  tracker.unmapped(101);tracker.mapped(101,0,input.size(),input.data());
+  assert(tracker.boundResource(12,{ResourceKind::Vertex,0,1})==changed);
+  assert(tracker.perf.counts[RenderPerf::CrcCalls].load()==4);
+  tracker.destroyed(100);tracker.freedMemory(101);
+  std::cout<<"Vulkan mapped resource CRC: PASS (6480 identical reads, two CRCs, byte change and remap revalidated)\n";
+ }
  std::cout<<"Vulkan resource and draw tracking: PASS (PC IB aliases, all six Vulkan resource kinds, dynamic offsets, submissions, and lifetime)\n";}
