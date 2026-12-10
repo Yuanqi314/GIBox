@@ -51,6 +51,7 @@ run([java,'com.sun.tools.javac.Main','--release','8','-cp',stubclasses,'-d',clas
 run([java,'-cp',classes,'com.gibox.tool.ConverterTest',out/'core_test'])
 run([java,'-cp',classes,'com.gibox.tool.DocumentPathsTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.DeviceHashesTest'])
+run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.DirectImportTest',root/'app/src/main/assets'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.SharedModsTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.BundledLibrariesTest'])
 run([java,'-cp',os.pathsep.join([str(classes),str(stubclasses)]),'com.gibox.tool.ExternalLibrariesTest'])

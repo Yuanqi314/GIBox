@@ -359,7 +359,7 @@ inline TextureMod parseMod(const std::string& text,const std::string& dir){Json 
  const auto version=num(j,"version",0);
  require(version==1||version==2||version==3,"纯贴图 MOD 版本 "+std::to_string(version)+" 不受支持");
  TextureMod m;m.name=str(j,"name");m.generation=str(j,"generation");require(!m.name.empty()&&!m.generation.empty(),"纯贴图 MOD 的名称或生成号无效");
- auto c=num(j.at("character"),"id",0);require(validCharacter(c),"纯贴图 MOD 的角色无效");m.character=unsigned(c);
+ auto c=num(j.at("character"),"id",0);require(c==0||validCharacter(c),"纯贴图 MOD 的角色无效");m.character=unsigned(c);
  const auto& v=j.at("variants");require(v.type==Json::Object,"纯贴图 MOD 的款式无效");const auto& d=v.at("default");
  if(v.at("vars").type==Json::Array)for(auto& x:v.at("vars").array){auto n=str(x,"name");require(n.size()>1&&n[0]=='$'&&!m.vars.count(n),"纯贴图 MOD 的变量无效");auto& vals=m.vars[n];
   const auto& a=x.at("values");require(a.type==Json::Array&&!a.array.empty()&&a.array.size()<=64,"纯贴图 MOD 的取值无效："+n);for(auto& k:a.array){require(k.type==Json::Number&&std::floor(k.number)==k.number&&std::fabs(k.number)<=1000000,"纯贴图 MOD 的值无效："+n);vals.push_back(int(k.number));}

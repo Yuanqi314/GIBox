@@ -17,7 +17,7 @@ final class TextureIni {
     private final List<String> shaderErrors = new ArrayList<>();
     File libraryIncludes,bundledIncludes,managedIncludes;
     boolean hasOverrides,hasPresent;
-    private boolean managed;
+    private boolean managed,sharedIni;
     private int bytes;
 
     private TextureIni(File root) throws Exception { this.root=root.getCanonicalFile(); }
@@ -69,17 +69,28 @@ final class TextureIni {
 
     static TextureIni read(File root,File entry,Map<String,Object> doc,StringBuilder log,boolean component,
                            boolean managed) throws Exception {
+        return read(root,entry,doc,log,component,managed,false);
+    }
+
+    static TextureIni read(File root,File entry,Map<String,Object> doc,StringBuilder log,boolean component,
+                           boolean managed,boolean allActive) throws Exception {
+        return read(root,entry,doc,log,component,managed,allActive,false);
+    }
+
+    static TextureIni read(File root,File entry,Map<String,Object> doc,StringBuilder log,boolean component,
+                           boolean managed,boolean allActive,boolean sharedIni) throws Exception {
         TextureIni ini=new TextureIni(root);
         ini.managed=managed;
+        ini.sharedIni=sharedIni;
         if(!component)ini.add(entry.getCanonicalFile(),log);
-        List<File> helpers=ModConfig.allInis(root);
+        List<File> helpers=allActive?ModConfig.activeInis(root):ModConfig.allInis(root);
         helpers.sort(Comparator.comparing(File::getAbsolutePath));
         for(File helper:helpers){
             File file=helper.getCanonicalFile();
             if(ini.sources.containsKey(file)||!Importer.inside(file,root))continue;
             String source=ModConfig.source(file);
             String low=lower(source);
-            if(!component&&(namespace(source,"").isEmpty()||(!low.contains("[commandlist")&&!low.contains("[customshader")&&!low.contains("[builtincustomshader"))||
+            if(!component&&!allActive&&(namespace(source,"").isEmpty()||(!low.contains("[commandlist")&&!low.contains("[customshader")&&!low.contains("[builtincustomshader"))||
                 low.contains("[textureoverride")||low.contains("[shaderoverride")))continue;
             ini.add(file,log);
         }
@@ -90,7 +101,8 @@ final class TextureIni {
         for(Map.Entry<File,String> source:ini.sources.entrySet()){
             File file=source.getKey();
             boolean primary=!component&&file.equals(entry.getCanonicalFile());
-            String ns=namespace(source.getValue(),primary?"":component?ini.componentPath(file):ini.path(file));
+            String ns=sharedIni?ModelConverter.logicNamespace(root,file,source.getValue()):
+                namespace(source.getValue(),primary?"":component?ini.componentPath(file):ini.path(file));
             String section="";
             Set<String> seen=new HashSet<>();
             String[] lines=source.getValue().split("\\R");
@@ -225,10 +237,24 @@ final class TextureIni {
         for(Map.Entry<File,String> source:sources.entrySet()){
             String file=i==0?"source.ini":"source-"+i+".ini";
             Files.write(new File(dir,file).toPath(),source.getValue().getBytes(StandardCharsets.UTF_8));
-            if(i>0)includes.add(Json.of("file",file,"path",path(source.getKey())));
+            String namespace=sharedIni?ModelConverter.logicNamespace(root,source.getKey(),source.getValue()):"";
+            if(i>0){
+                Map<String,Object> entry=Json.of("file",file,"path",path(source.getKey()));
+                if(sharedIni)entry.put("namespace",namespace);
+                includes.add(entry);
+            }else if(sharedIni)manifest.put("gpuNamespace",namespace);
             i++;
         }
         manifest.put("gpuIni","source.ini");
+        if(sharedIni){
+            List<Object> order=new ArrayList<>();
+            List<File> written=new ArrayList<>(sources.keySet());
+            for(File source:ModConfig.activeInis(root)){
+                int index=written.indexOf(source.getCanonicalFile());
+                if(index>=0)order.add(index);
+            }
+            manifest.put("gpuOrder",order);
+        }
         if(!includes.isEmpty())manifest.put("gpuIncludes",includes);
         if(hasShaders())writeShaders(dir,manifest,log);
         writeBuffers(dir,manifest,log);

@@ -1,6 +1,7 @@
 package com.gibox.tool;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -67,9 +68,29 @@ public final class ModelManifest {
         String d = o.substring(p + 4); return d.matches("[0-9]+") && !d.matches("0+");
     }
 
-    public static boolean exists(File dir) { return new File(dir, "model.json").isFile() || TextureMod.is(dir) || LoadingImages.is(dir) || LoadingImages.Profile.is(dir); }
+    static final String BUNDLE="bundle.json";
+    static List<File> bundleParts(File dir) throws Exception {
+        Map<String,Object> doc=Json.obj(Json.read(new File(dir,BUNDLE),64L<<10),BUNDLE);
+        Json.check("gibox-mod-bundle".equals(doc.get("format"))&&Json.integer(doc.get("version"),"version",1,1)==1,"无效的合集");
+        List<File> parts=new ArrayList<>();
+        for(Object part:Json.arr(doc.get("parts"),"parts",1,32)){
+            Json.check(Integer.toString(parts.size()).equals(part),"合集部件路径无效");
+            File file=new File(dir,(String)part);
+            Json.check(!Files.isSymbolicLink(file.toPath())&&!new File(file,BUNDLE).exists(),"合集部件不是独立转换产物");
+            parts.add(file);
+        }
+        return parts;
+    }
+    public static boolean exists(File dir) { return new File(dir,BUNDLE).isFile() || new File(dir, "model.json").isFile() || TextureMod.is(dir) || LoadingImages.is(dir) || LoadingImages.Profile.is(dir); }
 
     public static ModelManifest read(File dir) throws Exception {
+        if(new File(dir,BUNDLE).isFile()){
+            List<File> parts=bundleParts(dir);
+            ModelManifest result=read(parts.get(0));
+            result.name=dir.getName();result.id=0;
+            for(int i=1;i<parts.size();i++)read(parts.get(i)); // Check every conversion before offering it in the App.
+            return result;
+        }
         if (LoadingImages.is(dir)) return LoadingImages.summary(dir);
         if (LoadingImages.Profile.is(dir)) return LoadingImages.Profile.summary(dir);
         if (TextureMod.is(dir)) return readTextureMod(dir);
@@ -83,7 +104,7 @@ public final class ModelManifest {
         r.id = (int) Json.integer(c.get("id"), "character.id", 0, 10001999); Json.check(r.id == 0 || Characters.isScene(r.id) || r.id >= 10000000, "角色 ID 越界");
         if (Characters.isScene(r.id) && !Boolean.TRUE.equals(c.get("gpuScene")) && SceneModels.otherTargets(Json.arr(c.get("targets"), "character.targets", 1, 64))) r.id=Characters.LOADING;
         if (c.get("names") != null) for (Object n : Json.arr(c.get("names"), "character.names", 0, 16)) { String s = Json.str(n, "character.names", 40); Json.check(s.matches("[a-z0-9]{3,40}"), "角色名格式：" + s); r.names.add(s); }
-        Json.check(r.id != 0 || !r.names.isEmpty(), "模型没有角色 ID 也没有角色名");
+        Json.check(r.id != 0 || !r.names.isEmpty() || Boolean.TRUE.equals(c.get("resourceOnly")), "模型没有角色 ID 也没有角色名");
         if (c.get("outfit") != null) { r.outfit = Json.str(c.get("outfit"), "character.outfit", 128); Json.check(r.outfit.matches("avatar_[a-z0-9_]{1,121}"), "外观格式：" + r.outfit); }
         if (version == 4 || version == 6) Json.check(m.get("animation") instanceof Map, "动画格式缺少 animation");
         Object v = m.get("variants");
@@ -179,8 +200,8 @@ public final class ModelManifest {
         ModelManifest r = new ModelManifest(); r.version = (int)version; r.textureMod = true;
         if(version>=3)r.gpuTextureVersion=GpuTextures.VERSION;
         r.name = Json.str(m.get("name"), "name", 512); r.generation = Json.str(m.get("generation"), "generation", 64);
-        r.id = (int) Json.integer(Json.obj(m.get("character"), "character").get("id"), "character.id", Characters.SCENE, 10001999);
-        Json.check(Characters.isScene(r.id) || r.id >= 10000000, "角色 ID 越界");
+        r.id = (int) Json.integer(Json.obj(m.get("character"), "character").get("id"), "character.id", 0, 10001999);
+        Json.check(r.id == 0 || Characters.isScene(r.id) || r.id >= 10000000, "角色 ID 越界");
         Map<String, Object> vo = Json.obj(m.get("variants"), "variants"); Map<String, Object> d = Json.obj(vo.get("default"), "variants.default");
         for (Object x : Json.arr(vo.get("vars"), "variants.vars", 0, 16)) {
             Map<String, Object> e = Json.obj(x, "variants.vars"); String n = Json.str(e.get("name"), "variants.vars.name", 64); Json.check(n.length() > 1 && n.startsWith("$") && !r.vars.containsKey(n), "款式变量：" + n);

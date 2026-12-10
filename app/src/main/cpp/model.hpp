@@ -13,6 +13,7 @@
 #include "json.hpp"
 #include <array>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 namespace ms {
 namespace model {
@@ -142,7 +143,7 @@ struct FrameLoop {AnimationSpec spec;float counter=0;size_t current=0,step=0;uin
 // ---------------------------------------------------------------- manifest summary (what the runtime scans every second)
 struct SourceDraw {std::string ib;unsigned slot=0;int64_t first=-1,count=-1;std::string gpu{},logicIb{};bool texFxOnly=false;};
 struct PartSummary {std::string name,renderer;unsigned bones=0;bool hasTarget=false,indexedBones=false;Fingerprint target;std::vector<SourceDraw> sourceDraws{};
- std::string sourcePosition{},sourceBlend{},sourceSkinVulkan{};bool vulkanOnly=false;};
+ std::string sourcePosition{},sourceBlend{},sourceSkinVulkan{};bool vulkanOnly=false,rigid=false;};
 // Static backends cannot preserve the game's original submesh alongside replacement ranges in this renderer.
 inline bool staticModelPart(const PartSummary& part){
  return !part.vulkanOnly&&std::none_of(part.sourceDraws.begin(),part.sourceDraws.end(),[](const auto& rule){return rule.texFxOnly;});
@@ -151,15 +152,43 @@ inline bool staticModelPart(const PartSummary& part){
 // as the runtime reads it from a renderer ("avatar_lady_pole_shenhecostumedai"); "" for a model made before outfits.
 struct SceneTarget {Fingerprint target;std::vector<std::string> owners;uint32_t bindposeCrc=0;};
 inline bool loginDoorMesh(const Fingerprint& f){return f.mesh=="LoginScene_Door01_Vo"&&f.vertices==3468&&f.submeshes==2&&f.bones==13;}
-struct ModelSummary {std::vector<SceneTarget> sceneTargets;std::string name,generation,outfit;unsigned id=0;bool animated=false,animationEffects=false;std::vector<std::string> names;std::vector<PartSummary> parts;Variants variants;When replaceWhen;};
+inline std::vector<std::string> modelBundleParts(const std::string& dir){
+ const auto manifest=dir+"/bundle.json";
+ if(!exists(manifest))return {dir};
+ const auto bundle=JsonParser(text(manifest)).parse();
+ require(jstr(bundle,"format",64)=="gibox-mod-bundle"&&juint(bundle,"version",1,1)==1,"合集清单无效");
+ std::vector<std::string> parts;
+ for(const auto& part:jarr(bundle,"parts",1,32)){
+  const auto expected=std::to_string(parts.size());
+  require(part.type==Json::String&&part.string==expected,"合集部件路径无效");
+  const auto path=dir+"/"+expected;
+  std::error_code error;
+  require(!std::filesystem::is_symlink(std::filesystem::symlink_status(path,error))&&!error&&
+          !exists(path+"/bundle.json"),"合集部件无效");
+  parts.push_back(path);
+ }
+ return parts;
+}
+struct ModelSummary {std::vector<SceneTarget> sceneTargets;std::string name,generation,outfit;unsigned id=0;bool animated=false,animationEffects=false,resourceOnly=false;std::vector<std::pair<unsigned,std::string>> lodTargets;std::vector<std::string> names;std::vector<PartSummary> parts;Variants variants;When replaceWhen;};
 inline void checkFormat(const Json& m){require(m.type==Json::Object,"model.json：不是对象");require(m.at("format").type==Json::String&&m.at("format").string=="gibox-model","model.json：不是 GIBox 模型");
  auto version=juint(m,"version",1,1000000);require(version>=1&&version<=6,"model.json：不支持的版本 "+std::to_string(version)+"（可能由更新的 GIBox 生成）");}
 inline void characterOf(const Json& m,unsigned& id,std::vector<std::string>& names){const auto& c=jfield(m,"character");id=unsigned(juint(c,"id",0,10001999));require(id==0||id==1||id>=10000000,"角色 ID 超出范围");
  const auto& n=c.at("names");if(n.type!=Json::Null){require(n.type==Json::Array&&n.array.size()<=16,"角色名称列表无效");for(auto& x:n.array){require(x.type==Json::String&&nameToken(x.string),"角色名称无效");names.push_back(x.string);}}
- require(id!=0||!names.empty(),"模型须指定角色 ID 或角色名称");}
+ require(id!=0||!names.empty()||jbool(c,"resourceOnly",false),"模型须指定角色 ID 或角色名称");}
 inline ModelSummary summaryOf(const Json& m){checkFormat(m);ModelSummary s;
  const auto animation=animationOf(m);s.animated=animation.present();s.animationEffects=animation.liveEffects;
- s.name=jstr(m,"name",512);s.generation=jstr(m,"generation",64);characterOf(m,s.id,s.names);std::set<std::string> seen;
+ s.name=jstr(m,"name",512);s.generation=jstr(m,"generation",64);characterOf(m,s.id,s.names);s.resourceOnly=jbool(m.at("character"),"resourceOnly",false);std::set<std::string> seen;
+ const auto& lod=m.at("character").at("lodTargets");
+ if(s.resourceOnly&&lod.type!=Json::Null){
+  require(lod.type==Json::Array&&lod.array.size()<=128,"LOD 辅助目标列表无效");
+  for(const auto& row:lod.array){
+   const auto id=unsigned(juint(row,"id",10000000,10001999));
+   const auto& outfit=row.at("outfit");
+   require(outfit.type==Json::String&&outfit.string.size()<=128&&
+    (outfit.string.empty()||(outfit.string.rfind("avatar_",0)==0&&outfit.string.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_")==std::string::npos)),"LOD 辅助衣装无效");
+   s.lodTargets.emplace_back(id,outfit.string);
+  }
+ }
  const auto& gpuScene=m.at("character").at("gpuScene");
  const bool iniScene=s.id==1&&gpuScene.type==Json::Bool&&gpuScene.boolean;
  if(s.id==1){for(const auto& row:jarr(m.at("character"),"targets",iniScene?0:1,iniScene?0:64)){SceneTarget t;t.target=fingerprintOf(row.at("target"));
@@ -184,6 +213,8 @@ inline ModelSummary summaryOf(const Json& m){checkFormat(m);ModelSummary s;
    d.texFxOnly=jbool(x,"texFxOnly",false);
    require(!d.texFxOnly||(version>=5&&p.at("transparency").type==Json::Object),"独立透明绘制入口需要 Vulkan 模型格式 5 或 6");
    ps.sourceDraws.push_back(std::move(d));}
+  ps.rigid=jbool(p,"rigid",false)||(ps.hasTarget&&!ps.target.bones);
+  if(s.resourceOnly){require(ps.indexedBones&&!ps.sourceDraws.empty(),"资源匹配模型需要原始索引规则和绘制入口");}
   require(!ps.vulkanOnly||!ps.sourceDraws.empty(),"独立透明部件缺少 Vulkan 绘制规则");
   const auto& skin=p.at("sourceSkin");
   if(skin.type!=Json::Null){

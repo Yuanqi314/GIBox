@@ -64,14 +64,15 @@ final class TextureMod {
     }
 
     static File install(File src, ModelConverter.Ini ini, int id, File dest, ModelConverter.Options o, ModelConverter.TextureDecoder decoder, StringBuilder log) throws Exception {
-        check(Characters.isScene(id) || (id >= 10000000 && id <= 10001999), "纯贴图 MOD 需要选择角色，或选择“NPC / 怪物”");
+        check(id == 0 || Characters.isScene(id) || (id >= 10000000 && id <= 10001999), "纯贴图 MOD 的角色 ID 越界");
         log.append(ModelConverter.independentGeometry(ini)||ModelConverter.standaloneShader(ini)?
             "Vulkan 原始 INI：":"纯贴图 MOD：").append(ini.file.getName()).append('\n');
         Map<String, Object> doc = TextureDiag.analyze(src, ini.file, id, dest.getName(), log);
+        if(!o.packedHashes.isEmpty())doc.put("packedHashes",new ArrayList<>(o.packedHashes));
         File base=ini.file.getAbsoluteFile().getParentFile();
         File root=o.sourcePath==null?src:new File(o.sourcePath);
         if(!Importer.inside(ini.file,root))root=src;
-        TextureIni original=TextureIni.read(root,ini.file,doc,log);
+        TextureIni original=TextureIni.read(root,ini.file,doc,log,false,false,o.allTextureInis,o.sharedIni);
         original.managedIncludes=o.managedShaderLibraryRoot;
         File shared=dest.getAbsoluteFile().getParentFile().getParentFile();
         if(shared!=null){

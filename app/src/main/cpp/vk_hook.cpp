@@ -24,11 +24,13 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <filesystem>
 #include <future>
 #include <initializer_list>
 #include <dlfcn.h>
 #include <map>
 #include <string>
+#include <sstream>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <tuple>
@@ -461,6 +463,8 @@ struct SkinSource {
  ms::vkcap::SkinInputIdentity restIdentity{},blendIdentity{},outputIdentity{};
  uint64_t preparedCatalog=0;
  std::vector<unsigned> preparedProfiles{};
+ uint64_t inputCatalog=0;
+ std::vector<unsigned> verifiedInputs{};
 };
 struct SkinVertices {
  uint32_t first=0,end=0;
@@ -843,7 +847,7 @@ struct TextureProgram {
  std::map<std::string,int> defaults;
  std::map<std::string,std::vector<std::array<unsigned,3>>> images;
  std::map<std::string,std::string> linearAlternative;
- std::string persistFile;
+ std::string persistFile,bundleSession;
  bool loading=false;
  std::optional<Original> original;
 };
@@ -1307,8 +1311,9 @@ struct SharedSkin {
   }
   return {};
  }
- std::string persistFile;
+ std::string persistFile,bundleSession;
  std::vector<SkinLogicPass> logicPasses;
+ bool requireInputEvidence=false;
  std::optional<std::pair<uint32_t,uint32_t>> pcSkinInputs;
  std::vector<ms::vkcap::ResourceMatch> gpuSkinInputs;
  bool animated=false;
@@ -1318,7 +1323,7 @@ struct SharedSkin {
 struct SkinLogic {
  std::shared_ptr<const ms::LogicSpec> owner;
  ms::LogicDriver driver;
- std::string persistFile;
+ std::string persistFile,persistNamespace;
  std::shared_ptr<const ms::vkcap::SkinChoiceSnapshot> choices;
  bool initialized=false;
  ms::Assignment pushed;
@@ -1329,19 +1334,26 @@ struct SkinLogic {
  SkinLogic(std::shared_ptr<const ms::LogicSpec> spec,const std::string& file,
            const std::shared_ptr<const std::vector<migoto::IniFile>>& effects={},
            ms::LogicDriver::Source source=ms::LogicDriver::Source::VulkanModel,
-           std::shared_ptr<migoto::Engine> publicScope={}):
-  SkinLogic(spec,file,effects,source,T().logicState(file,spec->mainNs),std::move(publicScope)){}
+           std::shared_ptr<migoto::Engine> publicScope={},const std::string& session={},
+           std::shared_ptr<migoto::Engine> engine={},bool engineReady=false):
+  SkinLogic(spec,file,effects,source,T().logicState(file,session.empty()?spec->mainNs:""),
+            std::move(publicScope),session,std::move(engine),engineReady){}
  SkinLogic(std::shared_ptr<const ms::LogicSpec> spec,const std::string& file,
            const std::shared_ptr<const std::vector<migoto::IniFile>>& effects,ms::LogicDriver::Source source,
-           const std::shared_ptr<const ms::vkcap::LogicPersist>& saved,std::shared_ptr<migoto::Engine> publicScope):
+           const std::shared_ptr<const ms::vkcap::LogicPersist>& saved,std::shared_ptr<migoto::Engine> publicScope,
+           const std::string& session,std::shared_ptr<migoto::Engine> engine,bool engineReady):
   owner(std::move(spec)),driver(*owner,saved?saved->values:std::map<std::string,float>{},
-   source,publicScope||!effects?std::vector<migoto::IniFile>{}:*effects,publicScope),persistFile(file),
+   source,publicScope||!effects?std::vector<migoto::IniFile>{}:*effects,publicScope,std::move(engine),engineReady),
+  persistFile(file),persistNamespace(session.empty()?owner->mainNs:""),
   appliedEdits(saved?saved->appEdits:std::map<std::string,uint64_t>{}){}
- void save(const std::string& main){
+ void save(){
   if(persistFile.empty()||(!driver.persistChanged()&&!editsChanged))return;
   auto values=driver.persistent();
-  if(!values.empty()){T().rememberLogic(persistFile,{main,std::move(values),appliedEdits},true);}
+  if(!values.empty()){T().rememberLogic(persistFile,{persistNamespace,std::move(values),appliedEdits},true);}
   editsChanged=false;
+ }
+ void release(){
+  if(driver.uniqueCore()){driver.releasePublicReferences();}
  }
 };
 struct SharedGpuSkin {
@@ -1551,6 +1563,7 @@ struct TintDevice {
  SkinDevice skin;
  uint64_t catalogVersion=0,skinVersion=0;
  std::map<const ms::LogicSpec*,SkinLogic> logic;
+ std::map<std::string,std::weak_ptr<migoto::Engine>> bundleLogic;
  std::shared_ptr<const StagedCatalog> preparingCatalog;
  std::map<uint64_t,SharedGpuSkin> preparedSkins;
  std::set<unsigned> preparedImages;
@@ -1562,7 +1575,9 @@ struct TintDevice {
  int warmedFit=-1;
  bool warmDirty=true;
  struct TextureLogic {
-  migoto::Engine engine;
+  std::shared_ptr<migoto::Engine> instance;
+  migoto::Engine& engine(){return *instance;}
+  void release(){if(instance&&instance.use_count()==1)instance->releasePublicReferences();}
   std::shared_ptr<const ms::vkcap::SkinChoiceSnapshot> choices;
   std::map<std::string,int> pushed;
   bool initialized=false;
@@ -3127,7 +3142,7 @@ void synchronizeSkinProfiles(TintDevice& dev){
  for(auto it=dev.logic.begin();it!=dev.logic.end();){
   if(logic.count(it->first)){++it;}
   else{
-   it->second.save(it->second.owner->mainNs);it->second.driver.releasePublicReferences();it=dev.logic.erase(it);
+   it->second.save();it->second.release();it=dev.logic.erase(it);
   }
  }
  skin.layoutSamples.clear();dev.skinVersion=T().skinVersion;
@@ -5332,6 +5347,16 @@ bool skinFits(const SharedSkin& skin,const SkinSource& source,unsigned profile){
   T().skinBoneErrors[profile].store(skin.mesh->requiredBones<<16|source.bones,std::memory_order_relaxed);
   T().noteSkinMiss(ms::vkcap::SkinMiss::Bones);return false;
  }
+ if(skin.requireInputEvidence){
+  const auto& position=source.restIdentity.hash;
+  const auto& blend=source.blendIdentity.hash;
+  const bool pc=skin.pcSkinInputs&&position&&blend&&
+   (skin.pcSkinInputs->first==*position||skin.pcSkinInputs->first==ms::vkcap::pcVertexHash(*position,source.vertices*40))&&
+   (skin.pcSkinInputs->second==*blend||skin.pcSkinInputs->second==ms::vkcap::pcVertexHash(*blend,source.vertices*32));
+  const bool explicitMatch=source.inputCatalog==T().registryVersion&&
+   std::binary_search(source.verifiedInputs.begin(),source.verifiedInputs.end(),profile);
+  if(!pc&&!explicitMatch){T().noteSkinMiss(ms::vkcap::SkinMiss::InputEvidence);return false;}
+ }
  if(skin.generic()||(skin.originalVertices==source.vertices&&skin.bones==source.bones))return true;
  T().noteSkinMiss(ms::vkcap::SkinMiss::SkinOutput);return false;
 }
@@ -5432,7 +5457,7 @@ void syncSkinLogic(SkinLogic& logic,const SharedSkin& skin,unsigned profile){
   if(it!=choices->values.end()){app=&it->second;}
  }
  ms::Assignment selected;
- if(app&&!skin.logic->driven){
+ if(app&&!skin.logic->driven&&skin.bundleSession.empty()){
   for(const auto& [var,allowed]:skin.variants.vars){
    const auto value=app->find(var);
    if(value!=app->end()&&std::find(allowed.begin(),allowed.end(),value->second)!=allowed.end()){
@@ -5736,8 +5761,8 @@ struct PublicPass {
     const auto& local=texturePrograms[profile];
     auto& logic=device.textureLogic[{textureKey(profile),true}];
     syncTextureLogic(device,logic,local,profile,true);
-    describeDrawBuffers(*observed,device,bind,command,logic.engine,&local.original->buffers,true,true);
-    if(run(logic.engine,local.original->shaders[index].first)){++rule;}else{rule=computeRules.erase(rule);}
+    describeDrawBuffers(*observed,device,bind,command,logic.engine(),&local.original->buffers,true,true);
+    if(run(logic.engine(),local.original->shaders[index].first)){++rule;}else{rule=computeRules.erase(rule);}
    }
    begun=!observed->shaderLists.empty()||!computeRules.empty();
   });
@@ -6212,6 +6237,24 @@ std::shared_ptr<const PublicIni> presentPublicProgram(const ms::vkcap::Profiles&
  }
  return {};
 }
+std::pair<std::shared_ptr<migoto::Engine>,bool> bundleEngine(TintDevice& device,const std::string& session){
+ if(session.empty())return {std::make_shared<migoto::Engine>(),false};
+ for(auto it=device.bundleLogic.begin();it!=device.bundleLogic.end();){
+  if(it->second.expired()){it=device.bundleLogic.erase(it);}else{++it;}
+ }
+ auto& cached=device.bundleLogic[session];
+ if(auto ready=cached.lock())return {std::move(ready),true};
+ auto engine=std::make_shared<migoto::Engine>();
+ cached=engine;
+ return {std::move(engine),false};
+}
+SkinLogic& skinLogicFor(TintDevice& device,const SharedSkin& skin){
+ if(auto previous=device.logic.find(skin.logic.get());previous!=device.logic.end())return previous->second;
+ auto [engine,ready]=bundleEngine(device,skin.bundleSession);
+ const auto source=liveLogic(skin)?ms::LogicDriver::Source::VulkanModel:ms::LogicDriver::Source::Replay;
+ return device.logic.try_emplace(skin.logic.get(),skin.logic,skin.persistFile,skin.effectLibraries,
+  source,publicLogic(device,skin.publicIni),skin.bundleSession,std::move(engine),ready).first->second;
+}
 PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info);
 auto keyInput(const ms::vkcap::SkinKey& key){
  using Input=migoto::Engine::KeyInput;
@@ -6287,6 +6330,7 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
   auto keys=T().takeSkinKeys();
   const bool report=seconds>=device.nextLogicStatus||!keys.empty();
   std::map<std::string,ms::vkcap::ModelLogicStatus> status;
+  std::set<const migoto::Engine*> advancedEngines;
   std::map<uint64_t,unsigned> textureKeys;
   for(auto profile:*render){
    const auto key=textureKey(profile);textureKeys.emplace(key,profile);
@@ -6300,30 +6344,35 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
   for(auto it=device.textureLogic.begin();it!=device.textureLogic.end();){
    const auto profile=textureKeys.find(it->first.first);
    if(profile==textureKeys.end()){
-    it->second.engine.releasePublicReferences();it=device.textureLogic.erase(it);continue;
+    it->second.release();it=device.textureLogic.erase(it);continue;
    }
    auto& logic=it->second;
-   if(!prepared||!pre.ran(logic.engine)){physical.pointer.apply(logic.engine,0,0);}
-   physical.dispatch(logic.engine);
    const auto& program=texturePrograms[profile->second];
    const auto& name=T().renderMods[profile->second];
-   const bool handlesKeys=it->first.second&&program.original&&!program.original->appKeyFiles.empty()&&
-    std::none_of(active->begin(),active->end(),[&](unsigned index){return sharedSkins[index].logic&&T().skinMods[index]==name;});
-   if(handlesKeys){deliverRenderKeys(logic.engine,*program.original,name,keys,nullptr);}
-   logic.engine.frame(seconds,prepared&&pre.ran(logic.engine));
+   const bool advance=advancedEngines.insert(&logic.engine()).second;
+   const bool handlesKeys=advance&&it->first.second&&program.original&&!program.original->appKeyFiles.empty()&&
+    (!program.bundleSession.empty()||std::none_of(active->begin(),active->end(),[&](unsigned index){
+      return sharedSkins[index].logic&&T().skinMods[index]==name;
+     }));
+   if(advance){
+    if(!prepared||!pre.ran(logic.engine())){physical.pointer.apply(logic.engine(),0,0);}
+    physical.dispatch(logic.engine());
+    if(handlesKeys){deliverRenderKeys(logic.engine(),*program.original,name,keys,nullptr);}
+    logic.engine().frame(seconds,prepared&&pre.ran(logic.engine()));
+   }
    if(handlesKeys&&report){
     auto& state=status[name];
-    deliverRenderKeys(logic.engine,*program.original,name,{},&state);
+    deliverRenderKeys(logic.engine(),*program.original,name,{},&state);
     for(const auto& [var,allowed]:program.vars){
-     const auto* found=logic.engine.privateGlobal(var,program.original->mainNs);
+     const auto* found=logic.engine().privateGlobal(var,program.original->mainNs);
      if(found&&std::abs(found->value)<=1000000&&std::floor(found->value)==found->value&&
         std::find(allowed.begin(),allowed.end(),int(found->value))!=allowed.end()){state.variables.emplace(var,int(found->value));}
     }
    }
-   if(logic.engine.persistDirty){
-    auto values=logic.engine.persistent();
+   if(logic.engine().persistDirty){
+    auto values=logic.engine().persistent();
     if(!values.empty()){T().rememberLogic(texturePrograms[profile->second].persistFile,{"",std::move(values)},true);}
-    logic.engine.persistDirty=false;
+    logic.engine().persistDirty=false;
    }
    ++it;
   }
@@ -6335,30 +6384,32 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
    const auto& name=T().skinMods[profile];
    if(running==device.logic.end()){
     if(!skin.presentDrivenGeometry&&std::none_of(keys.begin(),keys.end(),[&](const auto& key){return key.mod==name;}))continue;
-    const auto source=liveLogic(skin)?ms::LogicDriver::Source::VulkanModel:ms::LogicDriver::Source::Replay;
-    running=device.logic.try_emplace(skin.logic.get(),skin.logic,skin.persistFile,skin.effectLibraries,source,
-                                     publicLogic(device,skin.publicIni)).first;
+    skinLogicFor(device,skin);
+    running=device.logic.find(skin.logic.get());
    }
    advanced.insert(skin.logic.get());
    auto& logic=running->second;
    syncSkinLogic(logic,skin,profile);
-   if(!prepared||!pre.ran(logic.driver.core())){physical.pointer.apply(logic.driver.core(),0,0);}
-   physical.dispatch(logic.driver.core());
-   for(const auto& key:keys){
-    if(key.mod!=name)continue;
-    for(const auto& spec:skin.logic->keys){
-     if(spec.file!=key.file||spec.section!=key.section)continue;
-     logic.driver.input(spec,keyInput(key),key.select);
-     break;
+   const bool advance=advancedEngines.insert(&logic.driver.core()).second;
+   if(advance){
+    if(!prepared||!pre.ran(logic.driver.core())){physical.pointer.apply(logic.driver.core(),0,0);}
+    physical.dispatch(logic.driver.core());
+    for(const auto& key:keys){
+     if(key.mod!=name)continue;
+     for(const auto& spec:skin.logic->keys){
+      if(spec.file!=key.file||spec.section!=key.section)continue;
+      logic.driver.input(spec,keyInput(key),key.select);
+      break;
+     }
     }
+    logic.driver.present(seconds,prepared&&pre.ran(logic.driver.core()));
    }
-   logic.driver.present(seconds,prepared&&pre.ran(logic.driver.core()));
    if(skin.animated&&!skin.frameState){logic.driver.reselect(false);}
-   logic.save(skin.logic->mainNs);
+   logic.save();
    logic.skinPasses.clear();
    if(report){
     auto& model=status[name];
-    const auto states=logic.driver.keyStates();
+    const auto states=advance?logic.driver.keyStates():std::vector<migoto::Engine::KeyState>{};
     for(size_t i=0;i<states.size();++i){
      const auto& key=states[i];
      model.keys.push_back({key.name,key.current,key.active,key.matches,skin.logic->keys[i].file});
@@ -6373,7 +6424,7 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
   for(auto it=device.logic.begin();it!=device.logic.end();){
    if(advanced.count(it->first)){++it;}
    else{
-    it->second.save(it->second.owner->mainNs);it->second.driver.releasePublicReferences();it=device.logic.erase(it);
+    it->second.save();it->second.release();it=device.logic.erase(it);
    }
   }
   if(shared){
@@ -6646,6 +6697,17 @@ void sharedSkinDispatch(VkDevice device,VkCommandBuffer cmd,TintCmd& state,TintD
  }
  Profiles candidates;
  const auto frames=skinAnimations.empty()?nullptr:T().recordingSkinFrames(command);
+ if(!explicitSkinProfiles.empty()){
+  observed.inputCatalog=T().registryVersion;
+  for(unsigned profile:explicitSkinProfiles){
+   const unsigned current=frames?frames->resolve(profile):profile;
+   if(active->count(profile)&&sharedSkins[current].requireInputEvidence&&
+      T().computeMatches(command,sharedSkins[profile].gpuSkinInputs,observed.restIdentity.hash,observed.blendIdentity.hash)){
+    observed.verifiedInputs.push_back(current);
+   }
+  }
+  std::sort(observed.verifiedInputs.begin(),observed.verifiedInputs.end());
+ }
  if(auto learned=s.sourceProfiles.find(key);learned!=s.sourceProfiles.end()){
   for(auto profile:learned->second){if(active->count(profile)){candidates.insert(frames?frames->resolve(profile):profile);}}
  }
@@ -6980,17 +7042,21 @@ void syncTextureLogic(TintDevice& device,TintDevice::TextureLogic& logic,const T
  const bool initial=!logic.initialized;
  std::map<std::string,float> saved;
  if(initial){
-  if(original){
-   logic.engine.linkPublic(publicLogic(device,program.original->publicIni));
-   logic.engine.publicOverrides=program.original->publicOverrides;
-   logic.engine.load(program.original->files,true);
-   logic.engine.preparedCopies=program.original->copies;
-  }
-  else{logic.engine.load({{"",program.ini}});}
+  auto [engine,ready]=bundleEngine(device,original?program.bundleSession:std::string{});
+  logic.instance=std::move(engine);
   saved=T().savedLogic(program.persistFile,"").value_or(std::map<std::string,float>{});
-  logic.engine.start(saved);
+  if(original){
+   if(!ready){
+    logic.engine().linkPublic(publicLogic(device,program.original->publicIni));
+    logic.engine().load(program.original->files,true);
+   }
+   logic.engine().publicOverrides.insert(program.original->publicOverrides.begin(),program.original->publicOverrides.end());
+   logic.engine().preparedCopies.insert(program.original->copies.begin(),program.original->copies.end());
+  }else{logic.engine().load({{"",program.ini}});}
+  if(!ready)logic.engine().start(saved);
   logic.initialized=true;
  }
+ if(original&&!program.bundleSession.empty())return; // The author INI owns the shared namespaces.
  const auto choices=std::atomic_load(&T().skinChoices);
  if(!initial&&choices==logic.choices)return;
  logic.choices=choices;
@@ -7008,11 +7074,11 @@ void syncTextureLogic(TintDevice& device,TintDevice::TextureLogic& logic,const T
  for(const auto& [key,value]:wanted){
   const auto pushed=logic.pushed.find(key);
   if(pushed==logic.pushed.end()||pushed->second!=value){
-   if(auto* var=logic.engine.privateGlobal(key,original?program.original->mainNs:"")){
+   if(auto* var=logic.engine().privateGlobal(key,original?program.original->mainNs:"")){
     if(initial&&saved.count(var->name)&&!explicitVars.count(key)){continue;}
     if(var->value!=float(value)){
      var->value=float(value);
-     if(var->flags&migoto::VarPersist){logic.engine.persistDirty=true;}
+     if(var->flags&migoto::VarPersist){logic.engine().persistDirty=true;}
     }
    }
   }
@@ -9543,7 +9609,7 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
     const auto& program=texturePrograms[profile];
     if(!program.original)continue;
     const auto live=dev.textureLogic.find({textureKey(profile),true});
-    if(live==dev.textureLogic.end()||live->second.engine.resourceOwner!=ref.owner)continue;
+    if(live==dev.textureLogic.end()||live->second.engine().resourceOwner!=ref.owner)continue;
     const auto data=program.original->buffers.find(ref.resource);
     if(data!=program.original->buffers.end())return data->second;
    }
@@ -9730,11 +9796,11 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
     if(running==dev.textureLogic.end())continue;
     if(original&&program.original){syncTextureLogic(dev,running->second,program,profile,true);}
     if(original&&program.original){
-     plan(running->second.engine,{&*program.original,[&](const auto& name){
+     plan(running->second.engine(),{&*program.original,[&](const auto& name){
       const auto at=program.original->customShaders.find(name);
       return at==program.original->customShaders.end()?nullptr:at->second;
      },[&](const auto& name){return renderImage(program,name);}});
-    }else{plan(running->second.engine);}
+    }else{plan(running->second.engine());}
    }
   }
   for(const auto profile:*active){
@@ -9951,7 +10017,7 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
  syncTextureLogic(device,logic,program,profile,true);
  describeRenderTarget(observed,device,bind,original.computeImages);
  if(observed.shaderRegex){observed.shaderRegexOutline=texFxOutline(device,bind.pipeline);}
- describeDrawBuffers(observed,device,bind,command,logic.engine,&original.buffers);
+ describeDrawBuffers(observed,device,bind,command,logic.engine(),&original.buffers);
  observed.hasModAsset=[&original](const auto& ref){
   return original.buffers.count(ref.resource)||original.images.count(ref.resource);
  };
@@ -9964,7 +10030,7 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
   return {};
  };
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
- auto selected=logic.engine.draw(observed,&undo);
+ auto selected=logic.engine().draw(observed,&undo);
  if(selected.unsupported){
   for(const auto& reason:selected.unsupportedCommands){noteUnsupportedIni(logic,profile,reason);}
   return selected;
@@ -10290,7 +10356,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     if(program.loading&&logic.lastSeen+1<device.renderFrame){++logic.slide;}
     logic.lastSeen=device.renderFrame;
     RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
-    resultFromIni=logic.engine.draw(observed,&undo);
+    resultFromIni=logic.engine().draw(observed,&undo);
    }
    const auto& selected=*resultFromIni;
    if(selected.unsupported||!selected.customShaders.empty()){
@@ -10723,10 +10789,10 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
    insertTextureLayers(execution.before,texFxLayers[0]);
    insertTextureLayers(execution.after,texFxLayers[1]);
    execution.attachments.pin(bind);
-   if(logic.engine.persistDirty){
-    auto values=logic.engine.persistent();
+   if(logic.engine().persistDirty){
+    auto values=logic.engine().persistent();
     if(!values.empty()){T().rememberLogic(program.persistFile,{"",std::move(values)},true);}
-    logic.engine.persistDirty=false;
+    logic.engine().persistDirty=false;
    }
    undo.commit();
    auto pinGeometry=[&](const TextureDraw& pass){
@@ -11394,8 +11460,7 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  if(!match.pass)return {};
  const auto hash=hit.iniHash?hit.iniHash:match.alias;
  if(!hash)return {};
- auto& logic=device.logic.try_emplace(profile.logic.get(),profile.logic,profile.persistFile,profile.effectLibraries,
-                                     ms::LogicDriver::Source::VulkanModel,publicLogic(device,profile.publicIni)).first->second;
+ auto& logic=skinLogicFor(device,profile);
  syncSkinLogic(logic,profile,hit.profile);
  pendingLogic=&logic;
  auto& driver=logic.driver;
@@ -11636,9 +11701,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    }
    const auto& profile=sharedSkins[shared.profile];auto& buffers=s.profiles[shared.profile];
    if(profile.animated&&profile.logic&&T().skinActive(shared.profile)){
-    const auto source=liveLogic(profile)?ms::LogicDriver::Source::VulkanModel:ms::LogicDriver::Source::Replay;
-    auto& logic=d.logic.try_emplace(profile.logic.get(),profile.logic,profile.persistFile,profile.effectLibraries,
-                                    source,publicLogic(d,profile.publicIni)).first->second;
+    auto& logic=skinLogicFor(d,profile);
     syncSkinLogic(logic,profile,shared.profile);
    }
    if(T().inspectShaders&&T().skinActive(shared.profile)){captureShaderDraw(d.shaders,state.pipeline,shared);}
@@ -11746,7 +11809,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      if(cache.size()>=64){cache.erase(cache.begin());}
      cache.emplace(pendingRelated->first,std::move(pendingRelated->second));
     }
-    pendingLogic->save(profile.logic->mainNs);
+    pendingLogic->save();
    };
    const auto effectImage=[&](bool flipped){
     return [&,flipped](unsigned slot,const std::string& ref)->std::optional<unsigned>{
@@ -13202,7 +13265,7 @@ struct TextureImport {
   importRule("原始 INI",[&]{
    require(jstr(doc,"gpuIni",32)=="source.ini","INI 路径无效");
    TextureProgram::Original original;
-   original.files.push_back({"",text(file->dir+"/source.ini")});
+   original.files.push_back({texdiag::str(doc,"gpuNamespace"),text(file->dir+"/source.ini")});
    const auto& includes=doc.at("gpuIncludes");
    if(includes.type!=Json::Null){
     require(includes.type==Json::Array&&includes.array.size()<32,"INI 辅助列表无效");
@@ -13215,9 +13278,22 @@ struct TextureImport {
      require(!path.empty()&&paths.insert(migoto::lower(path)).second,"INI 辅助路径重复或为空");
      auto contents=text(file->dir+"/"+filename);bytes+=contents.size();
      require(bytes<=2u<<20,"INI 辅助文件过大");
-     original.files.push_back({std::move(path),std::move(contents)});
+     const auto name=texdiag::str(row,"namespace");
+     original.files.push_back({name.empty()?std::move(path):name,std::move(contents)});
     }
    }
+   if(doc.at("gpuOrder").type!=Json::Null){
+    std::vector<migoto::IniFile> ordered;
+    std::set<size_t> used;
+    for(const auto& row:jarr(doc,"gpuOrder",1,32)){
+     const auto index=size_t(jnum(row,0,original.files.size()-1,"合集 INI 排序条目无效"));
+     require(used.insert(index).second,"合集 INI 排序条目重复");
+     ordered.push_back(original.files[index]);
+    }
+    require(ordered.size()==original.files.size(),"合集 INI 文件不完整");
+    original.files.swap(ordered);
+   }
+   original.mainNs=texdiag::str(doc,"gpuNamespace");
    for(const auto& source:original.files){original.appKeyFiles.push_back(source.path);}
    std::set<std::string> needed,available;
    std::map<std::string,const IniLibraries*> componentPaths;
@@ -13313,6 +13389,11 @@ struct TextureImport {
      skipped.push_back(diagnostic.where+"："+diagnostic.message);
     }
    }
+   std::set<std::string> packedHashes;
+   const auto& packed=doc.at("diag").at("packedHashes");
+   if(packed.type==Json::Array){
+    for(const auto& row:packed.array){if(row.type==Json::String)packedHashes.insert(row.string);}
+   }
    size_t unmappedShaderOverrides=0;
    for(const auto& source:verifier.ini.sections){
     const auto& section=source.second;
@@ -13327,6 +13408,7 @@ struct TextureImport {
      if(key=="match_vulkan"){match=migoto::lower(line.val);}
      if(key=="filter_index"){filter=line.val;}
     }
+    if(texture&&packedHashes.count(hash))continue;
     if(shader&&match.empty()&&componentPaths.count(section.path)){
      ++unmappedShaderOverrides;continue;
     }
@@ -13964,7 +14046,7 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
   const auto& geo=model.parts[part].geo;
   const size_t n=geo.n+(layers?layers->geo.n:0),ni=geo.ni+(layers?layers->geo.ni:0);
   const auto& summaryPart=summary.parts[part];
-  const bool rigid=summaryPart.hasTarget&&!summaryPart.target.bones;
+  const bool rigid=summaryPart.rigid;
   return n*(rigid?60:92)+ni*(n>65535?4:2);
  };
  if(effectLibraries){
@@ -14028,7 +14110,8 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
    skin.frameEffectsMissing|=std::any_of(layers->draws.begin(),layers->draws.end(),[](const auto& row){return row.extra;});
   }
   skin.iniDraws.resize(count);skin.liveVertexBounds.resize(count);*skin.mesh=packVulkanSkin(part,{},count,{},true,useLayerGeometry);
-  skin.rigid=summary.parts[i].hasTarget&&!summary.parts[i].target.bones;
+  skin.rigid=summary.parts[i].rigid;
+  skin.requireInputEvidence=summary.resourceOnly&&!skin.rigid;
   if(skin.rigid)skin.mesh->weights.clear();
   else{readSkinInputs(skin,summary.parts[i],logic?*logic:model.logic,source);}
   bytes+=skin.mesh->rest.size()+skin.mesh->weights.size()+skin.mesh->attributes.size()+skin.mesh->indices.size();
@@ -14130,7 +14213,7 @@ Catalog prepareAnimation(const ModelSummary& summary,const ModelFile& model,cons
    if(logic){skin.persistFile=persistFile;}
    if(frame){
     const auto& first=prepared.skins[animation.profiles.front()[i-start]];
-    skin.pcSkinInputs=first.pcSkinInputs;skin.gpuSkinInputs=first.gpuSkinInputs;
+    skin.pcSkinInputs=first.pcSkinInputs;skin.gpuSkinInputs=first.gpuSkinInputs;skin.requireInputEvidence=first.requireInputEvidence;
    }
    parts.push_back(i);
   }
@@ -14154,6 +14237,16 @@ Catalog prepareAnimation(const ModelSummary& summary,const ModelFile& model,cons
 #endif
 std::string missingPublicLibraries(const std::string& shared,const std::string& converted){
 #ifdef GIBOX_VK_TINT
+ if(exists(converted+"/bundle.json")){
+  std::set<std::string> missing;
+  for(const auto& part:modelBundleParts(converted)){
+   std::istringstream rows(missingPublicLibraries(shared,part));
+   for(std::string line;std::getline(rows,line);){if(!line.empty())missing.insert(std::move(line));}
+  }
+  std::string result;
+  for(const auto& line:missing){if(!result.empty())result+='\n';result+=line;}
+  return result;
+ }
  std::vector<migoto::IniFile> files;
  if(exists(converted+"/model.json")){
   const auto manifest=JsonParser(manifestText(converted)).parse();
@@ -14189,7 +14282,8 @@ std::string missingPublicLibraries(const std::string& shared,const std::string& 
 }
 #ifdef GIBOX_VK_TINT
 static void appendPackage(Catalog& dst,const Catalog& pkg);
-static std::vector<std::string> prepareVulkanTextures(const std::string& shared,const std::vector<std::string>& selected,Catalog& catalog){
+static std::vector<std::string> prepareVulkanTextures(const std::string& shared,const std::vector<std::string>& selected,Catalog& catalog,
+                                                       const std::string& componentDir={},const std::string& session={}){
  std::vector<std::string> notes;
  auto& probes=catalog.probes;
  std::set<std::string> visited;
@@ -14198,7 +14292,7 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
  bool readPc=false,readDevice=false;
  for(const auto& name:selected){
   if(name.empty()||name=="."||name==".."||name.find_first_of("/\\")!=name.npos||!visited.insert(name).second)continue;
-  const auto dir=shared+"/models/"+name;
+  const auto dir=componentDir.empty()?shared+"/models/"+name:componentDir;
   if(exists(dir+"/model.json"))continue;
   const auto manifest=exists(dir+"/texture.json")?"texture.json":exists(dir+"/profile.json")?"profile.json":exists(dir+"/loading.json")?"loading.json":nullptr;
   if(!manifest)continue;
@@ -14286,6 +14380,7 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
    }
    catalog.images.insert(catalog.images.end(),in.pending.begin(),in.pending.end());
    in.program.resourceVersion=nextResourceVersion.fetch_add(1,std::memory_order_relaxed);
+   if(in.program.original&&doc.at("gpuOrder").type==Json::Array){in.program.bundleSession=session;}
    catalog.renderMods.push_back(name);catalog.textures.push_back(std::move(in.program));
    if(catalog.textures.back().original&&catalog.textures.back().original->shaderRegex){
     notes.push_back(name+"："+texFxTransparencyStatus);
@@ -14298,7 +14393,8 @@ static std::vector<std::string> prepareVulkanTextures(const std::string& shared,
  return notes;
 }
 static std::vector<std::string> prepareVulkanSkins(const std::string& shared,const std::vector<std::string>& selected,Catalog& catalog,
-                                          const std::vector<std::string>& compatibility){
+                                          const std::vector<std::string>& compatibility,const std::string& componentDir={},
+                                          const std::string& session={}){
  std::vector<std::string> notes;
  auto& probes=catalog.probes;
  struct Offline {
@@ -14321,7 +14417,7 @@ static std::vector<std::string> prepareVulkanSkins(const std::string& shared,con
  std::vector<std::string> fallback;std::set<std::string> visited;
  for(const auto& name:selected){
   if(name.empty()||name=="."||name==".."||name.find_first_of("/\\")!=name.npos||!visited.insert(name).second)continue;
-  const auto dir=shared+"/models/"+name;if(!exists(dir+"/model.json"))continue;
+  const auto dir=componentDir.empty()?shared+"/models/"+name:componentDir;if(!exists(dir+"/model.json"))continue;
   bool needsLive=false;
   if(std::find(compatibility.begin(),compatibility.end(),name)==compatibility.end())try{
    const auto summary=readSummary(dir);
@@ -14330,7 +14426,7 @@ static std::vector<std::string> prepareVulkanSkins(const std::string& shared,con
    const auto persistFile=logicPersistFile(shared,name);
    auto restore=[&]{
     try{
-     vkcap::LogicPersist state;state.main=m->logic.mainNs;
+     vkcap::LogicPersist state;state.main=session.empty()?m->logic.mainNs:"";
      state.values=readLogicPersist(persistFile,state.main,nullptr,&state.appEdits);
      T().rememberLogic(persistFile,std::move(state),false);
     }
@@ -14341,6 +14437,7 @@ static std::vector<std::string> prepareVulkanSkins(const std::string& shared,con
      auto animation=prepareAnimation(summary,*m,dir,name,persistFile,budget);
      const bool live=!animation.skins.empty()&&animation.skins.front().logic;
      if(live){restore();}
+     for(auto& skin:animation.skins){if(skin.logic)skin.bundleSession=session;}
      appendPackage(catalog,animation);
      notes.push_back(name+"：已登记 Vulkan 逐帧网格，"+std::to_string(m->animation.frames.size())+" 帧，"+
                      (live?"使用原始 INI 选帧":"使用转换包帧序列，可重新转换以启用原始 INI"));
@@ -14349,6 +14446,7 @@ static std::vector<std::string> prepareVulkanSkins(const std::string& shared,con
    }
    const auto at=catalog.skins.size(),gpuAt=catalog.resourceRules.size();
    if(prepareIniSkins(summary,*m,dir,name,persistFile,catalog,budget)){
+    for(auto i=at;i<catalog.skins.size();++i){if(catalog.skins[i].logic)catalog.skins[i].bundleSession=session;}
     notes.push_back(name+(gpuAt==catalog.resourceRules.size()?"：已登记 INI 索引规则，":"：已登记 Vulkan 资源规则，")+
                     std::to_string(catalog.skins.size()-at)+" 个部件，等待 Vulkan 绘制与实时骨骼");
     if(std::any_of(catalog.skins.begin()+at,catalog.skins.end(),[](const auto& skin){return bool(skin.logic);})){
@@ -14375,7 +14473,7 @@ static std::vector<std::string> prepareVulkanSkins(const std::string& shared,con
   }
   fallback.push_back(name);
  }
- if(fallback.empty())return notes;
+ if(fallback.empty()||!componentDir.empty())return notes;
  auto mapFile=[](const std::string& path,size_t limit){auto bytes=read(path,limit);return pcdb::parseMap(std::string(bytes.begin(),bytes.end()));};
  pcdb::DeviceMap table,local;
  if(exists(shared+"/device-hashes.json"))try{table=mapFile(shared+"/device-hashes.json",32u<<20);}catch(const std::exception& e){notes.push_back(e.what());}
@@ -14573,7 +14671,7 @@ void stageVulkanRegistry(const std::string& shared,const std::vector<std::string
   for(const auto& name:selected){
    if(name.empty()||name=="."||name==".."||name.find_first_of("/\\")!=name.npos)continue;
    signature.push_back(name);
-   for(const auto* manifest:{"model.json","texture.json","profile.json","loading.json"}){
+   for(const auto* manifest:{"model.json","texture.json","profile.json","loading.json","bundle.json"}){
     struct stat info{};
     const auto path=shared+"/models/"+name+"/"+manifest;
     if(stat(path.c_str(),&info)!=0){signature.emplace_back();continue;}
@@ -14592,18 +14690,32 @@ void stageVulkanRegistry(const std::string& shared,const std::vector<std::string
  std::set<const customShader::Stage*> sharedStages;
  std::set<std::string> visited;
  const auto first=2+compatibility.size()+1;
- for(size_t i=first;i+4<signature.size();i+=5){
+ for(size_t i=first;i+5<signature.size();i+=6){
   const auto& name=signature[i];
   if(!visited.insert(name).second)continue;
-  std::vector<std::string> files(signature.begin()+i,signature.begin()+i+5);
+  std::vector<std::string> files(signature.begin()+i,signature.begin()+i+6);
   files.push_back(shared);
   files.push_back(std::find(compatibility.begin(),compatibility.end(),name)==compatibility.end()?"":"compatibility");
-  if(!files[1].empty()||!files[2].empty()){files.push_back(signature[1]);}
+  if(!files[1].empty()||!files[2].empty()||!files[5].empty()){files.push_back(signature[1]);}
   auto& cached=parsedPackages[name];
   if(cached.signature!=files){
    CachedPackage prepared;prepared.signature=std::move(files);
-   for(auto& note:prepareVulkanSkins(shared,{name},prepared.content,compatibility)){prepared.content.notes.push_back("vulkan-skin-model "+std::move(note));}
-   for(auto& note:prepareVulkanTextures(shared,{name},prepared.content)){prepared.content.notes.push_back("vulkan-texture-mod "+std::move(note));}
+   auto registerPart=[&](const std::string& path,const std::string& session){
+    for(auto& note:prepareVulkanSkins(shared,{name},prepared.content,compatibility,path,session)){
+     prepared.content.notes.push_back("vulkan-skin-model "+std::move(note));
+    }
+    for(auto& note:prepareVulkanTextures(shared,{name},prepared.content,path,session)){
+     prepared.content.notes.push_back("vulkan-texture-mod "+std::move(note));
+    }
+   };
+   try{
+    const auto dir=shared+"/models/"+name;
+    if(!exists(dir+"/bundle.json")){registerPart({},{});}
+    else{
+     const auto session=name+"@"+jstr(JsonParser(text(dir+"/bundle.json")).parse(),"generation",64);
+     for(const auto& part:modelBundleParts(dir)){registerPart(part,session);}
+    }
+   }catch(const std::exception& e){prepared.content.notes.push_back("vulkan-reload-error "+name+"："+e.what());}
    cached=std::move(prepared);
   }
   auto buffers=sharedBuffers;

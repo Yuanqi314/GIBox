@@ -126,7 +126,8 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
     for(const auto& m:c.at("selected").array)if(m.type==ms::Json::String)selected.push_back(m.string);
     const auto models=sharedDir(pkg)+"/models/";
     sharedSkins=std::any_of(selected.begin(),selected.end(),[&](const auto& name){
-     return !name.empty()&&name!="."&&name!=".."&&name.find_first_of("/\\")==name.npos&&access((models+name+"/model.json").c_str(),R_OK)==0;
+     return !name.empty()&&name!="."&&name!=".."&&name.find_first_of("/\\")==name.npos&&
+      (access((models+name+"/model.json").c_str(),R_OK)==0||access((models+name+"/bundle.json").c_str(),R_OK)==0);
     });
     tracker.renderTextures=std::any_of(selected.begin(),selected.end(),[&](const auto& name){
      if(name.empty()||name=="."||name==".."||name.find_first_of("/\\")!=name.npos)return false;

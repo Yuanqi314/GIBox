@@ -48,6 +48,10 @@ public final class ModelConverter {
 
     static final class Section { final String name;final List<String> lines=new ArrayList<>(); Section(String n){name=n;} }
     static final class Ini {
+        boolean resourceOnly;
+        Map<String,Resource> peerResources;
+        String mainNamespace;
+        Map<String,String[]> pcSkin = Collections.emptyMap();
         final Set<String> rigidHashes=new HashSet<>();
         /** The 3DMigoto backend's draws per assignment (coreDraws); resolve uses them instead of the converter's own. */
         Map<Map<String,Integer>,List<Draw>> coreDraws=null;
@@ -298,9 +302,39 @@ public final class ModelConverter {
         }
     }
     private static Map<String,Resource> resources(Ini ini,File root,Map<String,Integer> vars)throws Exception {
-        Map<String,Resource> out=new HashMap<>();for(Section s:ini.sections.values())if(lower(s.name).startsWith("resource")){
+        File base=ini.resourceOnly?ModConfig.switchedOn(root,ini.file):root;
+        Map<String,Resource> out=resourceDeclarations(ini,root,base,vars);
+        if(!ini.resourceOnly)return out;
+        if(ini.peerResources==null){
+            Map<String,Resource> peers=new HashMap<>();
+            for(File file:logicSet(ini,root)){
+                if(file.equals(ini.file))continue;
+                File location=placed(ini,root,file);
+                String ns=lower(logicNamespace(root,location,ModConfig.source(file)));
+                Ini peer=new Ini(root,file);
+                for(Map.Entry<String,Resource> entry:resourceDeclarations(peer,root,location.getParentFile(),peer.vars).entrySet()){
+                    peers.putIfAbsent("resource\\"+ns+"\\"+entry.getKey().substring(8),entry.getValue());
+                }
+            }
+            ini.peerResources=peers;
+        }
+        out.putAll(ini.peerResources);
+        if(ini.mainNamespace==null)ini.mainNamespace=lower(logicNamespace(root,placed(ini,root,ini.file),ModConfig.source(ini.file)));
+        Map<String,Resource> own=new HashMap<>();
+        out.forEach((key,value)->{
+            if(!key.contains("\\"))own.put("resource\\"+ini.mainNamespace+"\\"+key.substring(8),value);
+        });
+        out.putAll(own);
+        return out;
+    }
+
+    private static Map<String,Resource> resourceDeclarations(Ini ini,File root,File base,Map<String,Integer> vars)throws Exception {
+        Map<String,Resource> out=new HashMap<>();
+        for(Section s:ini.sections.values()){
+            if(!lower(s.name).startsWith("resource"))continue;
             String file=null,format="";int stride=0,color=DDS_COLOR_DEFAULT;
-            for(String l:ini.active(s,vars)){String[] a=kv(l);if(a==null)continue;
+            for(String l:ini.active(s,vars)){
+                String[] a=kv(l);if(a==null)continue;
                 switch(a[0]){
                     case "filename":file=a[1];break;
                     case "stride":stride=Integer.parseInt(a[1]);break;
@@ -308,8 +342,13 @@ public final class ModelConverter {
                     case "color_space":color=a[1].equalsIgnoreCase("linear")?DDS_COLOR_LINEAR:a[1].equalsIgnoreCase("srgb")?DDS_COLOR_SRGB:DDS_COLOR_DEFAULT;break;
                 }
             }
-            if(file!=null){Resource r=new Resource(inside(root,file),stride,format);r.colorSpace=color;out.put(lower(s.name),r);}
-        }return out;
+            if(file!=null){
+                String path=base.equals(root)?file:ModConfig.relative(root,base)+"/"+file;
+                Resource r=new Resource(inside(root,path),stride,format);
+                r.colorSpace=color;out.put(lower(s.name),r);
+            }
+        }
+        return out;
     }
     private static Resource resource(Map<String,Resource> resources,String name){if(name==null)return null;String n=name.replaceFirst("(?i)^ref\\s+","").trim();Resource r=resources.get(lower(n));check(r!=null,"缺少资源定义："+name);return r;}
     private static String identity(Resource r){return r.file.getPath()+"|"+r.stride;}
@@ -613,7 +652,7 @@ public final class ModelConverter {
             else if(!present.get(sigOf[0]).contains(k))throw new Entangled(new TreeSet<>(Arrays.asList(-1)));
             out.add(d);}
         return out;}
-    static final class Bones {String name;Map<String,Object> target;List<String> names;List<Integer> parents;byte[] binds;int count;boolean synthetic;
+    static final class Bones {String name;Map<String,Object> target;List<String> names;List<Integer> parents;byte[] binds;int count;boolean synthetic,rigid;
         Bones(String n,List<String> a,byte[] b,Map<String,Object> t){name=n;names=a;binds=b;target=t;count=a.size();check(count>0&&count<=512&&b.length==64*count,"骨骼记录无效："+n);}
         /** No skeleton library: a renderer known only by name; the runtime takes the skeleton from the game (GIMI indices are the game's own order). */
         Bones(String n){name=n;count=512;synthetic=true;} }
@@ -727,7 +766,7 @@ public final class ModelConverter {
         Map<String,Object> sourceSkin;boolean ambiguousSkin;
         final ExtraBoneFallback extraBones=new ExtraBoneFallback();Group(Bones b,String n){bones=b;name=n;} }
     static final class MaterialDef {String name;Resource diffuse,light,normal;boolean flipRows=true;}
-    static final class Build {boolean animationBoneFallback=false,indexedVulkan=false;final LinkedHashMap<String,Group> groups=new LinkedHashMap<>();final LinkedHashMap<String,MaterialDef> materials=new LinkedHashMap<>();final BufferCache cache=new BufferCache();}
+    static final class Build {boolean animationBoneFallback=false,indexedVulkan=false,resourceOnly=false;final LinkedHashMap<String,Group> groups=new LinkedHashMap<>();final LinkedHashMap<String,MaterialDef> materials=new LinkedHashMap<>();final BufferCache cache=new BufferCache();}
     /** Explicit, lossy import experiment for baked geometry animation, never the default or a PC-equivalence claim.
      * Keep each vertex's own supported associations; refuse a vertex with no supported association instead of
      * inventing a bone, borrowing a neighbour, or dropping the vertex. tidy() then normalizes the retained weights. */
@@ -754,6 +793,17 @@ public final class ModelConverter {
         }
         return trimmed;
     }
+    static void validateIndexedWeights(float[] weights,int[] indices,int boneLimit){
+        float sum=0;
+        for(int k=0;k<4;k++){
+            float w=weights[k];
+            check(Float.isFinite(w)&&w>=0,"非法权重");
+            if(w==0)indices[k]=0;
+            else check(indices[k]>=0&&indices[k]<boneLimit,"骨骼索引越界：索引 "+indices[k]+"，骨骼数 "+boneLimit);
+            sum+=w;
+        }
+        check(sum>=.999f&&sum<=1.001f,"蒙皮权重之和不为 1");
+    }
     private static float half(short bits){int h=bits&65535,sign=(h&32768)<<16,exp=(h>>>10)&31,m=h&1023;
         if(exp==0)return Math.scalb((float)((h&32768)==0?m:-m),-24);
         return Float.intBitsToFloat(sign|((exp==31?255:exp+112)<<23)|(m<<13));}
@@ -767,7 +817,7 @@ public final class ModelConverter {
         for(int channel=0;channel<2;channel++){float u=half(in.getShort(at+16+channel*4)),w=half(in.getShort(at+18+channel*4));byte[] uv=uv(u,w,true);if(channel==0)v.uv=uv;else v.extra.add(uv);}
         return v;
     }
-    private static Vertex vertex(Resource position,Resource blend,Resource tex,byte[] p,byte[] b,byte[] t,int i,int boneCount,ExtraBoneFallback fallback,boolean flipV){
+    private static Vertex vertex(Resource position,Resource blend,Resource tex,byte[] p,byte[] b,byte[] t,int i,int boneCount,ExtraBoneFallback fallback,boolean flipV,boolean exactWeights){
         if(position.stride==28)return packed28(p,i);
         check(position.stride>=40&&blend.stride==32&&texcoordStride(tex.stride),"顶点流 stride 不兼容");check(i>=0&&(long)(i+1)*position.stride<=p.length&&(long)(i+1)*32<=b.length&&(long)(i+1)*tex.stride<=t.length,"顶点索引越界");int po=i*position.stride,bo=i*32,to=i*tex.stride;Vertex v=new Vertex();v.pos=Arrays.copyOfRange(p,po,po+12);v.norm=Arrays.copyOfRange(p,po+12,po+24);v.tangent=Arrays.copyOfRange(p,po+24,po+40);
         int colorSize=tex.stride==8?0:4;v.color=colorSize==0?new byte[]{-1,-1,-1,-1}:Arrays.copyOfRange(t,to,to+4);
@@ -775,10 +825,14 @@ public final class ModelConverter {
         for(int k=12;k+8<=tex.stride;k+=8)v.extra.add(uv(uvData.getFloat(to+k),uvData.getFloat(to+k+4),flipV));
         v.weights=new byte[32];ByteBuffer bi=buf(b),wo=buf(v.weights);float[] w=new float[4];int[] ids=new int[4];for(int k=0;k<4;k++){w[k]=bi.getFloat(bo+4*k);ids[k]=bi.getInt(bo+16+4*k);}
         if(fallback!=null)fallback.apply(w,ids,boneCount,blend.file.getName(),i);
-        try{v.trimmedWeights=cleanWeights(w,ids,boneCount);}catch(IllegalArgumentException ex){float[] originalWeights=new float[4];int[] originalIndices=new int[4];for(int k=0;k<4;k++){originalWeights[k]=bi.getFloat(bo+4*k);originalIndices[k]=bi.getInt(bo+16+4*k);}
+        try{
+            if(exactWeights)validateIndexedWeights(w,ids,boneCount);
+            else v.trimmedWeights=cleanWeights(w,ids,boneCount);
+        }catch(IllegalArgumentException ex){float[] originalWeights=new float[4];int[] originalIndices=new int[4];for(int k=0;k<4;k++){originalWeights[k]=bi.getFloat(bo+4*k);originalIndices[k]=bi.getInt(bo+16+4*k);}
             String whole=ex.getMessage()!=null&&ex.getMessage().startsWith("骨骼索引越界")?"；"+outOfRange(b,boneCount):"";
             throw new IllegalArgumentException(ex.getMessage()+" ["+blend.file.getName()+" vertex="+i+" rawWeights="+Arrays.toString(originalWeights)+" rawIndices="+Arrays.toString(originalIndices)+"]"+whole,ex);}
-        boolean weighted=false;for(float x:w)weighted|=x>0;if(weighted)tidy(w,ids,wo);else v.unweighted=true;for(byte[] channel:Arrays.asList(v.pos,v.norm,v.tangent)){ByteBuffer c=buf(channel);for(int k=0;k<channel.length;k+=4)check(Float.isFinite(c.getFloat(k)),"非法几何数值");}return v;
+        boolean weighted=false;for(float x:w)weighted|=x>0;if(exactWeights){for(float weight:w)wo.putFloat(weight);for(int index:ids)wo.putInt(index);}
+        else if(weighted)tidy(w,ids,wo);else v.unweighted=true;for(byte[] channel:Arrays.asList(v.pos,v.norm,v.tangent)){ByteBuffer c=buf(channel);for(int k=0;k<channel.length;k+=4)check(Float.isFinite(c.getFloat(k)),"非法几何数值");}return v;
     }
     /** For a strict refusal: every vertex of the Blend buffer whose effective weights reach past the skeleton, the
      *  indices, and how many still sum to 1 without those links (links added on top of a complete set, as weights 1 and
@@ -845,6 +899,22 @@ public final class ModelConverter {
         if(core!=null)for(Draw d:core){Draw x=new Draw(d.part,d.bindings,d.count,d.start);x.base=d.base;x.hash=d.hash;x.issuer=d.issuer;draws.add(x);}else draws=drawCalls(ini,vars,rs,mapping);
         thisTextures(ini,vars,draws,rs);
         if(draws.isEmpty())return new LinkedHashMap<>();
+        if(ini.resourceOnly){
+            LinkedHashMap<Draw,Bones> result=new LinkedHashMap<>();
+            Map<String,Bones> groups=new LinkedHashMap<>();
+            for(Draw d:draws){
+                check(d.hash.matches("[0-9a-f]{8}"),"缺少原始 IB hash：["+d.part+"]");
+                Resource position=stream(rs,d.bindings,0);
+                boolean isRigid=position.stride==28||unbound(d.bindings.get(streamKey(1)));
+                Bones part=groups.get(d.hash);
+                if(part==null){
+                    part=new Bones("IB_"+d.hash);part.rigid=isRigid;groups.put(d.hash,part);
+                }
+                check(part.rigid==isRigid,"同一个原始 IB 同时绑定静态和蒙皮顶点流："+d.hash);
+                result.put(d,part);
+            }
+            return result;
+        }
         LinkedHashMap<Draw,Bones> targets=new LinkedHashMap<>();Map<String,Bones> byHash=new HashMap<>();List<Draw> pending=new ArrayList<>();
         for(Draw d:draws){if("skip".equalsIgnoreCase(mapping.get(lower(d.part))))continue;try{Bones b=target(d.part,boneRecords,mapping);targets.put(d,b);if(!d.hash.isEmpty()){Bones prev=byHash.putIfAbsent(d.hash,b);check(prev==null||prev==b,"同一 IB hash 的部件映射到了不同渲染器："+d.hash);}}catch(IllegalArgumentException e){if(d.hash.isEmpty()||mapping.containsKey(lower(d.part)))throw e;pending.add(d);}}
         Bones fallbackBones=null;if(fallback!=null)for(Bones b:boneRecords)if(b.name.equalsIgnoreCase(fallback))fallbackBones=b;
@@ -938,7 +1008,7 @@ public final class ModelConverter {
                 if(role==null){String on=lower(o[1].substring("textureoverride".length())).replaceAll("[^a-z0-9]","");for(String r:new String[]{"diffuse","lightmap","normalmap"})if(on.equals(stem+r)){role=r;why="段名";}}
                 if(role==null||d.bindings.containsKey("this:"+role))continue;
                 d.bindings.put("this:"+role,o[2]);ini.compatibility.add("贴图替换 ["+o[1]+"]（this =）→ "+d.part+" 的"+(role.equals("diffuse")?"颜色贴图":role.equals("lightmap")?"光照贴图":"法线贴图")+"（依据"+why+"）");}}}
-    private static boolean rigid(Bones b){return b.target!=null&&((Number)b.target.get("bones")).intValue()==0;}
+    private static boolean rigid(Bones b){return b.rigid||(b.target!=null&&((Number)b.target.get("bones")).intValue()==0);}
     private static String path(Resource r){return r==null?"-":r.file.getPath();}
     private static String textureIdentity(Resource r){return r==null?"-":path(r)+"|"+r.colorSpace;}
     /**
@@ -994,6 +1064,10 @@ public final class ModelConverter {
         Map<String,Object> evidence=new LinkedHashMap<>();
         if(positions.size()==1&&blends.size()==1){
             evidence.put("position",positions.iterator().next());evidence.put("blend",blends.iterator().next());
+        }
+        if(positions.isEmpty()&&blends.isEmpty()&&ini.pcSkin.containsKey(draw.hash)){
+            String[] inputs=ini.pcSkin.get(draw.hash);
+            evidence.put("position",inputs[0]);evidence.put("blend",inputs[1]);
         }
         Section section=ini.sections.get("textureoverride"+lower(draw.part));
         if(section!=null)for(String line:section.lines){
@@ -1060,7 +1134,7 @@ public final class ModelConverter {
                 int compact=remap[old]-1;
                 if(compact<0){
                     compact=g.vertices.size();check(compact<500000,"顶点数超限");remap[old]=compact+1;
-                    g.vertices.add(vertex(pos,blend,tex,p,bl,t,old,boneLimit,b.animationBoneFallback?g.extraBones:null,flipV));
+                    g.vertices.add(vertex(pos,blend,tex,p,bl,t,old,boneLimit,b.animationBoneFallback?g.extraBones:null,flipV,b.resourceOnly));
                 }
                 g.indices.add(compact);
             }
@@ -1133,6 +1207,7 @@ public final class ModelConverter {
                 int bones=indexed?g.vertices.requiredBones:g.bones.count;
                 Map<String,Object> part=Json.of("name",g.name,"renderer",g.bones.name,"bones",bones);
                 if(g.vulkanOnly)part.put("vulkanOnly",true);
+                if(g.bones.rigid)part.put("rigid",true);
                 part.putAll(emitGeometry(g,blob));
                 if(g.transparency!=null){
                     Map<String,Object> layers=new LinkedHashMap<>();
@@ -1298,7 +1373,9 @@ public final class ModelConverter {
      *  folder except DISABLED* and desktop.ini, a folder's files (case-insensitive order) before its subfolders. */
     /** The INIs XXMI loads with this scheme switched on: what it loads from the mod folder, with the converted INI in
      *  and the other model INIs (the other schemes) out, as a PC user switches one scheme on and the rest off. */
-    static List<File> logicSet(Ini ini,File src)throws Exception{List<File> files=new ArrayList<>();logicFiles(src,files,0);File main=ini.file.getCanonicalFile();boolean in=false;
+    static List<File> logicSet(Ini ini,File src)throws Exception{
+        if(ini.resourceOnly)return ModConfig.activeInis(src);
+        List<File> files=new ArrayList<>();logicFiles(src,files,0);File main=ini.file.getCanonicalFile();boolean in=false;
         for(Iterator<File> it=files.iterator();it.hasNext();){File f=it.next().getCanonicalFile();if(f.equals(main)){in=true;continue;}if(ModConfig.geometry(f))it.remove();}
         if(!in)files.add(ini.file);return files;}
     /** Where XXMI sees an INI of the set: the converted one at the folder it is switched on in (its namespace and its
@@ -1311,7 +1388,7 @@ public final class ModelConverter {
     private static final String[] LOGIC_FIELDS={"ib","position","blend","texcoord","ps-t0","ps-t1","ps-t2"};
     /** The namespace XXMI gives an INI: Mods\<mod folder>\<path>, or what its "namespace =" line (before the first
      *  section) says. */
-    private static String logicNamespace(File root,File f,String text)throws Exception{String ns="Mods\\"+root.getName()+"\\"+f.getCanonicalPath().substring(root.getCanonicalPath().length()+1).replace('/','\\');
+    static String logicNamespace(File root,File f,String text)throws Exception{String ns="Mods\\"+root.getName()+"\\"+f.getCanonicalPath().substring(root.getCanonicalPath().length()+1).replace('/','\\');
         for(String raw:text.split("\\r?\\n")){String l=raw.trim();if(l.isEmpty()||l.startsWith(";"))continue;if(l.startsWith("["))break;String[] a=kv(l);if(a!=null&&a[0].equals("namespace"))ns=a[1];}
         return ns;}
     /** Every [Resource] of the logic INIs by the key the logic core gives it (lowercase "resource\<namespace>\<name>"),
@@ -2257,8 +2334,15 @@ public final class ModelConverter {
         /** pc-hashes.json's texture hashes, for "this =" texture replacements (DeviceHashes.pcTextures). */
         public Options pcTextures(Map<String,List<String[]>> m){pcTextures=m==null?new HashMap<>():m;return this;}
         public Options deviceRenderers(Map<String,String> m){deviceRenderers=new HashMap<>();if(m!=null)for(Map.Entry<String,String> e:m.entrySet())deviceRenderers.put(lower(e.getKey()),e.getValue());return this;}
-        public List<Object> sceneTargets=new ArrayList<>();boolean gpuScene=false,indexedVulkan=false;
+        public List<Object> sceneTargets=new ArrayList<>();boolean gpuScene=false,indexedVulkan=false,resourceOnly=false,allTextureInis=false,sharedIni=false;
+        Map<String,String[]> pcSkin=Collections.emptyMap();
+        List<Object> lodTargets=Collections.emptyList();
+        Set<String> packedHashes=new TreeSet<>();
         Map<String,Object> character(int id){Map<String,Object> c=Json.of("id",id,"names",new ArrayList<Object>(names));if(outfit!=null&&!outfit.isEmpty())c.put("outfit",outfit);
+            if(resourceOnly){
+                c.put("resourceOnly",true);
+                if(!lodTargets.isEmpty())c.put("lodTargets",lodTargets);
+            }
             if(Characters.isScene(id)){c.put("targets",sceneTargets);if(gpuScene)c.put("gpuScene",true);}return c;}
         /** Where a texture-only mod's read-only diagnostic goes (GIBox/texture-diag, TextureDiag); null: none. */
         File shaderLibraryRoot,managedShaderLibraryRoot;
@@ -2387,7 +2471,7 @@ public final class ModelConverter {
     /** Converts one PC mod into one GIBox model folder. Variant combinations share the vertices; each has its own draws. */
     public static File convert(File src,File boneDir,File dest,int id,Options o,TextureDecoder decoder,StringBuilder log)throws Exception {
         synchronized(insideCache){insideCache.clear();}
-        Ini ini=new Ini(src,o.ini);ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
+        Ini ini=new Ini(src,o.ini);ini.resourceOnly=o.resourceOnly;ini.pcSkin=o.pcSkin;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
         ini.managedShaderLibraryRoot=o.managedShaderLibraryRoot;List<Bones> bones;
         // A mod that converts (or fails for another reason) leaves no texture-only diagnostic of an earlier import behind.
         if(o.textureDiag!=null&&(!textureOnly(ini)||o.textureMods))TextureDiag.remove(o.textureDiag,dest.getName());
@@ -2398,8 +2482,9 @@ public final class ModelConverter {
         if(o.variants)for(Map.Entry<String,TreeSet<Integer>> e:ini.excludedChoices.entrySet())
             log.append("款式 ").append(e.getKey()).append(" 按按键列出的值和初始值取 ").append(ini.choices.get(e.getKey())).append("；仅在条件中出现的值不作为可选款式：").append(e.getValue()).append('\n');
         check(o.names.size()<=16,"角色名过多");for(String n:o.names)check(n.matches("[a-z0-9]{3,40}"),"角色名格式："+n);
-        o.reusedSkeleton=false;List<Bones> saved=null;if(boneDir==null&&o.replace&&!o.gpuScene)try{saved=previousBones(dest,id,o.outfit);}catch(Exception ex){log.append("未复用已有骨骼记录：").append(ex.getMessage()).append('\n');}
-        if(saved!=null){bones=saved;o.reusedSkeleton=true;log.append("骨骼复用：独立骨骼库不可用，保留本 MOD 已有转换中的完整骨骼和目标网格记录\n");}
+        o.reusedSkeleton=false;List<Bones> saved=null;if(boneDir==null&&o.replace&&!o.gpuScene&&!o.resourceOnly)try{saved=previousBones(dest,id,o.outfit);}catch(Exception ex){log.append("未复用已有骨骼记录：").append(ex.getMessage()).append('\n');}
+        if(o.resourceOnly){bones=Collections.emptyList();}
+        else if(saved!=null){bones=saved;o.reusedSkeleton=true;log.append("骨骼复用：独立骨骼库不可用，保留本 MOD 已有转换中的完整骨骼和目标网格记录\n");}
         else if(boneDir==null){check(o.gpuScene||(id==0&&!o.names.isEmpty())||(id>=10000000&&id<=10001999),"没有骨骼目录时需要角色 ID 或角色名");bones=new ArrayList<>();for(String r:DEFAULT_RENDERERS)bones.add(new Bones(r));if(o.fallback==null)o.fallback="Body";}
         else{check(Characters.isScene(id)||(id>=10000000&&id<=10001999),"角色 ID 越界");bones=bones(boneDir,id);}Map<String,String> map=new LinkedHashMap<>();
         if(!o.mapping.trim().isEmpty())for(String row:o.mapping.split(";")){String[] a=row.trim().split("=",-1);check(a.length==2&&!a[0].trim().isEmpty()&&!a[1].trim().isEmpty(),"映射格式：部件=渲染器;部件=skip");check(map.put(lower(a[0].trim()),a[1].trim())==null,"重复映射");}
@@ -2458,13 +2543,13 @@ public final class ModelConverter {
                 if(o.core!=null)coreDraws(ini,src,kept,map,o.core,log);
                 else if(componentReplay){coreDraws(ini,src,kept,map,o.transparencyCore,log);}
             }
-            memoryBudget(ini,src,bones,map,kept,o.fallback,log);Build b=new Build();b.indexedVulkan=o.indexedVulkan&&driven==null;
+            memoryBudget(ini,src,bones,map,kept,o.fallback,log);Build b=new Build();b.indexedVulkan=o.indexedVulkan&&(driven==null||o.resourceOnly);b.resourceOnly=o.resourceOnly;
             for(int c=0;c<kept.size();c++)collect(ini,src,bones,map,kept.get(c),c,b,log,o.fallback);
             if(projected!=null)collectRuntimeDraws(ini,projected,src,bones,map,b,kept.size(),o.fallback,log);
             packTransparency(ini,src,b,kept,var,bones,map,o.fallback,o.transparencyCore!=null?o.transparencyCore:o.core,log);
             if(b.groups.isEmpty()&&textureOnly(ini))check(false,"所选 INI "+ini.file.getName()+" 是纯贴图 MOD：只把贴图换到游戏自己的模型上，没有自己的网格（IB 和顶点缓冲）。GIBox 还不支持纯贴图 MOD；脸部贴图（FaceHeadDiffuse）目前只在带网格的 MOD 里随网格一起替换"+textureDiag(src,ini,id,dest,o,log));
             check(!b.groups.isEmpty(),"所选 INI "+ini.file.getName()+" 没有可转换的模型绘制："+(o.variants?"已开启款式枚举；请检查是否为纯贴图配置、部件全部跳过或依赖未支持的外部绘制命令":"当前只转换默认款式；可在手动转换中开启‘转换全部款式’，并检查部件映射及外部绘制命令"));
-            if(o.gpuScene)for(Group g:b.groups.values()){
+            if(o.gpuScene||o.resourceOnly)for(Group g:b.groups.values()){
                 check(!g.sourceDraws.isEmpty()&&g.combos.values().stream().allMatch(c->c.rows.stream().allMatch(row->row.length>2&&!row[2].isEmpty())),
                     "场景网格缺少可直接匹配的 INI 索引规则");
             }
@@ -2520,7 +2605,8 @@ public final class ModelConverter {
             boolean runtimeDraw=ini.sections.values().stream().flatMap(section->section.lines.stream()).map(ModelConverter::kv)
                 .anyMatch(field->field!=null&&(field[0].matches("(?:(?:pre|post)\\s+)?drawindexedinstanced")||
                     field[0].matches("(?:(?:pre|post)\\s+)?draw")&&field[1].equalsIgnoreCase("from_caller")));
-            if(projected!=null||!shown.isEmpty()||!effectAssets.isEmpty()||shaderLogic||runtimeDraw){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log,b);if(logic!=null){if(driven!=null)logic.put("driven",true);manifest.put("logic",logic);}
+            if(o.resourceOnly||projected!=null||!shown.isEmpty()||!effectAssets.isEmpty()||shaderLogic||runtimeDraw){Map<String,Object> logic=logicVariants(ini,src,kept,shown,map,tmp,log,b);if(logic!=null){if(driven!=null)logic.put("driven",true);manifest.put("logic",logic);}
+                else if(o.sharedIni)throw new IllegalArgumentException("多 INI 蒙皮部件缺少可对应的实时绘制记录，见转换日志");
                 else if(independentLayers)throw new IllegalArgumentException("TexFx 透明部件缺少可对应原始 INI 的绘制入口，见转换日志");
                 else if(localShaderCalls)throw new IllegalArgumentException("模型 CustomShader 缺少可对应原始 INI 的绘制记录，见转换日志中的逻辑核心诊断");
                 else if(runtimeDraw)throw new IllegalArgumentException("模型绘制缺少可对应原始 INI 的实时记录，见转换日志中的逻辑核心诊断");

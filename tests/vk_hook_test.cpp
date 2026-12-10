@@ -2234,14 +2234,14 @@ $ticks = $\Shared\ticks
  syncTextureLogic(dev,running,texturePrograms.front(),0,true);
  auto& packed=dev.logic.try_emplace(model.get(),model,"",nullptr,ms::LogicDriver::Source::Live,
                                    publicLogic(dev,common)).first->second.driver;
- assert(running.engine.publicScope==dev.publicLogic);
+ assert(running.engine().publicScope==dev.publicLogic);
  logicQueuePresent=+[](VkQueue,const VkPresentInfoKHR*){return VK_ERROR_OUT_OF_DATE_KHR;};
  logicOnQueuePresent(queue,nullptr);
  assert(dev.publicLogic->frameNumber==0);
  logicQueuePresent=+[](VkQueue,const VkPresentInfoKHR*){return VK_SUCCESS;};
  logicOnQueuePresent(queue,nullptr);
  assert(dev.publicLogic->frameNumber==1&&packed.value("$ticks")==1.f);
- assert(running.engine.globals.at("$ticks").value==1.f);
+ assert(running.engine().globals.at("$ticks").value==1.f);
  assert(dev.publicLogic->globals.at("$\\shared\\post").value==1.f);
  assert(dev.publicLogic->globals.at("$\\shared\\starts").value==1.f);
  std::atomic_store(&tracker.activeRenderMods,std::make_shared<const Profiles>());
@@ -3147,7 +3147,7 @@ static void ordinaryTextureTrial(){
  const auto rejected=tracker.takeTextureEvents();
  assert(rejected.size()==2&&rejected[0].second.find("绘制参数或几何范围未通过校验")!=std::string::npos&&
         rejected[1].second.find("ResourceAlias = copy this")!=std::string::npos);
- assert(dev.textureLogic.at({0,true}).engine.global("$rejected","")->value==0);
+ assert(dev.textureLogic.at({0,true}).engine().global("$rejected","")->value==0);
  static std::vector<std::array<int,5>> indexedCalls;
  cmdDrawIndexed=+[](void*,uint32_t n,uint32_t i,uint32_t start,int32_t base,uint32_t instance){
   indexedCalls.push_back({int(n),int(i),int(start),base,int(instance)});
@@ -3171,7 +3171,7 @@ static void ordinaryTextureTrial(){
  transient.reference.buffer={gpuHandle(temporary),17,0,32};
  transient.reference.bufferLease=std::make_shared<char>(0);
  dev.temporaryBuffersByHandle.emplace(temporary,&transient);
- dev.textureLogic.at({0,true}).engine.customResources["resourcetemporaryuniform"]=transient.reference;
+ dev.textureLogic.at({0,true}).engine().customResources["resourcetemporaryuniform"]=transient.reference;
  tintAllocateDescriptorSets=+[](VkDevice,const VkDescriptorSetAllocateInfo*,VkDescriptorSet* out){*out=fake<VkDescriptorSet>(549);return VK_SUCCESS;};
  tintUpdateDescriptorSets=+[](VkDevice,uint32_t n,const VkWriteDescriptorSet* writes,uint32_t,const VkCopyDescriptorSet*){
   assert(n==3&&writes[1].dstBinding==5);
@@ -3234,12 +3234,12 @@ static void ordinaryTextureTrial(){
  assert((calls==std::vector<uintptr_t>{7,6001,5,30,6002}));
  calls.clear();resourceOnCmdDraw(command,31,1,0,0);
  assert((calls==std::vector<uintptr_t>{31}));
- assert(dev.textureLogic.at({0,true}).engine.global("$rejected","")->value==0);
+ assert(dev.textureLogic.at({0,true}).engine().global("$rejected","")->value==0);
  commandState.conditionalRendering=true;
  calls.clear();resourceOnCmdDraw(command,30,1,0,0);
  assert((calls==std::vector<uintptr_t>{30}));
  commandState.conditionalRendering=false;
- auto& clearLogic=dev.textureLogic.at({0,true}).engine;
+ auto& clearLogic=dev.textureLogic.at({0,true}).engine();
  auto* changed=clearLogic.global("$rejected","");
  calls.clear();resourceOnCmdDraw(command,32,1,0,0);resourceOnCmdDraw(command,33,1,0,0);
  assert((calls==std::vector<uintptr_t>{32,6001,33})&&changed->value==1);
@@ -3380,7 +3380,7 @@ static void ordinaryTextureTrial(){
  const auto originalVB=vertexSources(command,dev,commandState).at("vb0");
  auto savedVB=migoto::Ref::game(0);
  savedVB.resource=originalVB.identity;savedVB.buffer=storeBufferRef(originalVB.buffer);
- dev.textureLogic.at({0,true}).engine.customResources["resourcesavedvb"]=std::move(savedVB);
+ dev.textureLogic.at({0,true}).engine().customResources["resourcesavedvb"]=std::move(savedVB);
  tracker.bindVertex(cmd,0,528,16,12*31);
  calls.clear();resourceOnCmdDraw(command,14,1,0,0);
  assert((calls==std::vector<uintptr_t>{14})); // A saved reference cannot inherit a new range on the same handle.
@@ -3455,7 +3455,7 @@ static void ordinaryTextureTrial(){
  dev.filterableTemporaryAttachments.insert(temp.format);
  auto sampledAttachment=migoto::Ref::attached({gpuHandle(temporaryView),dev.targets.views.at(temporaryView).generation});
  sampledAttachment.attachmentLease=std::make_shared<char>(0);
- auto& iniState=dev.textureLogic.at({textureKey(0),true}).engine;
+ auto& iniState=dev.textureLogic.at({textureKey(0),true}).engine();
  iniState.customResources["resourcecolor"]=sampledAttachment;
  tintAllocateDescriptorSets=+[](VkDevice,const VkDescriptorSetAllocateInfo*,VkDescriptorSet* out){
   *out=fake<VkDescriptorSet>(542);return VK_SUCCESS;
@@ -4368,6 +4368,50 @@ endif
  assert(tracker.skinFrame(2)==2&&dev.animationClocks.empty());
  std::cout<<"Vulkan animation: PASS (Present frame selection, pinned draws, mask and layer readiness, stable republish)\n";
 }
+static void sharedBundleIniTrial(){
+ using namespace ms;
+ TintDevice device;
+ SharedSkin a,b;
+ a.bundleSession=b.bundleSession="same-archive";
+ auto first=std::make_shared<LogicSpec>(),second=std::make_shared<LogicSpec>();
+ const std::string main="Mods\\Archive\\one.ini",other="Mods\\Archive\\two.ini";
+ first->mainNs=main;second->mainNs=other;
+ const std::string input=R"ini(
+[Constants]
+global persist $choice = 0
+[Present]
+$choice = $choice + 1
+)ini";
+ first->files={{main,"logic/0.ini",input},{other,"logic/1.ini","[Constants]\nglobal $counter = 0\n"}};
+ second->files=first->files;
+ a.logic=first;b.logic=second;
+ auto& early=skinLogicFor(device,a);
+ early.driver.present(0);
+ auto& sibling=skinLogicFor(device,b);
+ assert(&early.driver.core()==&sibling.driver.core());
+ assert(sibling.driver.core().privateGlobal("$choice",main)->value==1);
+ assert(sibling.driver.core().privateGlobal("$counter",other)->value==0);
+ TextureProgram companion;
+ companion.original.emplace();companion.bundleSession=a.bundleSession;
+ TintDevice::TextureLogic mixed;
+ syncTextureLogic(device,mixed,companion,0,true);
+ assert(&mixed.engine()==&early.driver.core());
+ early.driver.present(1);
+ assert(mixed.engine().privateGlobal("$choice",main)->value==2);
+
+ SharedSkin identified;
+ identified.requireInputEvidence=true;
+ identified.pcSkinInputs=std::make_pair(0x12345678u,0x34567890u);
+ identified.iniDraws.resize(1);
+ identified.mesh->requiredBones=4;
+ SkinSource live;live.bones=4;live.vertices=10;
+ live.restIdentity.hash=0x12345678u;live.blendIdentity.hash=0x34567890u;
+ assert(skinFits(identified,live,0));
+ live.blendIdentity.hash=0x34567891u;
+ assert(!skinFits(identified,live,0));
+ assert(T().skinMisses[unsigned(vkcap::SkinMiss::InputEvidence)].load()>0);
+ std::cout<<"Vulkan package scope: PASS (shared raw INI across geometry and textures, native skin evidence gate)\n";
+}
 #endif
 int main(){
  const size_t page=size_t(sysconf(_SC_PAGESIZE));auto* code=static_cast<uint32_t*>(mmap(nullptr,page*4,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));assert(code!=MAP_FAILED);
@@ -4429,6 +4473,7 @@ int main(){
  skinSubmissionTrial();
  startupTextureBudgetTrial();
  animationFrameTrial();
+ sharedBundleIniTrial();
  temporaryGroupBudgetTrial();
 #endif
 }

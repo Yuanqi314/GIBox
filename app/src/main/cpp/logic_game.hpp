@@ -104,13 +104,21 @@ public:
  // persisted: the persist variables saved for this model, by full name (persistent()); others are ignored, as upstream
  // ignores d3dx_user.ini lines for variables that are not persist.
  explicit LogicDriver(const LogicSpec& s,const std::map<std::string,float>& persisted={},Source source=Source::Replay,
-                      const std::vector<migoto::IniFile>& libraries={},std::shared_ptr<migoto::Engine> publicScope={}):spec(s){
+                      const std::vector<migoto::IniFile>& libraries={},std::shared_ptr<migoto::Engine> publicScope={},
+                      std::shared_ptr<migoto::Engine> sharedEngine={},bool initialized=false):
+  spec(s),state(sharedEngine?std::move(sharedEngine):std::make_shared<migoto::Engine>()),engine(*state){
   if(!spec.unsupported.empty())throw std::runtime_error(spec.unsupported);
-  std::vector<migoto::IniFile> files;for(auto& f:spec.files)files.push_back({f.ns,f.text});
-  if(source==Source::Replay){migoto::texFx::addComponentGeometry(files);}
-  files.insert(files.end(),libraries.begin(),libraries.end());
-  engine.linkPublic(std::move(publicScope));
-  engine.materialCalls=spec.materialCalls;engine.load(files,source==Source::VulkanModel);engine.start(persisted);
+  if(!initialized){
+   std::vector<migoto::IniFile> files;
+   for(auto& f:spec.files){files.push_back({f.ns,f.text});}
+   if(source==Source::Replay){migoto::texFx::addComponentGeometry(files);}
+   files.insert(files.end(),libraries.begin(),libraries.end());
+   engine.linkPublic(std::move(publicScope));
+   engine.materialCalls=spec.materialCalls;engine.load(files,source==Source::VulkanModel);engine.start(persisted);
+  }else{
+   require(source==Source::VulkanModel,"共享 INI 只支持实时模型");
+   engine.materialCalls.insert(spec.materialCalls.begin(),spec.materialCalls.end());
+  }
   for(auto& p:persisted){auto g=engine.globals.find(p.first);if(g!=engine.globals.end()&&(g->second.flags&migoto::VarPersist))restored.insert(p.first);}
   for(auto& r:engine.resources)if(!spec.resources.count(r.first)&&!engine.materialResources.count(r.first))unknown.push_back(r.second.name);
   if(source==Source::Replay){
@@ -413,13 +421,14 @@ public:
  std::vector<std::string> unknown;   // [Resource] sections the core has that the converter did not list
  Stats stats;
  const migoto::Diagnostics& diagnostics()const{return engine.diag;}
+ bool uniqueCore()const{return state.use_count()==1;}
  migoto::Engine& core(){return engine;}
  const migoto::Engine& core()const{return engine;}
  std::string summary()const{size_t lim=engine.diag.count(migoto::Diagnostic::Limitation),warn=engine.diag.count(migoto::Diagnostic::Warning);
   return "INI "+std::to_string(spec.files.size())+" 个，全局变量 "+std::to_string(engine.globals.size())+" 个，资源 "+std::to_string(spec.resources.size())+" 个，每帧绘制 "+std::to_string(passes.size())+" 次，预先转换的选项 "+std::to_string(spec.choices.size())+" 个；"
    +"警告 "+std::to_string(warn)+" 条，限制 "+std::to_string(lim)+" 条";}
 private:
- const LogicSpec& spec;migoto::Engine engine;std::vector<migoto::Session::Pass> passes;
+ const LogicSpec& spec;std::shared_ptr<migoto::Engine> state;migoto::Engine& engine;std::vector<migoto::Session::Pass> passes;
  std::map<std::string,Bindings> liveBindings;
  std::map<std::string,migoto::DrawResult> current;int matched=-1;bool clock=false;uint32_t last=0;std::set<std::string> restored;
  static bool emptyIndexed(const migoto::IssuedDraw& d){

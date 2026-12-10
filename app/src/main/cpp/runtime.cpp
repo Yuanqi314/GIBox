@@ -75,7 +75,7 @@ ControlState parseControl(const std::string& raw){
  }
  return s;
 }
-struct ModelInfo {std::string name,stamp,outfit;unsigned id=0;Variants variants;When replaceWhen;};
+struct ModelInfo {std::string name,stamp,outfit;unsigned id=0;Variants variants;When replaceWhen;std::vector<std::pair<unsigned,std::string>> lodTargets;};
 // model.json is written last and the converter swaps the whole folder in: a new conversion is a new file (inode), even
 // where the storage keeps only coarse modification times. Inode, time and size decide whether the folder is read again.
 std::string stampOf(const std::string& file){
@@ -86,12 +86,17 @@ std::vector<ModelInfo> scanModels(const std::string& root,std::map<std::string,M
  std::vector<ModelInfo> out;std::map<std::string,ModelInfo> next;std::error_code ec;
  for(auto& d:std::filesystem::directory_iterator(root,ec)){
   if(!d.is_directory(ec)){continue;}auto name=d.path().filename().string();if(name.empty()||name[0]=='.')continue;auto path=d.path().string();
-  try{auto manifest=path+"/model.json";if(!exists(manifest))continue;auto stamp=stampOf(manifest);auto it=cache.find(path);
-   if(it!=cache.end()&&it->second.stamp==stamp){next[path]=it->second;out.push_back(it->second);continue;}
-   auto summary=readSummary(path);ModelInfo model{name,stamp,summary.outfit,summary.id,summary.variants,summary.replaceWhen};
-   if(!model.id)model.id=readLearned(path).id;
-   next[path]=model;out.push_back(std::move(model));
-  }catch(const std::exception&){}
+  try{for(const auto& component:modelBundleParts(path)){
+   try{
+    const auto manifest=component+"/model.json";if(!exists(manifest))continue;
+    const auto stamp=stampOf(manifest);const auto it=cache.find(component);
+    if(it!=cache.end()&&it->second.stamp==stamp){next[component]=it->second;out.push_back(it->second);continue;}
+    auto summary=readSummary(component);
+    ModelInfo model{name,stamp,summary.outfit,summary.id,summary.variants,summary.replaceWhen,std::move(summary.lodTargets)};
+    if(!model.id&&!summary.resourceOnly)model.id=readLearned(component).id;
+    next[component]=model;out.push_back(std::move(model));
+   }catch(const std::exception&){}
+  }}catch(const std::exception&){}
  }
  cache.swap(next);std::sort(out.begin(),out.end(),[](auto& a,auto& b){return a.name<b.name;});return out;
 }
@@ -209,7 +214,7 @@ struct VulkanControl::Impl {
  explicit Impl(std::string path):shared(std::move(path)){}
  std::string shared,raw,lastStatus,parseError,runtimeError;
  VulkanControlState control;
- uint64_t scanAt=0,saveAt=0,statusAt=0,perfAt=0;
+ uint64_t scanAt=0,saveAt=0,statusAt=0,perfAt=0,unverifiedSkin=0;
 
  void poll(uint64_t now){
   try {
@@ -245,9 +250,15 @@ struct VulkanControl::Impl {
     std::filesystem::create_directories(shared);
     writeAtomic(shared+"/vulkan-status.json",status);lastStatus=status;statusAt=now+5000;
    }
-   auto& perf=vkcap::tracker().perf;
-   if(perf.enabled.load(std::memory_order_relaxed)&&now>=perfAt){
-    if(perfAt){vulkanLog(shared,"vulkan-perf",perf.report());}
+   auto& capture=vkcap::tracker();
+   if(now>=perfAt){
+    for(const auto& [event,detail]:capture.takeTextureEvents()){vulkanLog(shared,event,detail);}
+    const auto blocked=capture.skinMisses[unsigned(vkcap::SkinMiss::InputEvidence)].load(std::memory_order_relaxed);
+    if(blocked>unverifiedSkin){
+     vulkanLog(shared,"vulkan-skin-input-unverified","原版 Position / Blend 身份未验证，保留原版 "+std::to_string(blocked-unverifiedSkin)+" 次");
+    }
+    unverifiedSkin=blocked;
+    if(perfAt&&capture.perf.enabled.load(std::memory_order_relaxed)){vulkanLog(shared,"vulkan-perf",capture.perf.report());}
     perfAt=now+5000;
    }
    runtimeError.clear();
@@ -682,7 +693,7 @@ struct Runtime::Impl {
       log("vulkan-skin-bounds",capture.skinMods[i]+"：MOD 骨骼索引至少需要 "+std::to_string(bones>>16)+" 根，实时矩阵只有 "+std::to_string(bones&0xffffu)+" 根，保留原版绘制");
     }
     std::string models;for(const auto& entry:draws)models+=(models.empty()?"；":"，")+entry.first+" "+std::to_string(entry.second);
-    static constexpr const char* reasons[]={"绘制范围或实例不符","INI 规则冲突","未登记兼容的顶点布局","未关联原版蒙皮输出","骨骼超出实时矩阵","资源未就绪","等待姿势","顶点缓冲绑定不兼容","贴图绑定未确认","蒙皮描述符不兼容","实时 INI 无对应绘制资源","蒙皮生产与消费顺序未验证"};
+    static constexpr const char* reasons[]={"绘制范围或实例不符","INI 规则冲突","未登记兼容的顶点布局","未关联原版蒙皮输出","骨骼超出实时矩阵","资源未就绪","等待姿势","顶点缓冲绑定不兼容","贴图绑定未确认","蒙皮描述符不兼容","实时 INI 无对应绘制资源","蒙皮生产与消费顺序未验证","原版 Position / Blend 身份未验证"};
     static_assert(std::size(reasons)==unsigned(vkcap::SkinMiss::Total));
     for(size_t i=0;i<std::size(reasons);i++){
      const auto n=capture.skinMisses[i].load(std::memory_order_relaxed);if(n)models+="；"+std::string(reasons[i])+" "+std::to_string(n);
@@ -1091,7 +1102,7 @@ struct Runtime::Impl {
  void vulkanTextureStatus(std::vector<std::string>& active,uint64_t now){
   auto& gpu=vkcap::tracker();
   if(!gpu.renderTextures)return;
-  for(const auto& [event,message]:gpu.takeTextureEvents()){log(event,message);}
+  if(!externalVulkan){for(const auto& [event,message]:gpu.takeTextureEvents()){log(event,message);}}
   if(!gpu.routesReady.load(std::memory_order_acquire))return;
   std::shared_lock<std::shared_mutex> lock(gpu.registryMutex);syncVulkanStatus(gpu);
   const auto enabled=std::atomic_load(&gpu.activeRenderMods);
@@ -1394,8 +1405,12 @@ struct Runtime::Impl {
   auto& capture=vkcap::tracker();
   if(ch.entity&&capture.allSkins&&capture.enabled&&capture.routesReady.load(std::memory_order_acquire)){
    for(const auto& m:models){
-    if(m.id!=ch.config||!capture.hasSkin(m.name)||std::find(ctl.selected.begin(),ctl.selected.end(),m.name)==ctl.selected.end())continue;
-    if(modelSwitchOn(m)&&outfitMatchesWorld(m)){
+    if(std::find(ctl.selected.begin(),ctl.selected.end(),m.name)==ctl.selected.end()||!capture.hasSkin(m.name))continue;
+    bool targetsWorld=m.id==ch.config&&outfitMatchesWorld(m);
+    if(!targetsWorld)for(const auto& [id,outfit]:m.lodTargets){
+     if(id==ch.config&&(outfit.empty()||outfit==worldOutfit())){targetsWorld=true;break;}
+    }
+    if(targetsWorld&&modelSwitchOn(m)){
      mine=true;
      break;
     }
