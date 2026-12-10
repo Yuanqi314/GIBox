@@ -30,6 +30,7 @@ final class OfflineSkeletons {
     private long[] meshAt = new long[1024]; private int[] meshLength = new int[1024]; private int meshCount;
     private final Map<String, List<String>> byName = new HashMap<>();      // character internal name -> lower-case Avatar_<body>_<weapon>_<name> owners
     private Set<Integer> characters;
+    private final Map<String,String> kinds = new HashMap<>();
     private final Map<String, List<Object[]>> prefabs = new HashMap<>();   // lower-case owner -> [renderer, mesh index]
     private final Map<String, String> owners = new HashMap<>();            // lower-case owner -> as written
 
@@ -89,6 +90,7 @@ final class OfflineSkeletons {
                 }
                 String key = owner.toLowerCase(Locale.ROOT);
                 prefabs.put(key, rs); owners.put(key, owner);
+                if(p.get("kind") instanceof String)kinds.put(key,(String)p.get("kind"));
                 String[] parts = key.split("_");
                 if (parts.length == 4 && parts[0].equals("avatar")) byName.computeIfAbsent(parts[3], k -> new ArrayList<>()).add(key);
             }
@@ -104,6 +106,8 @@ final class OfflineSkeletons {
         if (line.endsWith(",")) line = line.substring(0, line.length() - 1);
         return Json.obj(Json.parse(line), "mesh");
     }
+
+    String kind(String owner) { return kinds.getOrDefault(owner.toLowerCase(Locale.ROOT), ""); }
 
     boolean has(String owner) { return owner != null && prefabs.containsKey(owner.toLowerCase(Locale.ROOT)); }
 

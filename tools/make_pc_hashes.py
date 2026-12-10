@@ -68,6 +68,10 @@ def main():
             idx = [int(x) for x in e.get("object_indexes", [])]
             tex = [[[t[0], t[2].lower()] for t in sub if HEX8.match(t[2].lower())] for sub in e.get("texture_hashes", [])]
             c = {"name": e.get("component_name", ""), "ib": ib if HEX8.match(ib) else ""}
+            for field in ("position_vb", "blend_vb", "draw_vb", "texcoord_vb"):
+                value = e.get(field, "").lower()
+                if HEX8.fullmatch(value) and value != "00000000":
+                    c[field] = value
             if c["ib"]:
                 c["indexes"] = idx
             if e.get("object_index_counts"):

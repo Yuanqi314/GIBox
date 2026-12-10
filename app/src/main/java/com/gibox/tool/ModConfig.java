@@ -94,6 +94,43 @@ final class ModConfig {
     }
     static File mainIni(File dir) { return choose(inis(dir)); }
     static File find(File dir) { return choose(allInis(dir)); }
+    static List<File> activeInis(File root) {
+        List<File> files=allInis(root);
+        String choice=ModLibrary.overrides(root).get("ini");
+        files.sort(Comparator.comparing(f->relative(root,f),String.CASE_INSENSITIVE_ORDER));
+        if(choice==null||choice.isEmpty())return files;
+        File selected=scheme(root,choice);
+        if(selected==null)return files;
+        files.removeIf(f->geometry(f)&&!relative(root,f).equals(choice));
+        if(!files.contains(selected))files.add(selected);
+        return files;
+    }
+    static boolean standaloneTextures(File ini) {
+        boolean textureOverride=false;
+        for(String raw:source(ini).split("\\R")){
+            String line=ModelConverter.clean(raw).toLowerCase(Locale.ROOT);
+            if(line.startsWith("["))textureOverride=line.startsWith("[textureoverride");
+            else if(textureOverride&&line.matches("(?:(?:pre|post)\\s+)?this\\s*=.*"))return true;
+        }
+        return false;
+    }
+    static boolean libraryOnly(File root) {
+        List<File> files=allInis(root);
+        if(files.isEmpty())return false;
+        boolean exported=false;
+        for(File file:files){
+            String body=source(file);
+            if(OVERRIDE.matcher(body).find()||Pattern.compile("(?im)^\\s*\\[(?:present|key[^\\]]*)\\]").matcher(body).find())return false;
+            exported|=Pattern.compile("(?im)^\\s*namespace\\s*=").matcher(body).find()&&
+                Pattern.compile("(?im)^\\s*\\[(?:commandlist|customshader|builtincustomshader|resource)").matcher(body).find();
+        }
+        return exported;
+    }
+    static boolean executable(File ini) {
+        String body=source(ini);
+        return OVERRIDE.matcher(body).find()||Pattern.compile(
+            "(?im)^\\s*\\[(?:present|customshader[^\\]]*|builtincustomshader[^\\]]*)\\]").matcher(body).find();
+    }
     static List<File> allInis(File dir) {
         if (!dir.isDirectory()) throw new IllegalArgumentException("不是文件夹：" + dir);
         List<File> files = new ArrayList<>(), level = new ArrayList<>(Collections.singletonList(dir));

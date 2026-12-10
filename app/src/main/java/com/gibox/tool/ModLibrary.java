@@ -104,7 +104,10 @@ public final class ModLibrary {
     /** Alternative model INIs of a package, as paths relative to the mod folder; one entry or none: nothing to choose. */
     static List<String> schemes(File mod) { List<String> out = new ArrayList<>(); for (File f : ModConfig.schemeInis(mod)) out.add(ModConfig.relative(mod, f)); return out; }
     /** A package is usable when it has one model INI, several to choose from, or a single INI (its own error later). */
-    static void check(File dir) { if(otherImageIni(dir)!=null)return;if (ModConfig.geometryInis(dir).size() <= 1) ModConfig.find(dir); }
+    static void check(File dir) {
+        if(otherImageIni(dir)!=null||GliderMod.ini(dir)!=null)return;
+        Json.check(!ModConfig.allInis(dir).isEmpty(),"找不到 MOD 的 INI 文件");
+    }
 
     /** Content signature: relative path, size and mtime of every file. Stored in model.json "source". */
     public static String signature(File mod) throws Exception {
@@ -151,7 +154,7 @@ public final class ModLibrary {
         Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
             @Override public FileVisitResult visitFile(Path file, BasicFileAttributes info) throws IOException {
                 if (!info.isRegularFile()) throw new IOException("无法确认文件内容：" + file);
-                files.put(file, info);
+                if(!file.equals(root.resolve(ModTargets.FILE)))files.put(file, info);
                 return FileVisitResult.CONTINUE;
             }
         });
@@ -159,7 +162,7 @@ public final class ModLibrary {
     }
     private static void walk(File d, List<File> out, int depth) {
         File[] a = d.listFiles(); if (a == null || depth > 8) return;
-        for (File f : a) { if (f.isDirectory()) walk(f, out, depth + 1); else if (out.size() < 5000 && !f.getName().equals("modelswap.txt") && !f.getName().equals(".gibox.tmp")) out.add(f); }
+        for (File f : a) { if (f.isDirectory()) walk(f, out, depth + 1); else if (out.size() < 5000 && !f.getName().equals("modelswap.txt") && !f.getName().equals(".gibox.tmp") && !f.getName().equals(ModTargets.FILE)) out.add(f); }
     }
     static String modelName(String folder) {
         String n = folder.replaceAll("[/\\\\:*?\"<>|\\p{Cntrl}]", "_").trim(); while (n.startsWith(".")) n = n.substring(1);
