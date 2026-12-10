@@ -389,6 +389,53 @@ run = CommandList\Common\Paint
  CHECK(!released.unsupported&&released.bindings.at("ps-t0").kind==Ref::Null);
 }
 
+static void publicTextOwnership(){
+ auto library=std::make_shared<Engine>();
+ library->load({{"common",R"ini(namespace = common
+[ResourceHelp]
+[ResourceText]
+[ResourceNotification]
+[Constants]
+global $shown = 0
+[Present]
+if ResourceHelp !== null
+ $shown = $shown + 1
+ ResourceText = ref ResourceHelp
+endif
+if time > 1
+ ResourceNotification = null
+endif
+)ini",true}},true);
+ library->start();
+ Engine author;
+ author.linkPublic(library);
+ author.load({{"",R"ini(
+[ResourceGuide]
+type = Buffer
+format = R8_UINT
+filename = Guide.txt
+[Constants]
+Resource\common\Help = ref ResourceGuide
+Resource\common\Notification = ref ResourceGuide
+)ini"}},true);
+ author.start();
+ DrawInfo present;present.live=present.presentGraphics=true;
+ // The reference remains meaningful when the receiving component has no renderer in this frame.
+ library->setFrameTime(2);
+ {
+  DrawUndo undo;
+  CHECK(!library->planPresentPre(present,undo).unsupported);
+  undo.commit();
+ }
+ CHECK_EQ(var(*library,"$\\common\\shown"),1.f);
+ CHECK(library->customResources.at("resource\\common\\text").owner==author.resourceOwner);
+ CHECK(library->customResources.at("resource\\common\\notification").kind==Ref::Null);
+ author.releasePublicReferences();
+ CHECK(!library->customResources.count("resource\\common\\text"));
+ library->frame(3);
+ CHECK_EQ(var(*library,"$\\common\\shown"),1.f);
+}
+
 static void storeBuffers(){
  Engine e;
  e.load({{"",R"ini(
@@ -1153,6 +1200,15 @@ static void physicalInput(){
  input.window(1920,1080);frame(engine,seen,0.06);CHECK(!engine.host.count("cursor_x"));
  input.captureIfCurrent(layout,{{0.f,0.f,1.f,1.f}});
  CHECK(!input.motion(604,444,580,420,false,false));
+ input.position(layout);input.captureIfCurrent(layout,{},{{{0.5f,0.5f,0.7f,0.8f},77,2}});
+ CHECK(!input.motion(384,294,360,270,false,false,true));
+ CHECK(input.motion(1200,650,1200,650,false,false,true));
+ input.key(1,true);input.key(1,false);
+ const auto action=input.takeAction();CHECK(action&&action->target==77&&action->action==2);
+ frame(engine,seen,0.07);CHECK_EQ(var(engine,"$drag"),0.f);
+ input.window(1920,1080,420,{80,24,24,0});
+ input.captureIfCurrent(layout,{},{{{0.5f,0.5f,0.7f,0.8f},77,2}});
+ CHECK(!input.motion(1200,650,1200,650,false,false,true));
  Buttons buttons;buttons.set(121);
  engine.physicalInput(buttons,10);engine.frame(10);CHECK_EQ(var(engine,"$saved"),0.f);
  engine.physicalInput(buttons,10.2);engine.frame(10.2);CHECK_EQ(var(engine,"$saved"),1.f);
@@ -1683,6 +1739,7 @@ int main(){
  indirectCommands();
  sampledDescriptionRules();
  explicitPointerRegions();
+ publicTextOwnership();
  expressions();namespaces();conditions();prePost();customShaders();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "

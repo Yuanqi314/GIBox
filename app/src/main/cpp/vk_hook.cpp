@@ -769,6 +769,7 @@ struct PublicIni {
  std::array<uint32_t,2> observerStages{};
  std::set<std::string> observedSections;
  std::set<std::string> observationScopes,namespaces;
+ bool bundledGuide=false;
  mutable std::shared_ptr<migoto::Engine> prepared;
 };
 struct TextureProgram {
@@ -1432,9 +1433,19 @@ struct TintDevice {
  uint64_t cachedPinsRevision=0;
  mutable uint64_t measuredGeometryRevision=0,geometryBytes=0;
  std::map<IniGeometryAsset,SkinBuffer> iniBuffers;
- using TextLayoutKey=std::tuple<IniGeometryAsset,IniGeometryAsset,std::shared_ptr<const ms::Texture>,float,float,float>;
- struct TextLayout {TextLayoutKey key;IniGeometryAsset geometry;uint64_t used;};
+ using TextLayoutKey=std::tuple<IniGeometryAsset,IniGeometryAsset,std::shared_ptr<const ms::Texture>,
+                                ms::gimiText::Viewport,ms::gimiText::Mode,unsigned>;
+ struct TextLayout {
+  TextLayoutKey key;
+  IniGeometryAsset geometry;
+  uint64_t used;
+  std::vector<ms::gimiText::Button> buttons{};
+  unsigned pages=1;
+ };
  std::vector<TextLayout> textLayouts;
+ struct TextPager {migoto::Ref text;uint64_t seen;unsigned page=0,pages=1;bool closed=false;};
+ std::map<uint64_t,TextPager> textPagers;
+ uint64_t nextTextPager=0;
  std::vector<std::shared_ptr<CompositionUniform>> compositionUniforms;
  bool compositionRequested=false;
  std::set<IniGeometryAsset> pendingTexelViews;
@@ -4037,6 +4048,7 @@ void resourceOnDestroySwapchainKHR(VkDevice d,VkSwapchainKHR swapchain,const VkA
  tintObserve([&](auto& s){
   auto& dev=s.devices[d];auto& catalog=dev.targets;
   if(const auto pending=dev.presentImages.find(swapchain);pending!=dev.presentImages.end()){
+   ms::uiInput().clearCapture();
    for(auto& entry:pending->second){releasePresentImage(d,dev,entry.second);}
    dev.presentImages.erase(pending);
   }
@@ -5229,11 +5241,25 @@ void savePublicLogic(TintDevice& device){
  }
  device.publicLogic->persistDirty=false;
 }
+void startPublicLogic(migoto::Engine& engine,const PublicIni& program,std::map<std::string,float> saved){
+ // The Windows first-run acknowledgement is already complete on Android. The
+ // upstream guide commands and their manual keys still run normally.
+ constexpr const char* firstRun="$\\gimiv8\\first_run";
+ bool saveAcknowledgement=false;
+ if(program.bundledGuide&&engine.globals.count(firstRun)){
+  const auto previous=saved.find(firstRun);
+  saveAcknowledgement=previous==saved.end()||previous->second!=0;
+  saved[firstRun]=0;
+ }
+ engine.start(saved);
+ engine.persistDirty|=saveAcknowledgement;
+}
 std::shared_ptr<migoto::Engine> publicLogic(TintDevice& device,const std::shared_ptr<const PublicIni>& program){
  if(!program)return {};
  if(program!=device.publicIni){
   savePublicLogic(device);
   device.textLayouts.clear();
+  device.textPagers.clear();
   auto replacement=std::atomic_exchange(&program->prepared,std::shared_ptr<migoto::Engine>{});
   if(!replacement){
    replacement=std::make_shared<migoto::Engine>();
@@ -5241,7 +5267,7 @@ std::shared_ptr<migoto::Engine> publicLogic(TintDevice& device,const std::shared
   }
   replacement->cpuBuffers=program->cpuBuffers;
   const auto saved=T().savedLogic(program->persistFile,"");
-  replacement->start(saved.value_or(std::map<std::string,float>{}));
+  startPublicLogic(*replacement,*program,saved.value_or(std::map<std::string,float>{}));
   device.publicIni=program;device.publicLogic=std::move(replacement);device.publicDiagnostics=0;
   device.observationWarnings.clear();
  for(const auto* scope:{"global\\tracking","global\\region","global\\healthbar"}){
@@ -5922,6 +5948,7 @@ struct PresentFrame {
  bool planRejected=false;
  VkStructureType rejectedExtension=VK_STRUCTURE_TYPE_MAX_ENUM;
  std::vector<ms::UiRect> inputRegions;
+ std::vector<ms::UiAction> textControls;
  ms::UiInput::Layout inputLayout;
  ::VkResult error=VK_SUCCESS;
  bool ran(const migoto::Engine& engine)const{
@@ -6003,7 +6030,7 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
  const auto result=logicQueuePresent.load()(queue,pre.signal?&replaced:info);
  const bool menuDrawn=!pre.inputRegions.empty();
  if(result==VK_SUCCESS||result==VK_SUBOPTIMAL_KHR){
-  ms::uiInput().captureIfCurrent(pre.inputLayout,std::move(pre.inputRegions));
+  ms::uiInput().captureIfCurrent(pre.inputLayout,std::move(pre.inputRegions),std::move(pre.textControls));
  }else{
   ms::uiInput().clearCapture();
   if(pre.submitted&&result!=VK_ERROR_DEVICE_LOST){
@@ -8761,6 +8788,7 @@ struct PresentBatch {
  AttachmentOperations attachments;
  std::vector<TextureExecution::Pass> draws;
  std::vector<ms::UiRect> inputRegions;
+ std::vector<ms::UiAction> textControls;
  std::optional<TextureExecution::ComputeRestore> compute;
  TintCmd pins;
 };
@@ -8769,47 +8797,102 @@ struct PresentAssets {
  std::function<customShader::ShaderPtr(const std::string&)> shader{};
  std::function<std::optional<unsigned>(const std::string&)> image{};
 };
-std::optional<IniGeometryAsset> presentText(TintDevice& dev,const ShaderResourceAssets& assets,
-                                            const PresentAssets& source,const migoto::IssuedDraw& call,std::string& reason){
+using PresentBufferLookup=std::function<IniGeometryAsset(const migoto::Ref&)>;
+struct PresentTextSurface {
+ ms::gimiText::Viewport viewport;
+ migoto::Ref legacyHelp{},legacyNotification{};
+ bool bundledGuide=false;
+};
+struct PresentText {
+ IniGeometryAsset geometry;
+ std::vector<ms::UiAction> controls;
+};
+constexpr std::string_view legacyHelp="resource\\shaderfixes\\help.ini\\help";
+constexpr std::string_view legacyNotification="resource\\shaderfixes\\help.ini\\notification";
+const char* bundledGuideVariable(const migoto::Ref& ref){
+ if(ref.owner)return nullptr;
+ if(ref.resource=="resource\\gimiv8\\userguide")return "$show_user_guide";
+ if(ref.resource=="resource\\gimiv8\\huntingmodeguide")return "$show_hunting_mode_guide";
+ return nullptr;
+}
+void applyTextAction(TintDevice& dev,migoto::Engine* shared,bool bundledGuide,const ms::UiAction& event){
+ const auto found=dev.textPagers.find(event.target);
+ if(found==dev.textPagers.end())return;
+ auto& pager=found->second;
+ switch(static_cast<ms::gimiText::Control>(event.action)){
+  case ms::gimiText::Control::Previous:if(pager.page){--pager.page;}break;
+  case ms::gimiText::Control::Next:if(pager.page<pager.pages-1){++pager.page;}break;
+  case ms::gimiText::Control::Close:
+   pager.closed=true;
+   if(shared&&bundledGuide){
+    if(const auto* name=bundledGuideVariable(pager.text)){
+     if(auto* var=shared->privateGlobal(name,"gimiv8")){var->value=0.f;}
+    }
+   }
+   break;
+ }
+}
+std::optional<PresentText> presentText(TintDevice& dev,const PresentAssets& source,const migoto::IssuedDraw& call,
+                                      const PresentBufferLookup& lookup,const PresentTextSurface& surface,std::string& reason){
  const auto resource=[&](const char* slot)->std::string{
   const auto it=call.bindings.find(slot);
   return it!=call.bindings.end()&&it->second.kind==migoto::Ref::Mod?it->second.resource:std::string{};
  };
  const auto textName=resource("gs-t113");
- if(textName.empty())return IniGeometryAsset{};
- const auto text=assets.buffers.find(textName),params=assets.buffers.find(resource("gs-t114"));
+ if(textName.empty())return PresentText{};
+ const auto& textRef=call.bindings.at("gs-t113");
+ const auto read=[&](const char* slot)->IniGeometryAsset{
+  const auto it=call.bindings.find(slot);
+  return it==call.bindings.end()?nullptr:lookup(it->second);
+ };
+ const auto text=read("gs-t113"),params=read("gs-t114");
  const auto fontId=source.image?source.image(resource("ps-t100")):std::nullopt;
- if(text==assets.buffers.end()){reason="GIMIv8 文字 Buffer 不可读取";return {};}
- if(params==assets.buffers.end()){reason="GIMIv8 TextParams Buffer 不可读取";return {};}
+ if(!text){reason="GIMIv8 文字 Buffer 不可读取："+textName;return {};}
+ if(!params){reason="GIMIv8 TextParams Buffer 不可读取："+resource("gs-t114");return {};}
  if(!fontId||*fontId>=dev.upload.assets.size()){reason="GIMIv8 字体尚未登记";return {};}
  const auto font=dev.upload.assets[*fontId].decodedPublic;
  if(!font){reason="GIMIv8 字体缺少 CPU 度量";return {};}
- const auto param=[&](char lane,float otherwise){
-  const auto it=call.shaderParams.find({0,lane});
-  return it==call.shaderParams.end()?otherwise:it->second;
- };
- const auto w=param('x',0),h=param('y',0),dpi=param('w',96);
- if(!std::isfinite(w)||!std::isfinite(h)||!std::isfinite(dpi)){reason="GIMIv8 窗口参数无效";return {};}
+ using Mode=ms::gimiText::Mode;
+ const auto mode=textRef==surface.legacyNotification||(!textRef.owner&&textName=="resource\\gimiv8\\versionnotification")?
+  Mode::Notification:textRef==surface.legacyHelp||(surface.bundledGuide&&bundledGuideVariable(textRef))?Mode::Guide:Mode::Automatic;
+ auto pager=std::find_if(dev.textPagers.begin(),dev.textPagers.end(),[&](const auto& item){return item.second.text==textRef;});
+ if(pager!=dev.textPagers.end()){pager->second.seen=dev.renderFrame;if(pager->second.closed)return PresentText{};}
+ const auto page=pager==dev.textPagers.end()?0: pager->second.page;
  auto& cache=dev.textLayouts;
- const TintDevice::TextLayoutKey key{text->second,params->second,font,w,h,dpi};
+ const TintDevice::TextLayoutKey key{text,params,font,surface.viewport,mode,page};
  const auto found=std::find_if(cache.begin(),cache.end(),[&](const auto& row){return row.key==key;});
  if(found!=cache.end()){
   found->used=dev.renderFrame;
   std::rotate(found,std::next(found),cache.end());
-  return cache.back().geometry;
  }
- std::vector<ms::gimiText::Quad> quads;
- if(!ms::gimiText::layout(text->second->bytes,params->second->bytes,font->pixels,font->w,font->h,w,h,dpi,quads)){
-  reason="GIMIv8 文字排版参数或字体度量无效";return {};
+ else{
+  ms::gimiText::Page layout;
+  if(!ms::gimiText::layout(text->bytes,params->bytes,font->pixels,font->w,font->h,surface.viewport,mode,page,layout)){
+   reason="GIMIv8 文字排版参数或字体度量无效";return {};
+  }
+  if(layout.quads.empty())return PresentText{};
+  auto geometry=std::make_shared<IniGeometry>();
+  geometry->stride=sizeof(ms::gimiText::Quad);
+  geometry->bytes.resize(layout.quads.size()*geometry->stride);
+  std::memcpy(geometry->bytes.data(),layout.quads.data(),geometry->bytes.size());
+  if(cache.size()>=8){cache.erase(cache.begin());}
+  cache.push_back({key,geometry,dev.renderFrame,std::move(layout.buttons),layout.count});
  }
- if(quads.empty())return IniGeometryAsset{};
- auto geometry=std::make_shared<IniGeometry>();
- geometry->stride=sizeof(ms::gimiText::Quad);
- geometry->bytes.resize(quads.size()*geometry->stride);
- std::memcpy(geometry->bytes.data(),quads.data(),geometry->bytes.size());
- if(cache.size()>=8){cache.erase(cache.begin());}
- cache.push_back({key,geometry,dev.renderFrame});
- return geometry;
+ const auto& entry=cache.back();
+ PresentText result{entry.geometry,{}};
+ if(!entry.buttons.empty()){
+  if(pager==dev.textPagers.end()){
+   pager=dev.textPagers.emplace(++dev.nextTextPager,TintDevice::TextPager{textRef,dev.renderFrame}).first;
+  }
+  pager->second.pages=entry.pages;
+  pager->second.page=std::min(page,entry.pages-1);
+  for(const auto& button:entry.buttons){
+   const auto& r=button.rect;
+   result.controls.push_back({{(r[0]+1)*.5f,(1-r[1])*.5f,(r[2]+1)*.5f,(1-r[3])*.5f},
+                              pager->first,unsigned(button.action)});
+  }
+ }
+ return result;
 }
 std::optional<ms::UiRect> presentUiRect(const migoto::IssuedDraw& call,VkExtent2D extent){
  const auto param=[&](int row,char lane){
@@ -8847,7 +8930,7 @@ void recordTexturePasses(VkCommandBuffer command,const std::vector<TextureExecut
                          const std::optional<TextureExecution::ComputeRestore>& native,bool standalone=false);
 std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentImage& target,const PresentAssets& assets,
                                 const migoto::DrawResult& planned,PresentBatch& batch,const customShader::Shader* uiElement,
-                                uint64_t owner,const std::function<IniGeometryAsset(const migoto::Ref&)>& foreignBuffer){
+                                uint64_t owner,const PresentBufferLookup& lookup,const PresentTextSurface& textSurface){
  if(!gpuCmdDraw.load()||!tintCmdBindPipeline.load()||!assets.shader)return "Present 缺少独立图形绘制接口";
  const auto& state=target.state;
  batch.pins.pool=state.pool;
@@ -8858,18 +8941,31 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
  if(!backbuffer||!pass->independent)return "Present 交换链附件已失效";
  const migoto::AttachmentRef output{gpuHandle(backbuffer->view),backbuffer->viewGeneration};
  for(const auto& original:planned.draws){
+  bool cpuText=false;
+  for(auto it=original.shaderStack.rbegin();it!=original.shaderStack.rend();++it){
+   const auto shader=assets.shader(*it);
+   if(shader&&shader->vertex){cpuText=shader->cpuText;break;}
+   if(shader&&(shader->disabledStages&VK_SHADER_STAGE_VERTEX_BIT))break;
+  }
+  const auto omitText=[&](const std::string& reason={}){
+   if(!reason.empty()&&dev.presentWarnings.size()<32&&dev.presentWarnings.insert(reason).second){
+    T().noteTextureEvent("vulkan-present-text",reason);
+   }
+   // Preserve Clear/Copy ordinals in a mixed Present command list.
+   batch.draws.emplace_back(TextureExecution::Graphics{});
+  };
   std::optional<migoto::IssuedDraw> adjusted;
   std::optional<ShaderResourceAssets> scoped;
   for(const auto& [slot,ref]:original.bindings){
    if(!ref.owner||ref.owner==owner||ref.kind!=migoto::Ref::Mod)continue;
-   const auto buffer=foreignBuffer(ref);
-   if(!buffer)return original.where+"：公共 Buffer 的持有 MOD 或资源已失效";
+   if(cpuText)continue;
+   const auto buffer=lookup(ref);
    if(!adjusted){
     adjusted=original;
     scoped=assets.resources?*assets.resources:ShaderResourceAssets{};
    }
    const auto name="#public:"+std::to_string(ref.owner)+":"+ref.resource;
-   scoped->buffers.insert_or_assign(name,buffer);
+   if(buffer){scoped->buffers.insert_or_assign(name,buffer);}
    adjusted->bindings.at(slot).resource=name;
   }
   const auto& call=adjusted?*adjusted:original;
@@ -8914,18 +9010,19 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
   }
   std::string reason;
   IniGeometryAsset textGeometry;
+  std::vector<ms::UiAction> controls;
   ShaderResourceAssets textAssets;
   if(text){
    if(indirect)return where+"公共文字排版需要自己的实例参数";
-   if(!resources)return where+"GIMIv8 文字资源未登记";
-   const auto geometry=presentText(dev,*resources,assets,call,reason);
-   if(!geometry)return where+reason;
-   textGeometry=*geometry;
-   if(!textGeometry)continue;
+   auto geometry=presentText(dev,assets,call,lookup,textSurface,reason);
+   if(!geometry){omitText(reason);continue;}
+   textGeometry=geometry->geometry;
+   controls=std::move(geometry->controls);
+   if(!textGeometry){omitText();continue;}
    if(!dev.iniBuffers.count(textGeometry)){
     auto& pending=dev.warmIniBuffers;
     if(std::find(pending.begin(),pending.end(),textGeometry)==pending.end()){pending.push_back(textGeometry);}
-    return where+"GIMIv8 文字缓冲正在准备";
+    omitText();continue;
    }
    args->count=6;args->instances=uint32_t(textGeometry->bytes.size()/textGeometry->stride);args->first=args->firstInstance=0;
    textAssets.buffers.emplace("#glyphs",textGeometry);
@@ -8934,7 +9031,7 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
   ShaderPipelines::Cached* shader=nullptr;
   TextureDraw bindings;
   bindings.pipeline=queueGraphicsPipeline(dev,{},{},std::move(stack),reason,shader,pass->independent);
-  if(!bindings.pipeline)return where+reason;
+  if(!bindings.pipeline){if(text){omitText();continue;}return where+reason;}
   if(!shader->variant.extra.empty()){
    if(!resources||!tintCmdBindDescriptorSets.load())return where+"Present 缺少 Shader 资源或绑定接口";
    auto remaining=call.bindings;
@@ -8942,6 +9039,7 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
    std::set<std::string> consumed;
    const auto image=[&](const std::string& name){return assets.image?assets.image(name):std::optional<unsigned>{};};
    if(!bindGraphicsResources(device,dev,batch.pins,*resources,image,*shader,remaining,bindings,call,consumed,reason)){
+    if(text){omitText();continue;}
     return where+reason;
    }
   }
@@ -8952,6 +9050,7 @@ std::string planPresentGraphics(VkDevice device,TintDevice& dev,const PresentIma
   if(uiElement&&vertex&&fragment&&vertex==uiElement->vertex&&fragment==uiElement->fragment&&args->first==0&&args->count==4){
    if(const auto region=presentUiRect(call,state.targets.area.extent)){batch.inputRegions.push_back(*region);}
   }
+  batch.textControls.insert(batch.textControls.end(),controls.begin(),controls.end());
   batch.draws.emplace_back(TextureExecution::Graphics{
    {false,args->count,args->instances,args->first,args->firstInstance,0},std::move(bindings),std::move(params),indirect});
  }
@@ -9029,6 +9128,24 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
   const auto active=std::atomic_load(&T().activeSkins);
   const auto sharedProgram=presentPublicProgram(*render,*active);
   const auto shared=publicLogic(dev,sharedProgram);
+  if(const auto action=ms::uiInput().takeAction()){
+   applyTextAction(dev,shared.get(),sharedProgram&&sharedProgram->bundledGuide,*action);
+  }
+  for(auto it=dev.textPagers.begin();it!=dev.textPagers.end();){
+   if(dev.renderFrame-it->second.seen>1){it=dev.textPagers.erase(it);}
+   else{++it;}
+  }
+  PresentTextSurface textSurface{{swap->second.size.width,swap->second.size.height,
+                                  pointer.width,pointer.height,pointer.dpi,pointer.insets}};
+  if(shared){
+   const auto resource=[&](std::string_view name){
+    const auto it=shared->customResources.find(std::string(name));
+    return it==shared->customResources.end()?migoto::Ref{}:it->second;
+   };
+   textSurface.legacyHelp=resource(legacyHelp);
+   textSurface.legacyNotification=resource(legacyNotification);
+   textSurface.bundledGuide=sharedProgram->bundledGuide;
+  }
   const customShader::Shader* uiElement=nullptr;
   if(sharedProgram){
    const auto found=sharedProgram->modelStates.find("customshader\\nurathings\\public\\draw\\draw");
@@ -9080,12 +9197,26 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
    pointer.apply(engine,swap->second.size.width,swap->second.size.height);
    frame.handled.push_back(&engine);
    if(!engine.hasPresentPre())return;
+   const PresentBufferLookup lookup=[&](const migoto::Ref& ref)->IniGeometryAsset{
+    if(ref.kind!=migoto::Ref::Mod)return {};
+    if(ref.owner&&ref.owner!=engine.resourceOwner)return foreignBuffer(ref);
+    if(assets.resources){
+     const auto it=assets.resources->buffers.find(ref.resource);
+     if(it!=assets.resources->buffers.end())return it->second;
+    }
+    if(!ref.owner&&sharedProgram&&shared&&
+       &engine.resourceBindings(ref.resource)==&shared->customResources){
+     const auto it=sharedProgram->graphicsAssets.buffers.find(ref.resource);
+     if(it!=sharedProgram->graphicsAssets.buffers.end())return it->second;
+    }
+    return {};
+   };
    migoto::DrawInfo input;
    input.live=true;input.presentGraphics=true;input.shaderParams=true;
    input.foreignBuffer=[&](const auto& ref){return bool(foreignBuffer(ref));};
    if(assets.resources&&assets.image){
-    input.hasModAsset=[&assets](const auto& ref){
-     return assets.resources->buffers.count(ref.resource)||assets.image(ref.resource).has_value();
+    input.hasModAsset=[&](const auto& ref){
+     return bool(lookup(ref))||((!ref.owner||ref.owner==engine.resourceOwner)&&assets.image(ref.resource).has_value());
     };
    }
    input.attachmentClears=true;
@@ -9165,16 +9296,21 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
      const bool usesPublicPointer=engine.publicScope&&pending.publicPointer;
      const bool pointerMenu=uiElement&&(planned.pointerRead||usesPublicPointer)&&engine.usesPointerButtons();
      if(auto error=planPresentGraphics(device,dev,*image,assets,planned,batch,pointerMenu?uiElement:nullptr,
-                                       engine.resourceOwner,foreignBuffer);!error.empty()){
+                                       engine.resourceOwner,lookup,textSurface);!error.empty()){
       reject(std::move(error));return;
      }
      if(engine.usesPointerButtons()&&std::any_of(batch.draws.begin(),batch.draws.end(),[](const auto& pass){
-      return std::holds_alternative<TextureExecution::Graphics>(pass);
+      const auto* graphics=std::get_if<TextureExecution::Graphics>(&pass);
+      return graphics&&(graphics->draw.hasWork()||graphics->indirect);
      }))for(const auto& declared:planned.pointerRegions){
       if(const auto area=explicitUiRect(declared)){batch.inputRegions.push_back(*area);}
      }
     }
-    pending.batches.push_back(std::move(batch));
+    const bool work=std::any_of(batch.draws.begin(),batch.draws.end(),[](const auto& pass){
+     const auto* graphics=std::get_if<TextureExecution::Graphics>(&pass);
+     return !graphics||graphics->draw.hasWork()||graphics->indirect;
+    });
+    if(work||!batch.attachments.empty())pending.batches.push_back(std::move(batch));
    }
    if(shared.get()==&engine){pending.publicPointer=planned.pointerRead;}
    pending.undos.push_back(std::move(undo));
@@ -9246,6 +9382,7 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
    frame.result=PresentResult::Drawn;
    for(const auto& batch:pending.batches){
     frame.inputRegions.insert(frame.inputRegions.end(),batch.inputRegions.begin(),batch.inputRegions.end());
+    frame.textControls.insert(frame.textControls.end(),batch.textControls.begin(),batch.textControls.end());
    }
   }
   for(auto& undo:pending.undos){undo->commit();}
@@ -12203,7 +12340,7 @@ void readModelBuffers(ShaderResourceAssets& assets,const std::map<std::string,mi
   };
   try{
    const auto type=value("type");
-   ms::require((type=="buffer"||type=="structuredbuffer")&&!value("filename").empty()&&value("data").empty(),"不是只读文件 Buffer");
+   ms::require((type.empty()||type=="buffer"||type=="structuredbuffer")&&!value("filename").empty()&&value("data").empty(),"不是只读文件 Buffer");
    const auto size=texdiag::num(row,"bytes",0);
    const auto file="buffers/"+std::to_string(i)+".bin";
    ms::require(size>0&&size<=65536&&texdiag::str(row,"file")==file,"Buffer 文件或大小无效");
@@ -12312,6 +12449,7 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   }
   paths.insert(path);
   program->namespaces.insert(source.ns);
+  if(&pack==&libraries.front()&&source.ns=="gimiv8"){program->bundledGuide=true;}
   included.add(source.ini);program->files.push_back(source.ini);
  }
  if(program->files.empty())return {};

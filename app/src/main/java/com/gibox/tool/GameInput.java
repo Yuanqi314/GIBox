@@ -1,12 +1,14 @@
 package com.gibox.tool;
 
 import android.app.Activity;
+import android.graphics.Insets;
 import android.util.Log;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -53,7 +55,11 @@ final class GameInput implements InvocationHandler {
 
     private void measure() {
         if (NativeBridge.inputReady()) {
-            NativeBridge.inputWindow(decor.getWidth(), decor.getHeight(), decor.getResources().getDisplayMetrics().densityDpi);
+            WindowInsets windowInsets = decor.getRootWindowInsets();
+            Insets safe = windowInsets == null ? Insets.NONE :
+                    windowInsets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+            NativeBridge.inputWindow(decor.getWidth(), decor.getHeight(),
+                    decor.getResources().getDisplayMetrics().densityDpi, safe.left, safe.top, safe.right, safe.bottom);
         }
     }
 

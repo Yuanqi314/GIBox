@@ -82,7 +82,7 @@ public final class NativeBridge {
     public static native void start(String packageName,String privateDir,byte[] synthesisIcon);
     static boolean inputReady() { return loaded; }
     static native void inputKey(int code, boolean down);
-    static native void inputWindow(int width, int height, int dpi);
+    static native void inputWindow(int width, int height, int dpi, int left, int top, int right, int bottom);
     static native boolean inputMotion(float screenX, float screenY, float windowX, float windowY,
                                       boolean mouse, boolean visible, boolean requireHit);
     static native void inputReset();

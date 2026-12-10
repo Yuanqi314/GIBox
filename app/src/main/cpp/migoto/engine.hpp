@@ -1324,7 +1324,8 @@ inline Ref resolveResource(RunState& s,const std::string& source){
 }
 inline bool emptyResource(const Engine& engine,const Ref& ref){
  if(ref.kind==Ref::Null)return true;
- const auto* definition=ref.kind==Ref::Mod?engine.resourceDefinition(ref.resource):nullptr;
+ const auto* definition=ref.kind==Ref::Mod&&(!ref.owner||ref.owner==engine.resourceOwner)?
+                        engine.resourceDefinition(ref.resource):nullptr;
  return definition&&definition->values.empty();
 }
 inline std::optional<uint32_t> RunState::bufferWord(const Ref& ref,uint64_t offset)const{
@@ -1498,7 +1499,10 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 颜色或深度附件未跟踪");
    return;
   }
-  if(!resourceVisible(s,r,where))return;
+  // A symbolic ref can travel through public slots before any GPU operation needs its asset.
+  const bool symbolic=r.kind==Ref::Mod&&!r.buffer&&has(CopyReference)&&
+                      (dstResource||(s.draw&&s.draw->presentGraphics));
+  if(!symbolic&&!resourceVisible(s,r,where))return;
   if(has(CopyUnlessNull)){
    if(r.kind==Ref::None||r.kind==Ref::Null)return;
    // A bare INI section may be backed by an asset in the converted package.
@@ -1619,7 +1623,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   if(dstResource){
    auto& refs=s.e.resourceBindings(to);
    if(&refs!=&s.e.customResources&&
-      (r.kind==Ref::Game||(r.kind==Ref::Mod&&s.e.resources.count(r.resource)))){
+      !r.owner&&(r.kind==Ref::Game||(r.kind==Ref::Mod&&s.e.resources.count(r.resource)))){
     r.owner=s.e.resourceOwner;
    }
    if(s.undo){s.undo->remember(refs,to);}
@@ -1783,7 +1787,7 @@ inline float RunState::slotFilter(const std::string& slot){
   if(draw&&draw->live&&result){resourceUnsupported(*this,slot,"当前 Vulkan 资源绑定未知");}
   return -0.0f;
  }
- if((named||ref.kind==Ref::Attachment||ref.buffer)&&!resourceVisible(*this,ref,slot))return -0.0f;
+ if((ref.kind==Ref::Attachment||ref.buffer||(named&&ref.kind!=Ref::Mod))&&!resourceVisible(*this,ref,slot))return -0.0f;
  if(ref.kind==Ref::Attachment||ref.kind==Ref::Buffer)return 0;
  if(ref.kind==Ref::Mod){
   if(!named){e.limitation(slot,"对存放 MOD 资源的槽位使用贴图过滤：该资源没有可追踪的 hash，按 0 读取（不匹配）");}

@@ -2,6 +2,7 @@
 #pragma once
 #include "migoto/engine.hpp"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <deque>
@@ -17,6 +18,7 @@ struct UiPointer {
  float screenX=0,screenY=0,x=0,y=0;
  bool valid=false,mouse=false,visible=false;
  unsigned dpi=96;
+ std::array<unsigned,4> insets{};
 
  void apply(migoto::Engine& engine,unsigned renderWidth,unsigned renderHeight)const{
   auto& host=engine.host;
@@ -41,6 +43,11 @@ struct UiRect {
  float left,top,right,bottom;
  bool contains(float x,float y)const{return x>=left&&x<right&&y>=top&&y<bottom;}
 };
+struct UiAction {
+ UiRect rect;
+ uint64_t target;
+ unsigned action;
+};
 
 class UiInput {
  struct Edge {uint64_t number;double time;migoto::Buttons buttons;bool reset=false;};
@@ -49,6 +56,9 @@ class UiInput {
  migoto::Buttons buttons;
  UiPointer pointer;
  std::vector<UiRect> regions;
+ std::vector<UiAction> actions;
+ std::optional<UiAction> pendingAction;
+ bool ownsButton=false;
  uint64_t sequence=0;
  uint64_t focus=0;
  uint64_t viewport=0;
@@ -72,31 +82,47 @@ public:
    engine.physicalInput(held,time);
   }
  };
- void captureIfCurrent(Layout layout,std::vector<UiRect> drawn){
+ void captureIfCurrent(Layout layout,std::vector<UiRect> drawn,std::vector<UiAction> controls={}){
   std::lock_guard<std::mutex> lock(mutex);
-  if(layout.focus==focus&&layout.viewport==viewport){regions=std::move(drawn);}
+  if(layout.focus==focus&&layout.viewport==viewport){regions=std::move(drawn);actions=std::move(controls);}
  }
  void clearCapture(){
   std::lock_guard<std::mutex> lock(mutex);
   regions.clear();
+  actions.clear();pendingAction.reset();
  }
  void key(unsigned code,bool pressed){
   if(!code||code>=buttons.size())return;
   std::lock_guard<std::mutex> lock(mutex);
+  if(code==1&&ownsButton){
+   if(!pressed){ownsButton=false;}
+   return;
+  }
+  if(code==1&&pressed&&pointer.valid&&pointer.width&&pointer.height){
+   const auto hit=std::find_if(actions.rbegin(),actions.rend(),[&](const auto& item){
+    return item.rect.contains(pointer.x/float(pointer.width),pointer.y/float(pointer.height));
+   });
+   if(hit!=actions.rend()){pendingAction=*hit;ownsButton=true;return;}
+  }
   if(buttons[code]!=pressed){buttons[code]=pressed;remember();}
  }
- void window(unsigned width,unsigned height,unsigned dpi=96){
+ void window(unsigned width,unsigned height,unsigned dpi=96,std::array<unsigned,4> insets={}){
   std::lock_guard<std::mutex> lock(mutex);
-  if(pointer.width!=width||pointer.height!=height){++viewport;pointer.valid=false;regions.clear();}
+  if(pointer.width!=width||pointer.height!=height||pointer.dpi!=(dpi?dpi:96)||pointer.insets!=insets){
+   ++viewport;pointer.valid=false;regions.clear();actions.clear();pendingAction.reset();
+  }
   pointer.width=width;pointer.height=height;
   pointer.dpi=dpi?dpi:96;
+  pointer.insets=insets;
  }
  bool motion(float sx,float sy,float x,float y,bool mouse,bool visible,bool requireHit=false){
   if(!std::isfinite(sx)||!std::isfinite(sy)||!std::isfinite(x)||!std::isfinite(y))return false;
   std::lock_guard<std::mutex> lock(mutex);
-  const bool hit=pointer.width&&pointer.height&&std::any_of(regions.begin(),regions.end(),[&](const auto& area){
-   return area.contains(x/float(pointer.width),y/float(pointer.height));
-  });
+  const bool hit=pointer.width&&pointer.height&&([&]{
+   const auto X=x/float(pointer.width),Y=y/float(pointer.height);
+   return std::any_of(regions.begin(),regions.end(),[&](const auto& area){return area.contains(X,Y);})||
+          std::any_of(actions.begin(),actions.end(),[&](const auto& item){return item.rect.contains(X,Y);});
+  })();
   if(requireHit&&!hit)return false;
   pointer.screenX=sx;pointer.screenY=sy;pointer.x=x;pointer.y=y;
   pointer.valid=true;pointer.mouse=mouse;pointer.visible=visible;
@@ -105,12 +131,16 @@ public:
  void reset(){
   std::lock_guard<std::mutex> lock(mutex);
   ++focus;pointer.valid=false;buttons.reset();remember(true);
-  regions.clear();
+  regions.clear();actions.clear();pendingAction.reset();ownsButton=false;
  }
  UiPointer position(Layout& layout){
   std::lock_guard<std::mutex> lock(mutex);
   layout={focus,viewport};
   return pointer;
+ }
+ std::optional<UiAction> takeAction(){
+  std::lock_guard<std::mutex> lock(mutex);
+  return std::exchange(pendingAction,std::nullopt);
  }
  Frame frame(uint64_t& seen){
   std::lock_guard<std::mutex> lock(mutex);

@@ -1933,16 +1933,47 @@ static void defaultLibraryPackTrial(){
    assert(text->cpuText&&text->reason.empty()&&text->vertex&&text->fragment);
    const auto& glyphBuffer=text->vertex->bindings.resources.at({0,112});
    assert(glyphBuffer.readOnly&&glyphBuffer.structureStride==sizeof(ms::gimiText::Quad));
-   std::vector<ms::gimiText::Quad> glyphs,scaled;
-   assert(ms::gimiText::layout({'A','\r','\n','A'},params->bytes,rgba,256,96,1920,1080,96,glyphs));
-   assert(ms::gimiText::layout({'A','\n','A'},params->bytes,rgba,256,96,1920,1080,240,scaled));
+   using namespace ms::gimiText;
+   Page low,high;
+   assert(layout({'A','\r','\n','A'},params->bytes,rgba,256,96,{1920,1080},Mode::Automatic,0,low));
+   assert(layout({'A','\n','A'},params->bytes,rgba,256,96,{1920,1080,1920,1080,240},Mode::Automatic,0,high));
+   const auto& glyphs=low.quads;
+   const auto& scaled=high.quads;
    assert(glyphs.size()==3&&scaled.size()==3&&glyphs[0].texels[0]==-1);
    assert(glyphs[1].rect[0]==glyphs[2].rect[0]&&glyphs[1].rect[3]==glyphs[2].rect[1]);
    assert(scaled[1].rect[2]-scaled[1].rect[0]>glyphs[1].rect[2]-glyphs[1].rect[0]);
+   std::vector<uint8_t> longGuide;
+   const auto guideEnd=std::find(guide->bytes.begin(),guide->bytes.end(),0);
+   for(unsigned copy=0;copy<4;++copy){longGuide.insert(longGuide.end(),guide->bytes.begin(),guideEnd);longGuide.push_back('\n');}
+   for(unsigned width:{1920u,2160u,2400u,2376u})for(unsigned dpi:{160u,420u,640u}){
+    Viewport viewport{width,1080,width,1080,dpi,{84,32,48,36}};
+    Page first,last,recreated,notification;
+    assert(layout(longGuide,params->bytes,rgba,256,96,viewport,Mode::Guide,0,first));
+    assert(first.count>1&&first.buttons.size()==2);
+    assert(layout(longGuide,params->bytes,rgba,256,96,viewport,Mode::Guide,100000,last));
+    assert(last.index==first.count-1&&last.buttons.size()==2);
+    for(const auto& quad:first.quads){
+     const auto& r=quad.rect;
+     assert(r[0]>=-1.f+168.f/width&&r[1]<=1.f-64.f/1080&&r[2]<=1.f-96.f/width&&r[3]>=-1.f+72.f/1080);
+    }
+    viewport.renderWidth/=2;viewport.renderHeight/=2;
+    assert(layout(longGuide,params->bytes,rgba,256,96,viewport,Mode::Guide,0,recreated));
+    assert(recreated.quads.size()==first.quads.size()&&recreated.quads.front().rect==first.quads.front().rect);
+    assert(layout(longGuide,params->bytes,rgba,256,96,viewport,Mode::Notification,0,notification));
+    assert(notification.count==1&&notification.buttons.empty());
+   }
+   Page portrait;
+   assert(layout(longGuide,params->bytes,rgba,256,96,{720,1600,1080,2400,640,{0,80,0,100}},
+                 Mode::Guide,0,portrait)&&portrait.count>1);
   }
   assert(program->cpuBuffers->at("resource\\gimiv8\\userguideparams").get()==&params->bytes);
   TintDevice device;
   auto engine=publicLogic(device,program);
+  assert(engine->global("$first_run","gimiv8")->value==0.f);
+  startPublicLogic(*engine,*program,{{"$\\gimiv8\\first_run",1.f}});
+  engine->frame(.5);
+  assert(engine->global("$first_run","gimiv8")->value==0.f&&engine->global("$show_user_guide","gimiv8")->value==0.f);
+  assert(engine->persistent().at("$\\gimiv8\\first_run")==0.f);
   const auto* costume=engine->global("$costume_mods","GIMIv8");
   assert(costume&&costume->value==1&&costume==engine->global("$costume_mods","global\\ORFix"));
   assert(std::none_of(engine->diag.list.begin(),engine->diag.list.end(),[](const auto& problem){
