@@ -27,11 +27,11 @@ import kotlinx.coroutines.withContext
 internal fun CharacterScreen(state: AppState, id: Int, active: Boolean) {
     var query by rememberSaveable(id) { mutableStateOf("") }
     val group = state.group(id)
-    val title = group?.title ?: if (id == 0) "未选择角色" else Characters.nameOf(id)
+    val title = group?.title ?: if (id == 0) "未分类" else Characters.nameOf(id)
     val filter = query.trim()
     val mods = remember(group, filter) {
         group?.mods.orEmpty().filter {
-            filter.isEmpty() || state.label(it.name).contains(filter, true) || it.name.contains(filter, true)
+            state.matchesMod(it, filter)
         }
     }
     val pkg = state.game
@@ -62,16 +62,17 @@ internal fun CharacterScreen(state: AppState, id: Int, active: Boolean) {
                     else -> "没有找到“$filter”"
                 })
             }
-            items(mods, key = { it.name }) { mod -> Group { ModRow(state, mod) } }
+            items(mods, key = { it.name }) { mod -> Group { ModRow(state, mod, id) } }
         }
     }
 }
 
 @Composable
-internal fun ModRow(state: AppState, mod: Importer.Mod) {
+internal fun ModRow(state: AppState, mod: Importer.Mod, group: Int? = null) {
     val on = mod.converted && state.selected(mod.name)
     val summary = buildList {
-        if (mod.outfit.isNotEmpty()) add(state.outfitLabel(mod.outfit))
+        addAll(state.targetLabels(mod, group))
+        if (mod.targets.display().isEmpty() && mod.outfit.isNotEmpty()) add(state.outfitLabel(mod.outfit))
         add(if (!mod.converted) "未转换" else if (on) "已开启" else "未开启")
         if (mod.outdated) add("需重新转换")
     }.joinToString(" · ")

@@ -66,21 +66,31 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
         }
         Group(title = "状态") {
             ToggleRow("启用", modEnabled,
-                if (mod.converted) who(mod) else "还没转换：先选择角色",
+                if (mod.converted) state.targetLabels(mod).joinToString("、").ifBlank { who(mod) } else "尚未转换",
                 enabled = mod.converted) { state.setSelected(mod, it) }
         }
         Group(title = "名称") {
             ActionRow("重命名", state.label(mod.name), Glyph.Edit, showNext = true) { state.renaming = mod.name }
         }
         if (source != null) {
-            Group(title = "角色") {
-                ActionRow(if (mod.converted) "更换角色并重新转换" else "选择角色并转换",
-                    who(mod) + if (!mod.outdated) "" else if (mod.reason.isNotEmpty()) "（${mod.reason}，需要重新转换）" else "（已更改，还没重新转换）",
+            Group(title = "分类") {
+                ActionRow("编辑分类", state.targetLabels(mod).joinToString("、").ifBlank { "未分类" },
                     showNext = true) { state.chooseCharacter(mod) }
-                if (mod.converted && mod.id != 0) {
+                Divider()
+                ActionRow("重新识别") { state.identifyAgain(mod) }
+                if (mod.targets.manual != null) {
                     Divider()
-                    ActionRow("重新转换", "改了 Mods 里的文件后用；角色不变") { state.convert(source, mod.id) }
+                    ActionRow("恢复自动分类") { state.clearManualCategory(mod) }
                 }
+                val candidates = mod.targets.candidates.mapNotNull { t ->
+                    if (t.id in 10000000..10001999) {
+                        listOf(Characters.nameOf(t.id), Outfits.current().label(t.outfit))
+                            .filter(String::isNotEmpty).joinToString(" · ")
+                    } else t.kind.takeIf(String::isNotEmpty)
+                }.distinct()
+                if (candidates.isNotEmpty()) Footer(text = "候选目标 ${candidates.joinToString("、")}")
+                Divider()
+                ActionRow(if (mod.converted) "重新转换" else "转换", "源文件变更后重新转换") { state.reconvert(mod) }
             }
             if (state.logLevel == "debug" && modelDetails != null) {
                 Group(title = "动画转换实验（调试）") {
@@ -91,7 +101,7 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
             }
             if (modelDetails != null && modelDetails.schemes.size > 1) Group(title = "INI 方案") {
                 ChoiceRow("转换方案", modelDetails.scheme, modelDetails.schemes,
-                    if (mod.converted) "换一套会重新转换" else "选一套，再选择角色转换") { state.chooseScheme(mod, it) }
+                    if (mod.converted) "换一套会重新转换" else "指定后可手动转换") { state.chooseScheme(mod, it) }
             }
         }
         val variants = modelDetails?.variants
@@ -140,6 +150,6 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
                 state.delete(mod)
             }
         }
-        if (source == null) Footer(text = "手动转换的模型没有源文件，只能启用、停用和删除。要换角色请重新导入 MOD。")
+        if (source == null) Footer(text = "手动转换的模型没有源文件，可以启停及删除。要重新转换请重新导入 MOD。")
     }
 }

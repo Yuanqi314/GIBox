@@ -276,6 +276,7 @@ class AppState private constructor(private val context: Context) {
         val shared = sharedModels ?: configureShared()
         return shared.convert {
             val result = job()
+            if (result.component != null) return@convert Pair(result, result.notes)
             val notes = shared.publish(result.model)
             runCatching { NativeBridge.missingLibraries(Control.shared(pkg), result.model) }
                 .onSuccess { missing ->
@@ -335,7 +336,17 @@ class AppState private constructor(private val context: Context) {
                     }
                 }
                 val prior = readLibrary(pkg, canReadStorage)
-                if (canReadStorage && upgradeTexturePacks(pkg, prior.mods)) readLibrary(pkg, true) else prior
+                var classified = false
+                if (canReadStorage && File(Control.shared(pkg), "pc-hashes.json").isFile) {
+                    for (mod in prior.mods) {
+                        val source = mod.source ?: continue
+                        if (ModTargets.classified(source)) continue
+                        runCatching { ModTargets.refresh(source, Control.shared(pkg)); classified = true }
+                            .onFailure { AppLog.warning(pkg, LOGGER, "mod-classification ${mod.name}：${it.message}") }
+                    }
+                }
+                val upgraded = canReadStorage && upgradeTexturePacks(pkg, prior.mods)
+                if (classified || upgraded) readLibrary(pkg, true) else prior
             }
             // A completed preference write already supplied a newer control snapshot.
             applyRefresh(snapshot, updateControl = revision == controlRevision)
@@ -491,12 +502,43 @@ class AppState private constructor(private val context: Context) {
 
     /** One row of the home list: a character and its mods. */
     class Group(val id: Int, val title: String, val mods: List<Importer.Mod>)
-    /** Mods by character, in character ID order; mods without a chosen character last. */
-    private val groupedMods by derivedStateOf {
-        mods.groupBy { it.id }.toSortedMap(compareBy { if (it == 0) Int.MAX_VALUE else it })
-            .map { (id, list) ->
-                Group(id, if (id == 0) "未选择角色" else Characters.nameOf(id), list.sortedBy { label(it.name).lowercase() })
+    private fun displayGroups(mod: Importer.Mod): Set<Int> {
+        val tags = mod.targets.display()
+        if (tags.isEmpty()) return setOf(if (mod.source == null || !ModTargets.classified(mod.source)) mod.id else 0)
+        return tags.map { t ->
+            when {
+                t.id != 0 -> t.id
+                t.kind == "其他" || t.kind == "UI" -> Characters.LOADING
+                t.kind != "角色" -> Characters.SCENE
+                else -> 0
             }
+        }.toSet()
+    }
+
+    fun targetLabels(mod: Importer.Mod, group: Int? = null): List<String> =
+        mod.targets.display().filter { group == null || it.id == group || it.id == 0 }
+            .map { t ->
+                when {
+                    t.id in 10000000..10001999 -> Characters.nameOf(t.id) + " · " +
+                        (t.outfit.takeIf(String::isNotEmpty)?.let(Outfits.current()::label)
+                            ?: if (Outfits.current().of(t.id).isEmpty()) "" else "未识别衣装")
+                    t.id != 0 -> Characters.nameOf(t.id)
+                    else -> t.kind
+                }.trimEnd(' ', '·')
+            }.distinct()
+
+    fun matchesMod(mod: Importer.Mod, text: String): Boolean =
+        label(mod.name).contains(text, true) || mod.name.contains(text, true) ||
+            targetLabels(mod).any { it.contains(text, true) } ||
+            mod.targets.display().any { it.kind.contains(text, true) } ||
+            mod.targets.kinds.any { it.contains(text, true) }
+
+    private val groupedMods by derivedStateOf {
+        val groups = sortedMapOf<Int, MutableList<Importer.Mod>>(compareBy { if (it == 0) Int.MAX_VALUE else it })
+        for (mod in mods) for (id in displayGroups(mod)) groups.getOrPut(id) { mutableListOf() }.add(mod)
+        groups.map { (id, list) ->
+            Group(id, if (id == 0) "未分类" else Characters.nameOf(id), list.sortedBy { label(it.name).lowercase() })
+        }
     }
     fun groups(): List<Group> = groupedMods
     fun group(id: Int): Group? = groups().firstOrNull { it.id == id }
@@ -774,33 +816,45 @@ class AppState private constructor(private val context: Context) {
         if (busy != null) return
         if (!storage) { needStorage(); return }
         val source = SafSource(context.contentResolver, uri, context.cacheDir)
-        val pkg = game
-        val bones = boneRoot
-        work("导入 MOD", "正在导入", { log ->
-            // A restored picker still owns its staged files. Reclaim abandoned imports on the next import.
-            Importer.discardAll(modsRoot)
+        convertJob(activate = true) { log, use3dm ->
             val pending = Importer.prepare(source, modsRoot, log)
             try {
-                val picked = source.name()
-                AppLog.info(pkg, LOGGER, "read $picked：${log.toString().trim()}")
-                Triple(pending, picked, Importer.guess(pending, picked, bones))
-            } catch (e: Exception) {
-                Importer.discard(pending)
-                throw e
-            }
-        }) { (pending, picked, guess) ->
-            val name = Importer.suggestName(picked)
-            val before = mods.firstOrNull { it.name == name }?.id ?: 0
-            open(Screen.Pick(name, picked, pending, null, before, guess.recommended.map { it.id }))
+                val name = Importer.freeName(modsRoot, modelsRoot, Importer.suggestName(source.name()))
+                if (ModConfig.libraryOnly(pending)) {
+                    Importer.Result().apply {
+                        component = name
+                        notes = externalLibraries.change(name, { target -> Importer.copy(pending, target, 0) },
+                            false, gameRoots(game).map(Control::shared), decoder, log)
+                    }
+                } else {
+                    File(pending, ModTargets.FILE).delete()
+                    ModTargets.refresh(pending, Control.shared(game))
+                    ModLibrary.setOverride(pending, "name", name)
+                    ModLibrary.setOverride(pending, "id", null)
+                    val installed = Importer.commit(pending, modsRoot, name)
+                    Importer.convertAuto(installed, modelsRoot, boneRoot, decoder, log, use3dm)
+                }
+            } finally { Importer.discard(pending) }
         }
     }
 
     fun chooseCharacter(mod: Importer.Mod) {
         val source = mod.source ?: return
-        val bones = boneRoot
-        work("识别角色", "正在识别角色", { _ ->
-            Importer.guess(source, mod.sourceName, bones)
-        }) { guess -> open(Screen.Pick(mod.name, mod.sourceName, null, source, mod.id, guess.recommended.map { it.id })) }
+        val tags = (mod.targets.display() + mod.targets.candidates).map { it.id }.distinct()
+        open(Screen.Pick(mod.name, mod.sourceName, null, source, tags.firstOrNull() ?: mod.id, tags))
+    }
+
+    fun identifyAgain(mod: Importer.Mod) {
+        val source = mod.source ?: return
+        work("重新识别", "正在检查资源规则…", { _ ->
+            ModTargets.refresh(source, Control.shared(game))
+        }) { refresh() }
+    }
+
+    fun clearManualCategory(mod: Importer.Mod) {
+        mod.source?.let { source ->
+            save("恢复自动分类", needsStorage = false) { ModTargets.setManual(source, 0, "") }
+        }
     }
 
     /** Model INIs of a package with several schemes (relative paths); fewer than two: nothing to choose. */
@@ -819,57 +873,27 @@ class AppState private constructor(private val context: Context) {
         try { Importer.setScheme(source, rel); AppLog.info(game, LOGGER, "ini-scheme ${mod.name} → $rel") }
         catch (e: Throwable) { fail("选择 INI 方案", e, null); return }
         refresh()
-        if (mod.converted && (mod.id in 10000000..10001999 || Characters.isScene(mod.id) || Characters.isLoading(mod.id))) convert(source, mod.id)
+        if (mod.converted) reconvert(mod)
     }
-    /** Confirmed on the character page; `scheme` is the INI chosen there for a package with several. */
-    fun confirm(pick: Screen.Pick, avatar: Characters.Avatar, scheme: String? = null, outfit: String? = null) {
+    fun confirm(pick: Screen.Pick, avatar: Characters.Avatar, outfit: String? = null) {
         val activity = host.get() ?: return
+        val source = pick.source ?: return
         if (activity.page != pick || activity.isFinishing) return
-        val dir = pick.pending ?: pick.source
-        if (scheme != null && dir != null) {
-            try { Importer.setScheme(dir, scheme) } catch (e: Throwable) { fail("选择 INI 方案", e, null); return }
-        }
-        // The outfit chosen with the character (a character with skins): kept for re-conversions too.
-        if (dir != null) {
-            try { Importer.setOutfit(dir, if (Outfits.current().of(avatar.id).isEmpty()) null else outfit) } catch (e: Throwable) { fail("选择外观", e, null); return }
-        }
-        val pending = pick.pending
-        if (pending == null) {
+        try {
+            ModTargets.setManual(source, avatar.id, outfit.orEmpty())
             activity.finishConfirmedPick()
-            pick.source?.let { convert(it, avatar.id) }
-            return
-        }
-        val name = pick.modName
-        if (File(modsRoot, name).exists() || File(modelsRoot, name).exists()) {
-            val other = Importer.freeName(modsRoot, modelsRoot, name)
-            prompt = Prompt(
-                title = "已有同名 MOD",
-                text = "「$name」已经导入过\n覆盖：换成这次选的文件\n另存：作为「$other」导入",
-                confirm = "覆盖", onConfirm = { commit(pick, pending, name, avatar.id) },
-                neutral = "另存", onNeutral = { commit(pick, pending, other, avatar.id) },
-                dismiss = "取消",
-            )
-            return
-        }
-        commit(pick, pending, name, avatar.id)
+            refresh()
+        } catch (e: Exception) { fail("保存分类", e, null) }
     }
-    private fun commit(pick: Screen.Pick, pending: File, name: String, id: Int) {
-        val activity = host.get() ?: return
-        if (activity.page != pick || activity.isFinishing) return
-        activity.finishConfirmedPick()
+
+    fun reconvert(mod: Importer.Mod) {
+        if (mod.source == null) return
         convertJob { log, use3dm ->
-            AppLog.info(game, LOGGER, "import ${pick.importedAs} → Mods/$name，角色 ${Characters.nameOf(id)}（$id）")
-            Importer.convert(Importer.commit(pending, modsRoot, name), id, modelsRoot, boneRoot, decoder, log, use3dm)
+            Importer.reconvert(mod, modelsRoot, boneRoot, decoder, log, use3dm)
         }
     }
-    /** Re-conversion of an imported mod, for `id`. */
-    fun convert(source: File, id: Int) {
-        convertJob { log, use3dm ->
-            AppLog.info(game, LOGGER, "convert ${source.name} → ${Characters.nameOf(id)}（$id）")
-            Importer.convert(source, id, modelsRoot, boneRoot, decoder, log, use3dm)
-        }
-    }
-    private fun convertJob(job: (StringBuilder, Boolean) -> Importer.Result) {
+
+    private fun convertJob(activate: Boolean = false, job: (StringBuilder, Boolean) -> Importer.Result) {
         val use3dm = !experiment("skip3dmConversion")
         work("转换", "正在转换...", { log ->
             convertShared {
@@ -877,10 +901,19 @@ class AppState private constructor(private val context: Context) {
                 catch (e: Throwable) { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()); throw e }
             }
         }) { (r, others) ->
+            if (r.component != null) {
+                librariesChanged(others)
+                if (others.isEmpty()) notifyUser("已安装公共库 ${r.component}")
+                return@work
+            }
             val model = r.model.name
             AppLog.info(game, LOGGER, "converted $model：${r.summary.replace('\n', ' ')}")
             val summary = if (others.isEmpty()) r.summary else r.summary + "\n\n" + others.joinToString("\n")
             refresh()
+            if (!activate) {
+                prompt = Prompt("转换完成", "${label(model)}\n$summary")
+                return@work
+            }
             val enabled = enabledWith(model, r.id)
             if (enabled.isEmpty()) {
                 try { enable(game, model, emptyList()) } catch (e: Throwable) { AppLog.warning(game, LOGGER, "enable-error 启用失败：$e") }
@@ -894,10 +927,10 @@ class AppState private constructor(private val context: Context) {
     /** Debug: every converted mod converted again from its Mods folder, for the character it has (as 重新转换 on its
      *  page), one after another; which mods are on is not changed. A failure is listed and the rest go on. */
     fun reconvertAll() {
-        val list = mods.filter { it.source != null && it.converted && it.id != 0 }
+        val list = mods.filter { it.source != null && it.converted }
         if (list.isEmpty()) { prompt = Prompt("一键重新转换", "没有可重新转换的 MOD。"); return }
         prompt = Prompt(
-            title = "一键重新转换", text = "按角色重新转换 ${list.size} 个 MOD，可能要几分钟。", confirm = "开始", dismiss = "取消",
+            title = "一键重新转换", text = "重新转换 ${list.size} 个 MOD，可能要几分钟。", confirm = "开始", dismiss = "取消",
             onConfirm = {
                 val use3dm = !experiment("skip3dmConversion")
                 AppLog.info(game, LOGGER, "reconvert-all ${list.size} 个 MOD")
@@ -907,7 +940,7 @@ class AppState private constructor(private val context: Context) {
                         val name = label(mod.name)
                         val log = StringBuilder()
                         try {
-                            val (_, notes) = convertShared { Importer.convert(mod.source, mod.id, modelsRoot, boneRoot, decoder, log, use3dm) }
+                            val (_, notes) = convertShared { Importer.reconvert(mod, modelsRoot, boneRoot, decoder, log, use3dm) }
                             AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim())
                             for (note in notes) if (note.contains("失败")) failed.add("$name（$note）")
                         } catch (e: Throwable) { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()); AppLog.warning(game, LOGGER, "reconvert-error ${mod.name}：$e"); failed.add("$name：${e.message ?: e}") }
@@ -921,40 +954,10 @@ class AppState private constructor(private val context: Context) {
             },
         )
     }
-    /** Characters with a skeleton: in the table made from the game's files, or recorded by the game on this device. */
-    fun boneImportHint(id: Int, outfit: String): String {
-        if (Characters.isLoading(id)) return "加载图片、头像和名片、天空门、浪船"
-        if (id !in 10000000..10001999) return "按 hash 匹配场景中的部件"
-        val table = OfflineSkeletons.load(boneRoot.absoluteFile.parentFile)
-        if (table?.prefabFor(id, outfit.takeIf { it.isNotEmpty() }) != null) return "已内置骨骼"
-        return "内置暂无此骨骼 打开图鉴后将自动采集"
-    }
-    fun recorded(): Set<Int> = ModLibrary.library(boneRoot).map { it.id }.toSet() + (OfflineSkeletons.load(boneRoot.absoluteFile.parentFile)?.characters() ?: emptySet())
-    /** The outfits of a character (the original first); empty for a character without skins. */
     fun outfits(id: Int): List<Outfits.Outfit> = Outfits.current().of(id)
-    /** The outfits of a character that have a bone library (prefabs). */
-    fun recordedOutfits(id: Int): Set<String> {
-        val table = Outfits.current(); val offline = OfflineSkeletons.load(boneRoot.absoluteFile.parentFile)
-        val fromTable = table.of(id).filter { offline?.prefabFor(id, it.prefab) != null }.map { it.prefab }
-        return ModLibrary.recordedOutfits(boneRoot, id, table) + fromTable
-    }
-    /** The outfit the picker suggests: the one the mod's INI hashes name, else the one chosen before, else the original. */
     fun suggestedOutfit(pick: Screen.Pick, id: Int): String {
-        val list = outfits(id); if (list.isEmpty()) return ""
-        val dir = pick.pending ?: pick.source ?: File(modsRoot, pick.modName)
-        Importer.guessOutfit(dir, id, boneRoot).outfit?.let { return it.prefab }
-        val before = Importer.outfit(dir)
-        return list.firstOrNull { it.prefab == before }?.prefab ?: list[0].prefab
-    }
-    /** What the mod's INI hashes say about the outfit, for the picker ("" when they say nothing). */
-    fun outfitGuessText(pick: Screen.Pick, id: Int): String {
-        val dir = pick.pending ?: pick.source ?: File(modsRoot, pick.modName)
-        val g = Importer.guessOutfit(dir, id, boneRoot)
-        return when {
-            g.outfit != null -> "MOD 的 INI 哈希认出是「${g.outfit.name}」：选择其他外观可能会不生效或错位"
-            g.conflict.isNotEmpty() -> "MOD 的 INI 哈希指向多套外观（${g.conflict.joinToString("、")}），请手动选择"
-            else -> "未自动匹配 请手动选择"
-        }
+        val tags = pick.source?.let(ModTargets::read)?.display().orEmpty()
+        return tags.filter { it.id == id }.map { it.outfit }.distinct().singleOrNull().orEmpty()
     }
     /** "冷花幽露" for a skin's prefab, "原皮" for the original, "" for none. */
     fun outfitLabel(prefab: String): String = Outfits.current().label(prefab)
@@ -1152,7 +1155,6 @@ class AppState private constructor(private val context: Context) {
 /** "茜特菈莉 · 10000107" ("申鹤 · 冷花幽露 · 10000063" for a skin's mod), or what is missing. */
 fun who(mod: Importer.Mod): String = when {
     mod.id != 0 -> Characters.nameOf(mod.id) + (if (mod.outfit.isEmpty()) "" else " · " + Outfits.current().label(mod.outfit)) + " · " + mod.id
-    mod.converted -> "按名字识别"
-    else -> "未选择角色"
+    else -> "未分类"
 }
 fun serverName(pkg: String): String = when (pkg) { "com.miHoYo.Yuanshen" -> "国服"; "com.miHoYo.GenshinImpact" -> "国际服"; else -> "国服 · B 服" }

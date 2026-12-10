@@ -25,12 +25,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -62,8 +59,6 @@ import com.itos.coui.theme.CouiTheme
 import com.itos.coui.topappbar.CouiTopAppBarButtonDefaults
 import com.itos.coui.topappbar.TopAppBarButton
 import com.itos.coui.topappbar.TopAppBarSurface
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 /** A scheme's file name without .ini; the folder too when two schemes share a name. */
 fun schemeLabel(rel: String, all: List<String>): String {
@@ -71,62 +66,16 @@ fun schemeLabel(rel: String, all: List<String>): String {
     return if (all.count { it.substringAfterLast('/').equals(rel.substringAfterLast('/'), true) } > 1) rel.replace(Regex("(?i)\\.ini$"), "") else name
 }
 
-private data class PickOutfitDetails(val prefab: String, val recorded: Set<String>, val hint: String)
-
-/**
- * Full page for choosing the mod's character: search by ID or name, the guessed character first marked （推荐）, one tap
- * selects, and only 确定 starts the import (or the re-conversion). Leaving the page imports nothing. A character with
- * skins lists its outfits under it (原皮 and each skin): the mod is converted for the one chosen, the one its INI hashes
- * name chosen first. Its mods stay in that character's list either way.
- */
 @Composable
 fun PickScreen(state: AppState, pick: Screen.Pick) {
     val guess = remember(pick) {
         Characters.Guess().apply { recommended.addAll(pick.recommendedIds.mapNotNull(Characters::byId)) }
     }
-    // Off the main thread: the first call reads the skeleton table made from the game's files (17 MB).
-    val recorded by produceState(initialValue = emptySet<Int>(), pick, state.game) { value = withContext(Dispatchers.IO) { state.recorded() } }
     var query by rememberSaveable(pick) { mutableStateOf("") }
-    var chosen by rememberSaveable(pick) { mutableIntStateOf(0) }
-    var selectionRevision by remember(pick) { mutableIntStateOf(0) }
+    var chosen by rememberSaveable(pick) { mutableIntStateOf(pick.current) }
     val list = remember(guess, query) { Characters.ordered(guess, query) }
     val selected = Characters.byId(chosen)
-    val dir = pick.pending ?: pick.source
-    val ini by produceState<Pair<List<Pair<String, String>>, String?>?>(null, dir) {
-        value = withContext(Dispatchers.IO) {
-            val choices = state.schemes(dir)
-            choices.map { it to schemeLabel(it, choices) } to state.scheme(dir).takeIf { it in choices }
-        }
-    }
-    val schemes = ini?.first.orEmpty()
-    var scheme by remember(pick, ini) { mutableStateOf(ini?.second) }
-    val needScheme = schemes.size > 1 && scheme == null
-    val outfits = remember(chosen) { state.outfits(chosen) }
-    // Keep each row's own details available until its exit animation finishes.
-    val outfitDetails = remember(pick, state.game) { mutableStateMapOf<Int, PickOutfitDetails>() }
-    LaunchedEffect(pick, chosen, selectionRevision, state.game) {
-        val id = chosen
-        val revision = selectionRevision
-        if (outfits.isEmpty()) return@LaunchedEffect
-        val details = withContext(Dispatchers.IO) {
-            PickOutfitDetails(
-                prefab = state.suggestedOutfit(pick, id),
-                recorded = state.recordedOutfits(id),
-                hint = "",
-            )
-        }
-        if (revision != selectionRevision) return@LaunchedEffect
-        outfitDetails[id] = details
-        val hint = withContext(Dispatchers.IO) { state.outfitGuessText(pick, id) }
-        if (revision == selectionRevision) {
-            outfitDetails[id]?.let { outfitDetails[id] = it.copy(hint = hint) }
-        }
-    }
-    val outfit = outfitDetails[chosen]?.prefab.orEmpty()
-    val chosenOutfit = outfits.firstOrNull { it.prefab == outfit }
-    val boneHint by produceState(initialValue = "", chosen, outfit, state.game) {
-        value = withContext(Dispatchers.IO) { state.boneImportHint(chosen, outfit) }
-    }
+    var outfit by rememberSaveable(pick, chosen) { mutableStateOf(state.suggestedOutfit(pick, chosen)) }
     val dark = CouiTheme.isDark
     val radioColors = remember(dark) {
         CouiRadioButtonDefaults.colors(if (dark) CouiColor.Night.BLUE else CouiColor.Day.BLUE, dark)
@@ -143,11 +92,11 @@ fun PickScreen(state: AppState, pick: Screen.Pick) {
         SearchControl(query, { query = it }, "搜索 ID 或名称")
     }, bottom = {
         PickConfirmButton(
-            enabled = state.libraryReady && selected != null && ini != null && !needScheme && (outfits.isEmpty() || chosenOutfit != null),
+            enabled = state.libraryReady && selected != null,
             renderer = renderer,
             fallbackBackdrop = fallbackBackdrop,
         ) {
-            selected?.let { state.confirm(pick, it, if (schemes.size > 1) scheme else null, chosenOutfit?.prefab) }
+            selected?.let { state.confirm(pick, it, outfit) }
         }
     }) { padding ->
         LazyColumn(
@@ -158,22 +107,12 @@ fun PickScreen(state: AppState, pick: Screen.Pick) {
         ) {
             item {
                 Group {
-                    ActionRow(pick.modName, when {
-                        ini == null -> "正在读取 INI 方案…"
-                        needScheme -> "先选择一套 INI 方案"
-                        selected == null -> "点一个角色，再点确定"
-                        else -> "${selected.id} · $boneHint"
-                    })
-                    if (schemes.size > 1) {
-                        Divider()
-                        ChoiceRow("INI 方案", scheme, schemes,
-                            "有 ${schemes.size} 套方案，之后也可更换") { scheme = it }
-                    }
+                    ActionRow(pick.modName, "分类用于管理列表")
                 }
             }
             item {
                 val names = guess.recommended.joinToString("、") { it.name }
-                Footer(text = if (names.isEmpty()) "没认出角色，请按 ID 或名称查找" else "根据 MOD 名称和 hash 推荐：$names")
+                Footer(text = if (names.isEmpty()) "没认出角色，请按 ID 或名称查找" else "资源规则指向：$names")
             }
             if (list.isEmpty()) item { Footer(text = "没有匹配的角色") }
             items(list, key = { it.id }) { avatar ->
@@ -184,17 +123,10 @@ fun PickScreen(state: AppState, pick: Screen.Pick) {
                 Group {
                     ActionRow(avatar.name + if (recommended) "（推荐）" else "", when {
                         Characters.isLoading(avatar.id) -> "加载图片、头像和名片、天空门、浪船"
-                        Characters.isScene(avatar.id) -> "NPC、怪物、武器、风之翼" + if (avatar.id == pick.current) " · 当前" else ""
-                        else -> "${avatar.id}" + (if (recorded.contains(avatar.id)) " · 已记录骨骼" else "") +
-                            (if (avatar.id == pick.current) " · 当前" else "")
+                        Characters.isScene(avatar.id) -> "NPC、怪物、武器、风之翼"
+                        else -> avatar.id.toString() + if (avatar.id == pick.current) " · 当前" else ""
                     }, modifier = Modifier.couiButtonFeedback(dark, interaction, true, list = true)
-                        .selectable(checked, interaction, null, role = Role.RadioButton) {
-                            if (chosen != avatar.id) {
-                                outfitDetails.remove(avatar.id)
-                                chosen = avatar.id
-                                selectionRevision++
-                            }
-                        },
+                        .selectable(checked, interaction, null, role = Role.RadioButton) { chosen = avatar.id },
                         trailing = { RadioButton(selected = checked, colors = radioColors) })
                     if (avatarOutfits.isNotEmpty()) {
                         AnimatedVisibility(
@@ -202,21 +134,10 @@ fun PickScreen(state: AppState, pick: Screen.Pick) {
                             enter = expandVertically(tween(260), expandFrom = Alignment.Top) + fadeIn(tween(180)),
                             exit = shrinkVertically(tween(200), shrinkTowards = Alignment.Top) + fadeOut(tween(150)),
                         ) {
-                            val details = outfitDetails[avatar.id]
                             Column(Modifier.animateContentSize(tween(200))) {
                                 Divider()
-                                ChoiceRow(
-                                    "衣装", details?.prefab, avatarOutfits.map { row ->
-                                        row.prefab to (row.name + if (details?.recorded?.contains(row.prefab) == true)
-                                            " · 已记录骨骼" else " · 未记录骨骼")
-                                    },
-                                    details?.hint.orEmpty().ifBlank { "未记录的衣装可在游戏衣装页预览后自动采集骨骼" },
-                                    enabled = checked && details != null,
-                                ) { prefab ->
-                                    if (chosen == avatar.id) {
-                                        outfitDetails[avatar.id]?.let { outfitDetails[avatar.id] = it.copy(prefab = prefab) }
-                                    }
-                                }
+                                ChoiceRow("衣装", outfit, listOf("" to "未识别衣装") +
+                                    avatarOutfits.map { it.prefab to it.name }, enabled = checked) { outfit = it }
                             }
                         }
                     }
