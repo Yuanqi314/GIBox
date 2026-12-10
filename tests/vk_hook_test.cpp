@@ -3879,6 +3879,29 @@ static void skinWorkTrial(){
  mergeSkinUses(body,shadow);
  assert(body.size()==2&&consumedSkinVertices(body)==6);
 }
+static void selectedSkinVerticesTrial(){
+ using ms::vkcap::SkinChoiceSnapshot;
+ SharedSkin skin;
+ skin.mesh->vertices=256;skin.mesh->indexBytes=2;skin.mesh->indices={4,0,63,0,65,0,127,0,240,0,250,0};
+ const ms::When left{{"$look"},{{0}}},right{{"$look"},{{1}}};
+ skin.variants.vars={{"$look",{0,1}}};skin.variants.defaults["$look"]=1;
+ skin.iniDraws={{{{0,2},left},{{4,2},right}},{{{2,2},left}}};
+ for(auto& rows:skin.iniDraws)for(auto& row:rows){row.vertexEnd=packedRowVertexEnd(*skin.mesh,row.range);}
+ auto& capture=T();
+ const auto names=capture.skinMods;
+ capture.skinMods={"Static Geometry"};
+ const auto first=std::make_shared<const SkinChoiceSnapshot>(SkinChoiceSnapshot{{{"Static Geometry",{{"$look",0}}}},{}});
+ const auto second=std::make_shared<const SkinChoiceSnapshot>(SkinChoiceSnapshot{{{"Static Geometry",{{"$look",1}}}},{}});
+ SharedGpuSkin gpu;
+ assert(selectedSkinVertices(gpu,skin,0,first)==128);
+ assert(selectedSkinVertices(gpu,skin,0,second)==256);
+ const SkinProduction partial{1,fake<VkBuffer>(777),first};
+ assert(partial.covers(first)&&!partial.covers(second)&&!partial.covers({}));
+ skin.presentDrivenGeometry=true;
+ assert(selectedSkinVertices(gpu,skin,0,first)==256);
+ capture.skinMods=names;
+ std::cout<<"Vulkan skin coverage: PASS (256 to 128 vertices, all static slots, guarded pose, full dynamic fallback)\n";
+}
 static void skinDescriptorRangesTrial(){
  using namespace ms::vkcap;
  auto& tracker=T();tracker.hotReload=true;tracker.skinnedModel=true;
@@ -3946,6 +3969,37 @@ static void skinDescriptorRangesTrial(){
  tracker.destroyed(9414);tracker.descriptorLayoutDestroyed(9415);tracker.descriptorReleased(9416);
  for(uint64_t i=9402;i<=9406;i++){tracker.unmapped(i+40);tracker.destroyed(i);}
 }
+static void skinGateArgumentsTrial(){
+ TintDraw plan;
+ const migoto::DrawArguments caller{true,48,2,6,0,-3};
+ plan.skip=true;
+ auto slots=skinGateArguments(plan,caller,false,false);
+ assert(slots&&slots->size()==1&&(*slots)[0]==(SkinGateSlot{48,2,6,uint32_t(-3),0}));
+ SkinGate gate;
+ gate.instances={2};
+ SkinGatePage page;
+ page.mapped=slots->data();
+ applySkinGate(page,gate,true);
+ assert((*slots)[0][0]==48&&(*slots)[0][1]==0);
+ applySkinGate(page,gate,false);
+ assert((*slots)[0][1]==2);
+ plan.attachments.before.emplace_back(TimedAttachmentOperation{0,0,RecordedTemporaryClear{}});
+ assert(!skinGateArguments(plan,caller,false,false));
+ plan.attachments.before.clear();
+ plan.skip=false;plan.bindings=1;plan.originalAfter=1;
+ auto& procedural=plan.draws.emplace_back();
+ procedural.instances.procedural=migoto::DrawArguments{false,3,1,7,0,0};
+ auto& indexed=plan.draws.emplace_back();
+ indexed.range={17,0};indexed.instances.count=4;
+ auto& empty=plan.draws.emplace_back();
+ empty.instances.procedural=migoto::DrawArguments{false,0,1,0,0,0};
+ assert(!skinGateArguments(plan,caller,false,false));
+ slots=skinGateArguments(plan,caller,false,true);
+ assert(slots&&slots->size()==4);
+ assert((*slots)[1]==(SkinGateSlot{3,1,7,0,0})&&(*slots)[2]==(*slots)[0]&&(*slots)[3][0]==0);
+ plan.draws[1].dispatch=std::make_unique<TextureExecution::Dispatch>();
+ assert(!skinGateArguments(plan,caller,false,true));
+}
 static void skinSubmissionTrial(){
  using namespace ms::vkcap;
  auto& tracker=T();tracker.enabled=true;tracker.hotReload=true;tracker.allSkins=true;tracker.skinnedModel=true;
@@ -3996,6 +4050,21 @@ static void skinSubmissionTrial(){
  check({{consumer},{first},{parent}},false,queue); // recording alone establishes neither pose
  check({{second},{first},{parent},{consumer}},true,queue); // last producer in submit order, including a secondary
  check({{first},{second},{parent},{consumer}},false,queue); // another output is actually last
+ auto& produced=state.commands.at(first).second.sharedProduced.at(current.key);
+ auto& guarded=state.commands.at(consumer).second.skinGates->gates.front();
+ produced.trimmedChoice=std::make_shared<SkinChoiceSnapshot>();
+ guarded.needs[0].choice=std::make_shared<SkinChoiceSnapshot>();
+ check({{first},{parent},{consumer}},false,queue);
+ assert(guarded.failure==SkinOrder::Choice);
+ guarded.needs[0].choice=produced.trimmedChoice;
+ check({{first},{parent},{consumer}},true,queue);
+ // A hidden part records just the native indirect fallback.
+ guarded.instances.resize(1);args[1].instanceCount=0;
+ resolveSkinSubmission(queue,{{first},{parent},{consumer}});
+ assert(args[0].instanceCount==0&&args[1].instanceCount==0);
+ resolveSkinSubmission(queue,{{consumer}});
+ assert(args[0].instanceCount==2&&args[1].instanceCount==0);
+ guarded.instances.push_back(5);produced.trimmedChoice.reset();guarded.needs[0].choice.reset();
  submittedCommand(queue,first);submittedCommand(queue,parent);
  const auto initial=dev.skin.submittedOutputs.at(current.key).execution;
  check({{consumer}},true,queue);
@@ -4255,6 +4324,8 @@ int main(){
  renderKeyTrial();
  skinWorkTrial();
  skinDescriptorRangesTrial();
+ skinGateArgumentsTrial();
+ selectedSkinVerticesTrial();
  skinSubmissionTrial();
  startupTextureBudgetTrial();
  animationFrameTrial();

@@ -268,7 +268,7 @@ struct ShaderDrawSample {
  std::optional<EvidenceCall> evidence{};
 };
 enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,PoseOrder,Total};
-enum class SkinOrder : unsigned {Ready,Recording,Previous,SubmitContext,HostAccess,MissingWriter,Overwritten,Identity,Total};
+enum class SkinOrder : unsigned {Ready,Recording,Previous,SubmitContext,HostAccess,MissingWriter,Overwritten,Identity,BranchEffects,Choice,Total};
 enum class SkinPhase : unsigned {Index,Textures,Association,Pose,FirstDraw,Total};
 using SkinChoices=std::map<std::string,std::map<std::string,int>>;
 using SkinChoiceEdits=std::map<std::string,std::map<std::string,uint64_t>>;
@@ -344,8 +344,8 @@ inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t wor
 // into an index buffer (read when the copy is recorded), or an index buffer in mapped memory (read at its first bind).
 struct RenderPerf {
  using Clock=std::chrono::steady_clock;
- enum Time { Resources,Ini,Plan,LockWait,LockHeld,Unity,Submit,TimeCount };
- enum Count { CrcCalls,CrcBytes,CrcNs,MappedEqual,MappedResourceEqual,SkinHit,SkinMiss,SkinUnmatched,
+ enum Time { Resources,Ini,Plan,LockWait,LockHeld,Unity,Submit,MappedCompare,TimeCount };
+ enum Count { CrcCalls,CrcBytes,CrcNs,MappedEqual,MappedResourceEqual,MappedCompareBytes,SkinHit,SkinMiss,SkinUnmatched,
               DrawHit,DrawMiss,DrawBinding,DrawContent,DrawOverflow,CountCount };
  std::atomic<bool> enabled{false};
  std::array<std::atomic<uint64_t>,CountCount> counts{};
@@ -377,10 +377,11 @@ struct RenderPerf {
   frameNs.fetch_add(ns,std::memory_order_relaxed);
  }
  std::string report(){
-  constexpr const char* names[]={"mapped_crc_calls","mapped_crc_bytes","mapped_crc_ns","mapped_unchanged","mapped_resource_unchanged",
+  constexpr const char* names[]={"mapped_crc_calls","mapped_crc_bytes","mapped_crc_ns","mapped_unchanged","mapped_resource_unchanged","mapped_compare_range_bytes",
    "skin_cache_hit","skin_cache_miss","skin_unmatched","draw_cache_hit","draw_cache_miss","draw_binding_changed","draw_resource_changed","draw_overflow"};
   static_assert(std::size(names)==CountCount);
-  constexpr const char* timing[]={"collect","ini","plan","lock_wait","lock_held","unity_scan","submit"};
+  constexpr const char* timing[]={"collect","ini","plan","lock_wait","lock_held","unity_scan","submit","mapped_compare"};
+  static_assert(std::size(timing)==TimeCount);
   std::string line;
   std::array<uint64_t,CountCount> measured{};
   for(size_t i=0;i<counts.size();i++){
@@ -522,9 +523,10 @@ private:
  static constexpr size_t maxBlob=64u<<20,maxQueue=65536,maxResourceWrites=2048;
  static bool skinSize(uint64_t n){return n==335880||n==268704;}
  // Host address of [memory offset, +size) or null when that range is not mapped.
- const uint8_t* host(const Buffer& b,uint64_t at,uint64_t size){auto x=maps.find(b.memory);if(!b.bound||x==maps.end()||!x->second.base||at>~0ull-b.memoryOffset)return nullptr;
+ const uint8_t* host(const Buffer& b,uint64_t at,uint64_t size,uint64_t* mapping=nullptr){auto x=maps.find(b.memory);if(!b.bound||x==maps.end()||!x->second.base||at>~0ull-b.memoryOffset)return nullptr;
   const auto from=b.memoryOffset+at;if(from<x->second.offset)return nullptr;
   const auto rel=from-x->second.offset;if(rel>x->second.size||size>x->second.size-rel)return nullptr;
+  if(mapping)*mapping=x->second.version;
   return x->second.base+rel;}
  static bool overlaps(uint64_t a,uint64_t n,uint64_t b,uint64_t s){return a<b+s&&b<a+n;}
  uint64_t dependencyVersion(DependencyKind kind,uint64_t handle)const{
@@ -547,12 +549,14 @@ private:
   perf.count(RenderPerf::CrcCalls);perf.count(RenderPerf::CrcBytes,size);perf.count(RenderPerf::CrcNs,RenderPerf::nanos()-start);
   return hash;
  }
- std::optional<uint32_t> equalMappedHash(const MappedRange& key,const Buffer& buffer,const uint8_t* address){
+ std::optional<uint32_t> equalMappedHash(const MappedRange& key,const Buffer& buffer,uint64_t mapping,const uint8_t* address){
   const auto at=mappedHashes.find(key);
   if(at==mappedHashes.end())return {};
   auto& cached=at->second;
-  if(cached.generation!=buffer.generation||cached.mapping!=maps.at(buffer.memory).version||
-     cached.revision!=buffer.skinRevision||std::memcmp(cached.data.data(),address,cached.data.size()))return {};
+  if(cached.generation!=buffer.generation||cached.mapping!=mapping||cached.revision!=buffer.skinRevision)return {};
+  RenderPerf::Scope measure(perf,RenderPerf::MappedCompare);
+  perf.count(RenderPerf::MappedCompareBytes,cached.data.size());
+  if(std::memcmp(cached.data.data(),address,cached.data.size()))return {};
   cached.used=++mappedHashClock;
   return cached.hash;
  }
@@ -651,11 +655,12 @@ private:
    return write.generation==b.generation&&overlaps(ref.offset,n,write.offset,write.size);
   }))return use(w->offset,w->size)?w->hash:std::nullopt;
   const auto limit=(ref.kind==ResourceKind::Constant||ref.kind==ResourceKind::Storage)&&!staging?65536:maxBlob;
-  if(useMapped&&n<=limit)if(const auto* p=host(b,ref.offset,n)){
+  uint64_t mapping=0;
+  if(useMapped&&n<=limit)if(const auto* p=host(b,ref.offset,n,&mapping)){
    if(n<4096||n>mappedHashBudget)return mappedCrc(p,size_t(n));
    const MappedRange key{ref.handle,ref.offset,n};
-   if(const auto hash=equalMappedHash(key,b,p)){perf.count(RenderPerf::MappedResourceEqual);return hash;}
-   MappedHash snapshot{b.generation,maps.at(b.memory).version,b.skinRevision,0,{p,p+n}};
+   if(const auto hash=equalMappedHash(key,b,mapping,p)){perf.count(RenderPerf::MappedResourceEqual);return hash;}
+   MappedHash snapshot{b.generation,mapping,b.skinRevision,0,{p,p+n}};
    const auto hash=mappedCrc(snapshot.data.data(),size_t(n));
    snapshot.hash=hash;
    rememberMappedHash(key,std::move(snapshot));
@@ -1145,15 +1150,15 @@ public:
    }))return {};
    identity={input.generation,input.skinRevision,bytes,{},offset};
    if(!validate)return identity;
-   const auto* address=host(input,offset,bytes);
+   const auto* address=host(input,offset,bytes,&snapshot.mapping);
    if(!address||latestWrite(command,false,handle,[&](const auto& write){
     return write.generation==input.generation&&overlaps(offset,bytes,write.offset,write.size);
    })){
     identity.hash=bufferResource(command,{ResourceKind::Vertex,handle,offset,bytes},true,false);
     return identity;
    }
-   snapshot.generation=input.generation;snapshot.mapping=maps.at(input.memory).version;snapshot.revision=input.skinRevision;
-   if(const auto hash=equalMappedHash({handle,offset,bytes},input,address)){
+   snapshot.generation=input.generation;snapshot.revision=input.skinRevision;
+   if(const auto hash=equalMappedHash({handle,offset,bytes},input,snapshot.mapping,address)){
     identity.hash=hash;perf.count(RenderPerf::MappedEqual);return identity;
    }
    // Copy while vkUnmapMemory/vkFreeMemory cannot retire the address. CRC only traverses the owned copy.
@@ -1376,6 +1381,7 @@ public:
  std::atomic<uint64_t> skinCrossDraws{0};
  std::atomic<uint64_t> skinHostEpoch{1};
  std::atomic<uint64_t> skinOriginalVertices{0},skinModVertices{0},skinPackedVertices{0};
+ std::atomic<uint64_t> skinTrimmedDispatches{0},skinSavedVertices{0};
  std::atomic<uint64_t> skinUsageSets{0},skinUsedVertices{0},skinUsageOmitted{0};
 private:
  void replaceDrawHashes(const std::vector<uint32_t>& hashes){

@@ -569,7 +569,7 @@ struct Runtime::Impl {
      const auto n=capture.skinMisses[i].load(std::memory_order_relaxed);if(n)models+="；"+std::string(reasons[i])+" "+std::to_string(n);
     }
     static constexpr const char* orderReasons[]={"ready","recording","previous_pose","submit_context","host_access",
-                                                "missing_writer","overwritten","identity"};
+                                                "missing_writer","overwritten","identity","branch_effects","skin_choice"};
     static_assert(std::size(orderReasons)==unsigned(vkcap::SkinOrder::Total));
     std::string order;
     for(size_t i=1;i<std::size(orderReasons);++i){
@@ -595,6 +595,8 @@ struct Runtime::Impl {
     log("vulkan-skin-work","original_vertices="+std::to_string(capture.skinOriginalVertices.load(std::memory_order_relaxed))+
      " packed_vertices="+std::to_string(capture.skinPackedVertices.load(std::memory_order_relaxed))+
      " mod_dispatch_vertices="+std::to_string(capture.skinModVertices.load(std::memory_order_relaxed))+
+     " trimmed_dispatches="+std::to_string(capture.skinTrimmedDispatches.load(std::memory_order_relaxed))+
+     " saved_vertices="+std::to_string(capture.skinSavedVertices.load(std::memory_order_relaxed))+
      " submitted_input_sets="+std::to_string(capture.skinUsageSets.load(std::memory_order_relaxed))+
      " submitted_distinct_vertices="+std::to_string(capture.skinUsedVertices.load(std::memory_order_relaxed))+
      " usage_omitted="+std::to_string(capture.skinUsageOmitted.load(std::memory_order_relaxed))+

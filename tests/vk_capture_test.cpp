@@ -257,6 +257,7 @@ int main(){
   assert(mapped.perf.counts[RenderPerf::CrcCalls]==1&&mapped.perf.counts[RenderPerf::MappedEqual]==1);
   const auto shortRange=mapped.skinInput(1,1,40,true);
   assert(shortRange.bytes==40&&shortRange.hash==crc32c(0,vertices.data(),40));
+  assert(mapped.perf.counts[RenderPerf::MappedCompareBytes]==vertices.size());
   vertices.back()=42;
   const auto changed=mapped.skinInput(1,1,vertices.size(),true);
   assert(changed.generation==first.generation&&changed.revision==first.revision&&changed.hash!=first.hash);
@@ -266,6 +267,17 @@ int main(){
   mapped.mapped(11,0,vertices.size(),vertices.data());
   const auto recycled=mapped.skinInput(1,1,vertices.size(),true);
   assert(recycled.generation!=changed.generation&&recycled.hash==changed.hash);
+  mapped.created(2,40,0x22);mapped.bound(2,11,40);
+  const auto tail=mapped.skinInput(1,1,40,true,40);
+  auto update=std::array<uint8_t,40>{};update.front()=7;
+  mapped.updated(1,2,0,update.size(),update.data());
+  assert(!mapped.skinInput(1,1,40,true,40).hash);
+  assert(mapped.skinInput(1,1,40,true).hash==shortRange.hash);
+  mapped.unmapped(11);
+  std::copy(update.begin(),update.end(),vertices.begin()+40);
+  mapped.mapped(11,0,vertices.size(),vertices.data());
+  mapped.beginCommands(1);
+  assert(mapped.skinInput(1,1,40,true,40).hash!=tail.hash);
  }
  {Tracker recorded;recorded.hotReload=true;
   constexpr uint64_t buffer=51,memory=61,source=52;
