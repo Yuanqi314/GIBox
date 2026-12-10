@@ -1477,8 +1477,15 @@ struct TintDevice {
   unsigned pages=1;
  };
  std::vector<TextLayout> textLayouts;
- struct TextPager {migoto::Ref text;uint64_t seen;unsigned page=0,pages=1;bool closed=false;};
+ struct TextPager {
+  migoto::Ref text;
+  IniGeometryAsset content,params;
+  uint64_t activation,seen;
+  unsigned page=0,pages=1;
+  bool closed=false;
+ };
  std::map<uint64_t,TextPager> textPagers;
+ bool publicTextActive=false;
  uint64_t nextTextPager=0;
  std::vector<std::shared_ptr<CompositionUniform>> compositionUniforms;
  bool compositionRequested=false;
@@ -9099,7 +9106,7 @@ void applyTextAction(TintDevice& dev,migoto::Engine* shared,bool bundledGuide,co
    pager.closed=true;
    if(shared&&bundledGuide){
     if(const auto* name=bundledGuideVariable(pager.text)){
-     if(auto* var=shared->privateGlobal(name,"gimiv8")){var->value=0.f;}
+     if(auto* var=shared->privateGlobal(name,"gimiv8")){var->value=0.f;dev.textPagers.erase(found);}
     }
    }
    break;
@@ -9128,7 +9135,11 @@ std::optional<PresentText> presentText(TintDevice& dev,const PresentAssets& sour
  using Mode=ms::gimiText::Mode;
  const auto mode=textRef==surface.legacyNotification||(!textRef.owner&&textName=="resource\\gimiv8\\versionnotification")?
   Mode::Notification:textRef==surface.legacyHelp||(surface.bundledGuide&&bundledGuideVariable(textRef))?Mode::Guide:Mode::Automatic;
- auto pager=std::find_if(dev.textPagers.begin(),dev.textPagers.end(),[&](const auto& item){return item.second.text==textRef;});
+ const auto activation=textRef==surface.legacyHelp?surface.legacyHelp.bindingVersion:0;
+ auto pager=std::find_if(dev.textPagers.begin(),dev.textPagers.end(),[&](const auto& item){
+  const auto& page=item.second;
+  return page.text==textRef&&page.content==text&&page.params==params&&page.activation==activation;
+ });
  if(pager!=dev.textPagers.end()){pager->second.seen=dev.renderFrame;if(pager->second.closed)return PresentText{};}
  const auto page=pager==dev.textPagers.end()?0: pager->second.page;
  auto& cache=dev.textLayouts;
@@ -9155,7 +9166,7 @@ std::optional<PresentText> presentText(TintDevice& dev,const PresentAssets& sour
  PresentText result{entry.geometry,{}};
  if(!entry.buttons.empty()){
   if(pager==dev.textPagers.end()){
-   pager=dev.textPagers.emplace(++dev.nextTextPager,TintDevice::TextPager{textRef,dev.renderFrame}).first;
+   pager=dev.textPagers.emplace(++dev.nextTextPager,TintDevice::TextPager{textRef,text,params,activation,dev.renderFrame}).first;
   }
   pager->second.pages=entry.pages;
   pager->second.page=std::min(page,entry.pages-1);
@@ -9401,6 +9412,14 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
   const auto active=std::atomic_load(&T().activeSkins);
   const auto sharedProgram=presentPublicProgram(*render,*active);
   const auto shared=publicLogic(dev,sharedProgram);
+  if(std::exchange(dev.publicTextActive,bool(shared))&&!shared){
+   dev.textPagers.clear();
+   if(dev.publicIni&&dev.publicIni->bundledGuide){
+    for(const auto* name:{"$show_user_guide","$show_hunting_mode_guide"}){
+     if(auto* guide=dev.publicLogic->privateGlobal(name,"gimiv8")){guide->value=0.f;}
+    }
+   }
+  }
   if(const auto action=ms::uiInput().takeAction()){
    applyTextAction(dev,shared.get(),sharedProgram&&sharedProgram->bundledGuide,*action);
   }
@@ -9410,13 +9429,15 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
   }
   PresentTextSurface textSurface{{swap->second.size.width,swap->second.size.height,
                                   pointer.width,pointer.height,pointer.dpi,pointer.insets}};
+  const auto publicText=[&](std::string_view name){
+   if(!shared)return migoto::Ref{};
+   const auto it=shared->customResources.find(std::string(name));
+   return it==shared->customResources.end()?migoto::Ref{}:it->second;
+  };
   if(shared){
-   const auto resource=[&](std::string_view name){
-    const auto it=shared->customResources.find(std::string(name));
-    return it==shared->customResources.end()?migoto::Ref{}:it->second;
-   };
-   textSurface.legacyHelp=resource(legacyHelp);
-   textSurface.legacyNotification=resource(legacyNotification);
+   if(sharedProgram->bundledGuide&&T().openGimiGuide.exchange(false,std::memory_order_relaxed)){
+    if(auto* guide=shared->privateGlobal("$show_user_guide","gimiv8")){guide->value=1.f;}
+   }
    textSurface.bundledGuide=sharedProgram->bundledGuide;
   }
   const customShader::Shader* uiElement=nullptr;
@@ -9566,6 +9587,8 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
      reject(std::move(error));return;
     }
     if(!planned.draws.empty()){
+     textSurface.legacyHelp=publicText(legacyHelp);
+     textSurface.legacyNotification=publicText(legacyNotification);
      const bool usesPublicPointer=engine.publicScope&&pending.publicPointer;
      const bool pointerMenu=uiElement&&(planned.pointerRead||usesPublicPointer)&&engine.usesPointerButtons();
      if(auto error=planPresentGraphics(device,dev,*image,assets,planned,batch,pointerMenu?uiElement:nullptr,

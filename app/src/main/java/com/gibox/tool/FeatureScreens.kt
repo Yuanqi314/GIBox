@@ -165,6 +165,8 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             ActionRow("关于界面设置", showNext = true, click = { state.open(Screen.AboutSettings) })
             Divider()
             ActionRow("调试", showNext = true, click = { state.open(Screen.Debug) })
+            Divider()
+            ActionRow("在游戏中打开 GIMI 指南", "运行游戏并启用 MOD 后使用", click = state::openGimiGuide)
         }
     }
 }

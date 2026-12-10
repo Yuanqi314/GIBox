@@ -417,6 +417,13 @@ filename = Guide.txt
 [Constants]
 Resource\common\Help = ref ResourceGuide
 Resource\common\Notification = ref ResourceGuide
+[TextureOverrideReuseHelp]
+hash = af
+Resource\common\Help = ref ResourceGuide
+[TextureOverrideReopenHelp]
+hash = fa
+Resource\common\Help = null
+Resource\common\Help = ref ResourceGuide
 )ini"}},true);
  author.start();
  DrawInfo present;present.live=present.presentGraphics=true;
@@ -430,6 +437,13 @@ Resource\common\Notification = ref ResourceGuide
  CHECK_EQ(var(*library,"$\\common\\shown"),1.f);
  CHECK(library->customResources.at("resource\\common\\text").owner==author.resourceOwner);
  CHECK(library->customResources.at("resource\\common\\notification").kind==Ref::Null);
+ const auto& help=library->customResources.at("resource\\common\\help");
+ const auto initialVersion=help.bindingVersion;
+ CHECK(initialVersion!=0);
+ CHECK(!author.draw(drawOf({{"ib",Ref::game(0xaf)}},{"ib"})).unsupported);
+ CHECK_EQ(help.bindingVersion,initialVersion);
+ CHECK(!author.draw(drawOf({{"ib",Ref::game(0xfa)}},{"ib"})).unsupported);
+ CHECK(help.bindingVersion>initialVersion&&help.owner==author.resourceOwner);
  author.releasePublicReferences();
  CHECK(!library->customResources.count("resource\\common\\text"));
  library->frame(3);

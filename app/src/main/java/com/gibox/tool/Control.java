@@ -90,6 +90,11 @@ public final class Control {
     static String loadingFit(JSONObject control){String v=control.optString("loadingFit","original");for(String s:LOADING_FITS)if(s.equals(v))return v;return "original";}
     public static synchronized void setLoadingFit(String pkg,String value)throws Exception{boolean valid=false;for(String s:LOADING_FITS)valid|=s.equals(value);if(!valid)throw new IllegalArgumentException("加载图片比例无效");JSONObject j=load(pkg);j.put("loadingFit",value);save(pkg,j);}
     public static synchronized void setEnabled(String pkg, boolean on) throws Exception { JSONObject j = load(pkg); j.put("enabled", on); save(pkg, j); }
+    public static synchronized void requestGimiGuide(String pkg) throws Exception {
+        JSONObject control = load(pkg);
+        control.put("gimiGuideRequest", control.optLong("gimiGuideRequest", 0) + 1);
+        save(pkg, control);
+    }
     /** Log file verbosity, as in XXMI: disabled / warning / info / debug (control.json "logLevel", read by the game too). */
     public static final String[] LOG_LEVELS = {"disabled", "warning", "info", "debug"};
     public static final String[] LOG_LEVEL_LABELS = {"禁用", "警告", "信息", "调试"};

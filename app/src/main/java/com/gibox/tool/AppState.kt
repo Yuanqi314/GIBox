@@ -673,6 +673,7 @@ class AppState private constructor(private val context: Context) {
         if (change.isNotEmpty()) savePreference("保存") { pkg -> Control.setVariables(pkg, mod.name, change) }
     }
     fun changeLogLevel(level: String) = savePreference("保存") { pkg -> Control.setLogLevel(pkg, level) }
+    fun openGimiGuide() = savePreference("打开 GIMI 指南") { pkg -> Control.requestGimiGuide(pkg) }
     fun exportBones() = save("保存") {
         Control.requestBoneExport(game)
         notifyUser("已通知游戏导出骨骼，校验未通过会自动重试")

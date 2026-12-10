@@ -69,6 +69,7 @@ struct Ref {
  std::shared_ptr<const void> attachmentLease{};
  BufferRef buffer{};
  std::shared_ptr<const void> bufferLease{};
+ uint64_t bindingVersion=0;
  static Ref game(uint32_t h){Ref r;r.kind=Game;r.hash=h;return r;}
  static Ref mod(const std::string& k){Ref r;r.kind=Mod;r.resource=k;return r;}
  static Ref attached(AttachmentRef view){Ref r;r.kind=Attachment;r.hashKnown=false;r.attachment=view;return r;}
@@ -539,6 +540,7 @@ public:
  std::map<std::pair<int,char>,float> params;
  std::map<std::string,Ref> contextBindings;                   // slots set outside a draw (Present, keys)
  ResourceBindings customResources;                           // what `ResourceX = ref ps-t0` left in a [Resource]
+ uint64_t resourceBindingVersion=0;
  std::shared_ptr<Engine> publicScope;
  uint64_t resourceOwner=0;
  uint64_t attachmentScope=0;
@@ -1627,7 +1629,12 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
     r.owner=s.e.resourceOwner;
    }
    if(s.undo){s.undo->remember(refs,to);}
-   refs[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);return;
+   auto& previous=refs.try_emplace(to).first->second;
+   if(r.kind!=Ref::None&&r.kind!=Ref::Null){
+    auto& scope=&refs==&s.e.customResources?s.e:*s.e.publicScope;
+    r.bindingVersion=previous==r?previous.bindingVersion:++scope.resourceBindingVersion;
+   }
+   previous=std::move(r);if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);return;
   }
   if(!s.draw&&s.bindings==&s.e.contextBindings)s.e.limitation(where,"在绘制调用之外设置了槽位（"+to+"）；Android 上没有可保持该绑定的 D3D 上下文");
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};

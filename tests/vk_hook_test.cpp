@@ -2070,6 +2070,35 @@ static void defaultLibraryPackTrial(){
    Page portrait;
    assert(layout(longGuide,params->bytes,rgba,256,96,{720,1600,1080,2400,640,{0,80,0,100}},
                  Mode::Guide,0,portrait)&&portrait.count>1);
+   TintDevice screen;
+   screen.upload.assets={font};
+   PresentAssets assets;
+   assets.image=[](const auto&)->std::optional<unsigned>{return 0;};
+   PresentTextSurface surface{{2376,1080,2376,1080,420,{}}};
+   auto help=migoto::Ref::mod(R"(resource\test\help)");
+   help.owner=12;help.bindingVersion=1;
+   surface.legacyHelp=help;
+   migoto::IssuedDraw textCall;
+   textCall.bindings={{"gs-t113",help},{"gs-t114",migoto::Ref::mod(R"(resource\test\params)")},
+                      {"ps-t100",migoto::Ref::mod(R"(resource\gimiv8\font)")}};
+   const auto open=[&](const IniGeometryAsset& content,const IniGeometryAsset& style){
+    std::string reason;
+    const auto result=presentText(screen,assets,textCall,[&](const auto& ref){return ref==help?content:style;},surface,reason);
+    assert(result&&reason.empty());
+    return *result;
+   };
+   const auto first=open(guide,params);
+   assert(first.geometry&&!first.controls.empty());
+   applyTextAction(screen,nullptr,false,{first.controls.front().rect,first.controls.front().target,unsigned(Control::Close)});
+   assert(!open(guide,params).geometry);
+   ++surface.legacyHelp.bindingVersion;
+   const auto reopened=open(guide,params);
+   assert(reopened.geometry&&reopened.controls.front().target!=first.controls.front().target);
+   auto secondStyle=std::make_shared<IniGeometry>(*params);
+   auto secondText=std::make_shared<IniGeometry>(*guide);
+   const auto otherPanel=open(guide,secondStyle),updated=open(secondText,params);
+   assert(otherPanel.geometry&&otherPanel.controls.front().target!=reopened.controls.front().target);
+   assert(updated.geometry&&updated.controls.front().target!=reopened.controls.front().target);
   }
   assert(program->cpuBuffers->at("resource\\gimiv8\\userguideparams").get()==&params->bytes);
   TintDevice device;

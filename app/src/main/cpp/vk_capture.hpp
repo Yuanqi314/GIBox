@@ -786,6 +786,7 @@ public:
  static constexpr size_t maxShaderDrawSamples=64;
  std::atomic<bool> enabled{false};
  std::atomic<bool> routesReady{true};   // early hooks can record raw uploads while startup model data is loaded
+ std::atomic<bool> openGimiGuide{false};
  std::atomic<bool> allForms{true};   // false (match / collect): the data as uploaded only, one pass over it
  std::atomic<bool> probeOnly{false};
  bool tintHooks=false; // startup only; hooks are never installed by a live setting change
