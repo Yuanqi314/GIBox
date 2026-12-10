@@ -150,6 +150,43 @@ int main(){
  std::string temp=(std::filesystem::temp_directory_path()/"gibox-observe-XXXXXX").string();
  assert(mkdtemp(temp.data()));
  const std::string root=temp,pkg="com.miHoYo.Yuanshen";
+ // Vulkan configuration, live keys and persistence can run without any Unity Engine.
+ {
+  const auto shared=root+"/unknown-build";
+  std::filesystem::create_directories(shared);
+  auto& capture=vkcap::tracker();
+  capture.enabled=true;capture.allSkins=true;capture.renderTextures=true;
+  capture.skinMods={"gpu"};capture.renderMods={"gpu"};capture.routesReady.store(true);
+  const auto file=shared+"/control.json";
+  auto state=[&](bool on,int seq){
+   return "{\"enabled\":"+std::string(on?"true":"false")+
+    ",\"selected\":[\"gpu\"],\"variables\":{\"gpu\":{\"$choice\":2}},\"keys\":{\"gpu\":[{\"seq\":"+
+    std::to_string(seq)+",\"section\":\"KeyCycle\",\"file\":0,\"select\":1}]}}";
+  };
+  VulkanControl control(shared);
+  write(file,state(true,1));control.poll(1000);
+  assert(capture.skinActive(0)&&capture.takeSkinKeys().empty());
+  const auto choices=std::atomic_load(&capture.skinChoices);
+  assert(choices&&choices->values.at("gpu").at("$choice")==2);
+  write(file,state(true,2));control.poll(1100);
+  const auto routed=capture.takeSkinKeys();
+  assert(routed.size()==1&&routed.front().select==1&&routed.front().mod=="gpu");
+  write(file,"{");control.poll(1200);
+  assert(capture.skinActive(0)&&capture.takeSkinKeys().empty());
+  const auto persist=logicPersistFile(shared,"gpu");
+  capture.rememberLogic(persist,{"main",{{"$choice",2}},{}},true);
+  control.poll(2000);
+  assert(exists(persist)&&readLogicPersist(persist,"main",nullptr).at("$choice")==2);
+  write(file,state(false,3));control.poll(2100);
+  write(file,state(true,3));control.poll(2200);
+  assert(capture.skinActive(0)&&capture.takeSkinKeys().empty());
+  assert(JsonParser(text(shared+"/vulkan-status.json")).parse().at("active").boolean);
+  capture.setSkinReplacement(false,true,{});
+  capture.setRenderReplacement(false,{},"original");
+  capture.routesReady.store(true);capture.renderMods.clear();capture.skinMods.clear();
+  capture.enabled=false;capture.allSkins=false;capture.renderTextures=false;
+  std::atomic_store(&capture.skinChoices,std::shared_ptr<const vkcap::SkinChoiceSnapshot>{});
+ }
  Engine e(f->base);e.resolver=resolve;
  Ptr original=f->mesh(),world=f->renderer(original);
  const auto meshOf=[&](Ptr renderer){return f->obj[renderer].mesh;};

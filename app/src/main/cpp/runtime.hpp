@@ -21,11 +21,20 @@ class Runtime {
  public:
  // threaded=false runs all file work inline (host tests); the game uses a background thread so
  // the game thread only makes engine calls.
- Runtime(Engine engine,std::string packageName,std::string privateDir,std::string mediaRoot="/storage/emulated/0/Android/media",bool threaded=true,Texture synthesisIcon={});~Runtime();
+ Runtime(Engine engine,std::string packageName,std::string privateDir,std::string mediaRoot="/storage/emulated/0/Android/media",bool threaded=true,Texture synthesisIcon={},bool externalVulkan=false);~Runtime();
  // Calls must be serial, inside the game's Tick, including shutdown().
  void tick(uint64_t now);void shutdown();
  void synthesisFrame(Ptr controller,uint64_t now)noexcept;
  bool synthesisClick(Ptr event)noexcept;
 };
 std::string loadedBuildId(Ptr base,const void* headers,size_t count,size_t stride);
+// Controls Vulkan MODs independently of the game's Unity Build ID and Tick hook.
+class VulkanControl {
+ struct Impl;std::unique_ptr<Impl> p;
+ public:
+ explicit VulkanControl(std::string shared);
+ ~VulkanControl();
+ void poll(uint64_t now);
+};
+void runVulkanControl(std::string shared);
 }

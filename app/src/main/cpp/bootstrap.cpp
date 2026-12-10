@@ -111,7 +111,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_gibox_tool_NativeBridge_missingLib
 }
 extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv* env,jclass,jstring jp,jstring jd,jbyteArray iconData){try{
  auto pkg=jstringValue(env,jp),priv=jstringValue(env,jd);auto icon=readSynthesisIcon(env,iconData);if(env->ExceptionCheck())return;ms::require(pkg=="com.miHoYo.Yuanshen"||pkg=="com.miHoYo.ys.bilibili"||pkg=="com.miHoYo.GenshinImpact","不支持的包名");if(started.exchange(true))return;
- // Prepare Vulkan even in Unity mode so the backend switch can take effect in the running game.
+ bool vulkanInstalled=false;
  {auto mode=ms::vkcap::Mode::Off;std::vector<uint32_t> probes;std::vector<std::string> selected;bool paimonTint=false,master=false,skinned=false,sharedSkins=false;std::string paimonTextureMod;
   std::string loadingFit;std::vector<std::string> compatibility;
   auto& tracker=ms::vkcap::tracker();std::string detail;bool installed=false;
@@ -185,8 +185,11 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
    }catch(const std::exception& e){bootLog(pkg,"vulkan-reload-error",e.what());}
   }
   bootLog(pkg,installed?"vulkan-capture":"vulkan-capture-disabled",installed?"已安装："+detail+"（索引采集模式 "+ms::vkcap::modeName(mode)+"）":detail);
+  vulkanInstalled=installed;
  }
- std::thread([pkg,priv,icon=std::move(icon)]() mutable{try{bootStatus(pkg,"waiting","等待 libyuanshen.so");Image image;for(unsigned n=0;n<480&&!image.base;n++){dl_iterate_phdr(findImage,&image);if(!image.base)std::this_thread::sleep_for(std::chrono::milliseconds(500));}ms::require(image.base!=0,"等待 libyuanshen.so 加载超时");
+ if(vulkanInstalled){std::thread(ms::runVulkanControl,sharedDir(pkg)).detach();}
+ else{std::error_code ec;std::filesystem::remove(sharedDir(pkg)+"/vulkan-status.json",ec);}
+ std::thread([pkg,priv,vulkanInstalled,icon=std::move(icon)]() mutable{try{bootStatus(pkg,"waiting","等待 libyuanshen.so");Image image;for(unsigned n=0;n<480&&!image.base;n++){dl_iterate_phdr(findImage,&image);if(!image.base)std::this_thread::sleep_for(std::chrono::milliseconds(500));}ms::require(image.base!=0,"等待 libyuanshen.so 加载超时");
  auto actual=ms::loadedBuildId(image.base,image.ph,image.count,sizeof(ElfW(Phdr)));if(!ms::abi::select(actual)){bootStatus(pkg,"buildid-mismatch","实际 Build ID："+actual);return;}
  // UID hiding: hooked only when "hideUid" is on at this start. Each address must be inside an executable segment and
  // start a function body (not a B to elsewhere: hooking a 4-byte wrapper would write over the next method).
@@ -205,7 +208,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
  if(*ms::abi::pendingRequired){bootStatus(pkg,"offsets-pending",std::string("此版本还缺偏移：")+ms::abi::pendingRequired);return;}
  ms::Engine engine(image.base);
  bool hasSynthesisIcon=!icon.pixels.empty();
- auto rt=std::make_unique<ms::Runtime>(std::move(engine),pkg,priv,"/storage/emulated/0/Android/media",true,std::move(icon));
+ auto rt=std::make_unique<ms::Runtime>(std::move(engine),pkg,priv,"/storage/emulated/0/Android/media",true,std::move(icon),vulkanInstalled);
  // Publish before Dobby makes Tick executable through its trampoline.
  runtime=std::move(rt);published.store(runtime.get(),std::memory_order_release);
  int result=DobbyInstrument(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::tick)),onTick);

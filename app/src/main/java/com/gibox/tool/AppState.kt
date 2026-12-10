@@ -364,7 +364,8 @@ class AppState private constructor(private val context: Context) {
     private fun gameRenderingRecently(): Boolean {
         val time = System.currentTimeMillis()
         if (Control.GAMES.any { pkg ->
-                val modified = File(Control.shared(pkg), "status.json").lastModified()
+                val modified = maxOf(File(Control.shared(pkg), "status.json").lastModified(),
+                    File(Control.shared(pkg), "vulkan-status.json").lastModified())
                 modified > 0L && time - modified < 15_000L
             }) return true
         return runCatching {

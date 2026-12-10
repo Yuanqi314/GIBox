@@ -199,12 +199,20 @@ public final class Control {
     }
     public static Status status(String pkg) {
         Status st = new Status();
+        JSONObject j = new JSONObject();
         try {
-            JSONObject j = new JSONObject(new String(Files.readAllBytes(new File(shared(pkg), "status.json").toPath()), StandardCharsets.UTF_8));
+            j = new JSONObject(new String(Files.readAllBytes(new File(shared(pkg), "status.json").toPath()), StandardCharsets.UTF_8));
             st.loaded = true; st.state = j.optString("state", ""); st.detail = j.optString("detail", ""); st.scan = j.optString("scan", ""); st.model = j.optString("model", ""); st.characterId = j.optInt("characterId", 0);
             JSONArray a = j.optJSONArray("models"); if (a != null) for (int i = 0; i < a.length(); i++) st.models.add(a.optString(i));
             st.boneRefreshRequest = j.optLong("boneRefreshRequest", 0); st.boneRefreshCharacter = j.optInt("boneRefreshCharacter", 0);
             st.boneRefreshState = j.optString("boneRefreshState", ""); st.boneRefreshDetail = j.optString("boneRefreshDetail", "");
+        } catch (Exception ignored) {}
+        try {
+            File vulkan = new File(shared(pkg), "vulkan-status.json");
+            if (System.currentTimeMillis() - vulkan.lastModified() < 15_000L)
+                j = new JSONObject(new String(Files.readAllBytes(vulkan.toPath()), StandardCharsets.UTF_8));
+        } catch (Exception ignored) {}
+        try {
             JSONObject keys = j.optJSONObject("keys");
             if (keys != null) for (java.util.Iterator<String> it = keys.keys(); it.hasNext(); ) {
                 String model = it.next(); JSONArray list = keys.optJSONArray(model); if (list == null) continue; List<KeyState> out = new ArrayList<>();

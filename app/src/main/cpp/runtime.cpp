@@ -104,6 +104,88 @@ void writeSkeleton(const std::string& root,const std::string& name,bool replace,
  require(text(file)==json,"骨骼记录回读校验失败");
 }
 void writeAtomic(const std::string& file,const std::string& body){write(file+".tmp",body);std::filesystem::rename(file+".tmp",file);}
+void vulkanLog(const std::string& shared,const std::string& event,const std::string& detail) noexcept {
+ try {
+  const auto level=levelOf(event);
+  if(int(level)>=logThresholdOf(shared)){appendLog(shared,logLine("vulkan-control",level,event+' '+detail));}
+ } catch(const std::exception&) {}
+}
+void vulkanSettings(const ControlState& ctl,bool openGuide,bool choicesChanged,bool finishLogic){
+ auto& capture=vkcap::tracker();
+ std::unique_lock<std::shared_mutex> lock(capture.registryMutex);
+ if(openGuide||!ctl.enabled){capture.openGimiGuide.store(openGuide,std::memory_order_relaxed);}
+   if(capture.renderTextures)capture.setRenderReplacement(ctl.enabled,ctl.selected,ctl.loadingFit);
+   if(choicesChanged||!std::atomic_load(&capture.skinChoices))capture.setSkinChoices(ctl.variables,ctl.variableEdits);
+   if(capture.allSkins){
+    capture.setSkinReplacement(ctl.enabled,true,ctl.selected);
+    if(finishLogic&&!ctl.enabled){capture.publishLogicStatus({});capture.takeSkinKeys();}
+   }else capture.setPaimonReplacement(ctl.enabled,ctl.tex.paimonTint,capture.skinnedModel?ctl.tex.paimonMeshMod:ctl.tex.paimonTextureMod);
+
+}
+ bool flushLogicPersist(const std::string& shared){
+  auto& capture=vkcap::tracker();
+  const auto dir=shared+"/logic-persist/";
+  const auto saves=capture.logicSaves(dir);
+  for(const auto& [file,state]:saves){
+   const auto label=std::filesystem::path(file).stem().string();
+   try{
+    std::filesystem::create_directories(dir);
+    writeAtomic(file,logicPersistText(state->main,state->values,state->appEdits));
+    capture.logicWritten(file,state);
+    vulkanLog(shared,"logic-persist-saved",label+"：已保存持久变量 "+std::to_string(state->values.size())+" 个");
+   }catch(const std::exception& ex){vulkanLog(shared,"logic-persist-error",label+"："+ex.what());}
+  }
+  return !saves.empty();
+ }
+void routeVulkanKeys(const ControlState& ctl,std::map<std::string,long long>& keySeen){
+  auto& capture=vkcap::tracker();
+  if(ctl.keys.empty()||!capture.allSkins||!capture.routesReady.load(std::memory_order_acquire))return;
+  std::vector<vkcap::SkinKey> keys;
+  for(const auto& [mod,input]:ctl.keys){
+   auto& seen=keySeen[mod];
+   if(std::none_of(input.begin(),input.end(),[&](const auto& key){return key.seq>seen;}))continue;
+   const bool active=ctl.enabled&&std::find(ctl.selected.begin(),ctl.selected.end(),mod)!=ctl.selected.end();
+   if(active&&!capture.hasSkin(mod)&&!capture.ownsRenderMod(mod))continue;
+   for(const auto& key:input){
+    if(key.seq<=seen)continue;
+    seen=key.seq;
+    if(active){keys.push_back({mod,key.section,key.file,key.select,key.hold,key.back});}
+   }
+  }
+  if(!keys.empty()){capture.queueSkinKeys(std::move(keys));}
+ }
+std::string logicStatusJson(std::string json,const ControlState& ctl){
+  auto logic=ctl.enabled?vkcap::tracker().logicStatus():std::map<std::string,vkcap::ModelLogicStatus>{};
+  std::string ks,vars;
+  auto keysOf=[&](const auto& name,const auto& keys){
+   std::string one;
+   for(const auto& k:keys)one+=std::string(one.empty()?"":",")+"{\"file\":"+std::to_string(k.file)+",\"section\":"+quote(k.name)+",\"current\":"+std::to_string(k.current)+",\"active\":"+(k.active?"true":"false")+",\"matches\":"+(k.matches?"true":"false")+"}";
+   ks+=std::string(ks.empty()?"":",")+quote(name)+":["+one+"]";
+  };
+  for(const auto& [name,model]:logic){
+   if(std::find(ctl.selected.begin(),ctl.selected.end(),name)==ctl.selected.end())continue;
+   keysOf(name,model.keys);
+   std::string values;
+   for(const auto& [var,value]:model.variables){values+=(values.empty()?"":",")+quote(var)+":"+std::to_string(value);}
+   vars+=(vars.empty()?"":",")+quote(name)+":{"+values+"}";
+  }
+ json.pop_back();
+ return json+",\"keys\":{"+ks+"},\"liveVariables\":{"+vars+"}}";
+}
+struct VulkanControlState {
+ ControlState ctl;
+ std::map<std::string,long long> keys;
+ bool initialized=false;
+ void apply(ControlState next){
+  if(!initialized){for(const auto& [name,events]:next.keys)for(const auto& event:events){keys[name]=std::max(keys[name],event.seq);}}
+  const bool open=initialized&&next.enabled&&next.gimiGuideRequest>ctl.gimiGuideRequest;
+  const bool choices=next.variables!=ctl.variables||next.variableEdits!=ctl.variableEdits;
+  const bool finish=ctl.selected!=next.selected||(ctl.enabled&&!next.enabled);
+  ctl=std::move(next);initialized=true;
+  vulkanSettings(ctl,open,choices,finish);
+ }
+ void route(){routeVulkanKeys(ctl,keys);}
+};
 
 // Background thread for all file work. With threaded=false every job runs inline (host tests).
 class Worker {
@@ -121,6 +203,69 @@ class Worker {
  void stop(){if(!threaded)return;{std::lock_guard<std::mutex> l(m);stopping=true;}cv.notify_all();if(thread.joinable())thread.join();}
  ~Worker(){stop();}
 };
+}
+
+struct VulkanControl::Impl {
+ explicit Impl(std::string path):shared(std::move(path)){}
+ std::string shared,raw,lastStatus,parseError,runtimeError;
+ VulkanControlState control;
+ uint64_t scanAt=0,saveAt=0,statusAt=0,perfAt=0;
+
+ void poll(uint64_t now){
+  try {
+   const auto file=shared+"/control.json";
+   const auto body=exists(file)?text(file):std::string{};
+   if(body!=raw||!control.initialized){
+    control.apply(body.empty()?ControlState{}:parseControl(body));
+    raw=body;scanAt=0;
+   }
+   parseError.clear();
+  } catch(const std::exception& ex){
+   if(parseError!=ex.what()){parseError=ex.what();vulkanLog(shared,"vulkan-control-error",parseError);}
+  }
+
+  try {
+#ifndef GIBOX_HOST_TEST
+   if(vkcap::tracker().hotReload){
+    if(now>=scanAt){
+     scanAt=now+250;
+     try {vkhook::stageVulkanRegistry(shared,control.ctl.selected,control.ctl.tex.vulkanCompatibility);}
+     catch(const std::exception& ex){vulkanLog(shared,"vulkan-reload-error",ex.what());}
+    }
+    for(const auto& line:vkhook::publishVulkanRegistry(control.ctl.enabled,control.ctl.selected,control.ctl.tex.vulkanCompatibility,control.ctl.loadingFit)){
+     const auto split=line.find(' ');
+     vulkanLog(shared,line.substr(0,split),split==std::string::npos?std::string{}:line.substr(split+1));
+    }
+   }
+#endif
+   control.route();
+   if(now>=saveAt){saveAt=now+1000;flushLogicPersist(shared);}
+   const auto status=logicStatusJson("{\"active\":true}",control.ctl);
+   if(status!=lastStatus||now>=statusAt){
+    std::filesystem::create_directories(shared);
+    writeAtomic(shared+"/vulkan-status.json",status);lastStatus=status;statusAt=now+5000;
+   }
+   auto& perf=vkcap::tracker().perf;
+   if(perf.enabled.load(std::memory_order_relaxed)&&now>=perfAt){
+    if(perfAt){vulkanLog(shared,"vulkan-perf",perf.report());}
+    perfAt=now+5000;
+   }
+   runtimeError.clear();
+  } catch(const std::exception& ex){
+   if(runtimeError!=ex.what()){runtimeError=ex.what();vulkanLog(shared,"vulkan-control-error",runtimeError);}
+  }
+ }
+};
+
+VulkanControl::VulkanControl(std::string shared):p(std::make_unique<Impl>(std::move(shared))){}
+VulkanControl::~VulkanControl()=default;
+void VulkanControl::poll(uint64_t now){p->poll(now);}
+void runVulkanControl(std::string shared){
+ VulkanControl control(std::move(shared));
+ for(;;){
+  control.poll(clockMs());
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+ }
 }
 
 std::string loadedBuildId(Ptr base,const void* headers,size_t count,size_t stride){
@@ -184,10 +329,11 @@ struct Runtime::Impl {
  const pcdb::DeviceMap* deviceMap(){if(matchDirty){matchDirty=false;auto m=std::make_shared<pcdb::DeviceMap>();m->base=bundledMap.get();if(devMap)for(auto& kv:devMap->byIb)m->byIb[kv.first]=kv.second;matchMap=m;}
   return matchMap&&!matchMap->empty()?matchMap.get():nullptr;}
  struct TexDiagSeen {std::string key;texdiag::Renderer info;};std::map<Ptr,TexDiagSeen> texDiagSeen;std::map<std::string,std::string> texDiagLogged,texDiagMatched;
+ bool externalVulkan;
  Worker worker;  // last member: destroyed (joined) first, while everything it touches still exists
 
- Impl(Engine x,std::string p,std::string d,std::string media,bool threaded,Texture icon):e(std::move(x)),
-  synthesis(e,std::move(icon),[this](const std::string& event,const std::string& message){log(event,message);}),pkg(std::move(p)),priv(std::move(d)),worker(threaded){
+ Impl(Engine x,std::string p,std::string d,std::string media,bool threaded,Texture icon,bool external):e(std::move(x)),
+  synthesis(e,std::move(icon),[this](const std::string& event,const std::string& message){log(event,message);}),pkg(std::move(p)),priv(std::move(d)),externalVulkan(external),worker(threaded){
   require(pkg=="com.miHoYo.Yuanshen"||pkg=="com.miHoYo.ys.bilibili"||pkg=="com.miHoYo.GenshinImpact","不支持的包名");shared=media+"/"+pkg+"/GIBox";modelRoot=shared+"/models";boneRoot=shared+"/skeletons";
   for(auto& s:{priv,shared,modelRoot,boneRoot})std::filesystem::create_directories(s);
   logLevel.store(logThresholdOf(shared));
@@ -203,42 +349,14 @@ struct Runtime::Impl {
 
  // ---------------------------------------------------------------- worker side
  uint64_t logicPersistAt=0;
-#ifndef GIBOX_HOST_TEST
- uint64_t vulkanScanAt=0;ControlState workerControl;
-#endif
- bool flushLogicPersist(){
-  auto& capture=vkcap::tracker();
-  const auto dir=shared+"/logic-persist/";
-  const auto saves=capture.logicSaves(dir);
-  for(const auto& [file,state]:saves){
-   const auto label=std::filesystem::path(file).stem().string();
-   try{
-    std::filesystem::create_directories(dir);
-    writeAtomic(file,logicPersistText(state->main,state->values,state->appEdits));
-    capture.logicWritten(file,state);
-    log("logic-persist-saved",label+"：已保存持久变量 "+std::to_string(state->values.size())+" 个");
-   }catch(const std::exception& ex){log("logic-persist-error",label+"："+ex.what());}
-  }
-  return !saves.empty();
- }
  void workerTick(uint64_t now){
-  if(now>=logicPersistAt&&flushLogicPersist()){logicPersistAt=now+1000;}
+  if(!externalVulkan&&now>=logicPersistAt&&flushLogicPersist(shared)){logicPersistAt=now+1000;}
   if(now>=controlAt){controlAt=now+100;try{auto file=shared+"/control.json";if(exists(file)){auto raw=text(file);if(raw!=controlRaw){controlRaw=raw;scanAt=0;
      // A file caught while the App replaces it reads cut short ("JSON EOF", 0.7.52 log): read again next time, and
      // report only the same text failing twice.
      try{auto c=parseControl(raw);
-#ifndef GIBOX_HOST_TEST
-      workerControl=c;
-#endif
       controlBad.clear();logLevel.store(c.logLevel);uid::on.store(c.hideUid);cameraFade::mode.store(c.cameraFadeMode);std::lock_guard<std::mutex> l(sm);pendingControl=c;controlError.clear();}
      catch(const std::exception& ex){if(raw!=controlBad){controlBad=raw;controlRaw.clear();}else{std::lock_guard<std::mutex> l(sm);controlError=ex.what();}}}}}catch(const std::exception&){}}
-#ifndef GIBOX_HOST_TEST
-  if(now>=vulkanScanAt){
-   vulkanScanAt=now+250;
-   try{vkhook::stageVulkanRegistry(shared,workerControl.selected,workerControl.tex.vulkanCompatibility);}
-   catch(const std::exception& ex){log("vulkan-reload-error",ex.what());}
-  }
-#endif
   if(now>=scanAt){scanAt=now+1000;try{auto list=scanModels(modelRoot,scanCache);std::lock_guard<std::mutex> l(sm);scanned=std::move(list);scannedFresh=true;}catch(const std::exception&){}}
   if(now>=texDiagScanAt){texDiagScanAt=now+2000;textureDiagScan();
    try{auto file=shared+"/skeleton-policy.json";auto st=exists(file)?stampOf(file):std::string();if(st!=bonePolicyStamp){
@@ -1320,24 +1438,8 @@ struct Runtime::Impl {
    else if(libraryPending.count(ch.config)){refreshState="saving";refreshDetail="骨骼已通过校验，正在保存并回读检查";}
    else{refreshState=exportLodWait?"waiting-full-mesh":libraryError.count(ch.config)?"retrying":"capturing";refreshDetail=exportWait;}
   }
-  // The keys of each model the logic core runs: a cycle's current preset, an activate key in effect, a toggle / hold on.
-  // Only the rest of the status goes to the log: a key the mod's own program moves would otherwise log every change.
-  auto logic=ctl.enabled?vkcap::tracker().logicStatus():std::map<std::string,vkcap::ModelLogicStatus>{};
-  std::string ks,vars;
-  auto keysOf=[&](const auto& name,const auto& keys){
-   std::string one;
-   for(const auto& k:keys)one+=std::string(one.empty()?"":",")+"{\"file\":"+std::to_string(k.file)+",\"section\":"+quote(k.name)+",\"current\":"+std::to_string(k.current)+",\"active\":"+(k.active?"true":"false")+",\"matches\":"+(k.matches?"true":"false")+"}";
-   ks+=std::string(ks.empty()?"":",")+quote(name)+":["+one+"]";
-  };
-  for(const auto& [name,model]:logic){
-   if(std::find(ctl.selected.begin(),ctl.selected.end(),name)==ctl.selected.end())continue;
-   keysOf(name,model.keys);
-   std::string values;
-   for(const auto& [var,value]:model.variables){values+=(values.empty()?"":",")+quote(var)+":"+std::to_string(value);}
-   vars+=(vars.empty()?"":",")+quote(name)+":{"+values+"}";
-  }
-  s.pop_back();s+=",\"boneRefreshRequest\":"+std::to_string(ctl.refreshBones)+",\"boneRefreshCharacter\":"+std::to_string(ctl.refreshBonesCharacter)+",\"boneRefreshState\":"+quote(refreshState)+",\"boneRefreshDetail\":"+quote(refreshDetail)+"}";
-  std::string full=s;full.pop_back();full+=",\"keys\":{"+ks+"},\"liveVariables\":{"+vars+"}}";
+   s.pop_back();s+=",\"boneRefreshRequest\":"+std::to_string(ctl.refreshBones)+",\"boneRefreshCharacter\":"+std::to_string(ctl.refreshBonesCharacter)+",\"boneRefreshState\":"+quote(refreshState)+",\"boneRefreshDetail\":"+quote(refreshDetail)+"}";
+  const auto full=externalVulkan?s:logicStatusJson(s,ctl);
   if(full==lastStatus&&tickAt<statusHeartbeatAt)return;
   lastStatus=full;statusHeartbeatAt=tickAt+5000;
   if(s!=lastStatusLogged){lastStatusLogged=s;log(state,detail);}
@@ -1378,34 +1480,12 @@ struct Runtime::Impl {
    const bool choicesChanged=ctl.variables!=control->variables||ctl.variableEdits!=control->variableEdits;
    const bool finishLogic=(ctl.enabled&&!control->enabled)||ctl.selected!=control->selected;
    ctl=std::move(*control);synthesis.setEnabled(ctl.synthesisButton);
-   auto& capture=vkcap::tracker();
-   if(openGuide||!ctl.enabled){capture.openGimiGuide.store(openGuide,std::memory_order_relaxed);}
-   if(capture.renderTextures)capture.setRenderReplacement(ctl.enabled,ctl.selected,ctl.loadingFit);
-   if(choicesChanged||!std::atomic_load(&capture.skinChoices))capture.setSkinChoices(ctl.variables,ctl.variableEdits);
-   if(capture.allSkins){
-    capture.setSkinReplacement(ctl.enabled,true,ctl.selected);
-    if(finishLogic&&!ctl.enabled){capture.publishLogicStatus({});capture.takeSkinKeys();}
-   }else capture.setPaimonReplacement(ctl.enabled,ctl.tex.paimonTint,capture.skinnedModel?ctl.tex.paimonMeshMod:ctl.tex.paimonTextureMod);
-   if(finishLogic)worker.post([this]{flushLogicPersist();});
-  }
-  if(!error.empty())log("control-error",error);
- }
- void routeVulkanKeys(){
-  auto& capture=vkcap::tracker();
-  if(ctl.keys.empty()||!capture.allSkins||!capture.routesReady.load(std::memory_order_acquire))return;
-  std::vector<vkcap::SkinKey> keys;
-  for(const auto& [mod,input]:ctl.keys){
-   auto& seen=keySeen[mod];
-   if(std::none_of(input.begin(),input.end(),[&](const auto& key){return key.seq>seen;}))continue;
-   const bool active=ctl.enabled&&std::find(ctl.selected.begin(),ctl.selected.end(),mod)!=ctl.selected.end();
-   if(active&&!capture.hasSkin(mod)&&!capture.ownsRenderMod(mod))continue;
-   for(const auto& key:input){
-    if(key.seq<=seen)continue;
-    seen=key.seq;
-    if(active){keys.push_back({mod,key.section,key.file,key.select,key.hold,key.back});}
+   if(!externalVulkan){
+    vulkanSettings(ctl,openGuide,choicesChanged,finishLogic);
+    if(finishLogic)worker.post([this]{flushLogicPersist(shared);});
    }
   }
-  if(!keys.empty()){capture.queueSkinKeys(std::move(keys));}
+  if(!error.empty())log("control-error",error);
  }
  // The step a failing tick was in, for tick-error (0.7.106: a whole minute of "托管数组超出上限" said nothing more).
  const char* tickPhase="";std::string tickErrorSaid;uint64_t tickErrorAt=0,perfReportAt=0;unsigned tickErrorRepeats=0;
@@ -1415,18 +1495,13 @@ struct Runtime::Impl {
   try{
    if(!tickTid.load())tickTid.store(threadId());
    auto& perf=vkcap::tracker().perf;
-   if(perf.enabled.load(std::memory_order_relaxed)&&now>=perfReportAt){
+   if(!externalVulkan&&perf.enabled.load(std::memory_order_relaxed)&&now>=perfReportAt){
     if(perfReportAt){log("vulkan-perf",perf.report());}
     perfReportAt=now+5000;
    }
    tickPhase="读取文件与当前角色";if(!worker.background()){workerTick(now);}consume();synthesis.collect();ch=current();tickPhase="骨骼库与预览";
    if(ch.config!=shownCharacter){shownCharacter=ch.config;log("character",ch.entity?std::to_string(ch.config):std::string("无"));}
-#ifndef GIBOX_HOST_TEST
-   for(const auto& line:vkhook::publishVulkanRegistry(ctl.enabled,ctl.selected,ctl.tex.vulkanCompatibility,ctl.loadingFit)){
-    const auto split=line.find(' ');log(line.substr(0,split),line.substr(split+1));
-   }
-#endif
-   routeVulkanKeys();
+   if(!externalVulkan)routeVulkanKeys(ctl,keySeen);
    try{textureDiagTick(now);}catch(const std::exception& ex){log("texture-diag-unsupported",std::string("本轮诊断中止：")+ex.what());}
    try{ibHashTick(now);}catch(const std::exception& ex){log("ib-capture",std::string("本轮中止：")+ex.what());}
    try{captureTick(now);}catch(const std::exception& ex){log("hash-capture",std::string("本轮中止：")+ex.what());}
@@ -1456,11 +1531,11 @@ struct Runtime::Impl {
    status("error",what,{},{what});}
   inTick=false;}
 };
-Runtime::Runtime(Engine e,std::string pkg,std::string priv,std::string media,bool threaded,Texture icon):p(std::make_unique<Impl>(std::move(e),std::move(pkg),std::move(priv),std::move(media),threaded,std::move(icon))){}
+Runtime::Runtime(Engine e,std::string pkg,std::string priv,std::string media,bool threaded,Texture icon,bool externalVulkan):p(std::make_unique<Impl>(std::move(e),std::move(pkg),std::move(priv),std::move(media),threaded,std::move(icon),externalVulkan)){}
 Runtime::~Runtime()=default; // Engine cleanup requires shutdown() on the game thread; the worker is joined here.
 void Runtime::tick(uint64_t now){p->tick(now);}
 void Runtime::shutdown(){
- p->worker.post([impl=p.get()]{impl->flushLogicPersist();});
+ if(!p->externalVulkan)p->worker.post([impl=p.get()]{flushLogicPersist(impl->shared);});
  p->synthesis.setEnabled(false);
  try{p->lodUnpinAll("运行时关闭");}catch(const std::exception&){}
  p->sceneClear(p->sceneListRoots);p->sceneList.clear();
