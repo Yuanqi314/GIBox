@@ -1097,8 +1097,28 @@ static void temporaryGroupBudgetTrial(){
  assert(dual.layers[0].material[0]==first&&dual.layers[0].material[0]!=dual.layers[1].material[0]);
  assert(dual.layers[0].depth!=dual.layers[1].depth&&dual.layers[0].depthSample==dual.layers[1].depthSample);
  assert(dual.layers[0].lighting==dual.layers[1].lighting&&single.layers[0].lighting==dual.layers[0].lighting);
- for(unsigned frame=0;frame<600;++frame){assert(two());tick(144ull<<20);}
+ DeferredRecording secondMod;
+ for(unsigned frame=0;frame<600;++frame){
+  assert(two()&&requestTransparencyLayers(dev,command,secondMod,2));
+  tick(144ull<<20);
+ }
+ assert(secondMod.layers[1].depth==dual.layers[1].depth);
  assert(allocated==13&&submits==2);
+ // A resolution change while the previous group's references are still in flight
+ // must reject the entire new group under pressure and leave the previous data resident.
+ command.targets.area.extent={2200,1000};
+ targetFrame.size=command.targets.area.extent;
+ for(const auto& [view,generation]:targetFrame.views){
+  assert(dev.targets.views.at(view).generation==generation);
+  dev.targets.images.at(dev.targets.views.at(view).image).size=targetFrame.size;
+ }
+ const auto oldPeak=dev.temporaryImageBytes;
+ DeferredRecording resized;
+ for(unsigned frame=0;frame<600;++frame){
+  assert(!requestTransparencyLayers(dev,command,resized,2));
+  tick(144ull<<20);
+ }
+ assert(allocated==13&&submits==2&&dev.temporaryImageBytes==oldPeak);
  for(const auto& [key,image]:dev.temporaryImages)releaseTemporaryImage(device,dev,image.gpu);
  assert(dev.temporaryImageBytes==0);
  std::cout<<"Vulkan temporary groups: PASS (600 rejected frames without reallocating, existing layer reused, 600 ready frames)\n";
@@ -2532,7 +2552,7 @@ drawindexedinstanced = auto
                                                 {bones,0,64ull*seen.bones},{output,0,40ull*seen.vertices}}};
  skin.storage=fake<VkDescriptorSetLayout>(906);skin.uniform=fake<VkDescriptorSetLayout>(907);skin.pool=fake<VkDescriptorPool>(908);
  auto& gpu=skin.profiles[1];gpu.count=fake<VkDescriptorSet>(902);
- skin.sharedRemaps[{output,bones,1,0,64ull*seen.bones,0}]=fake<VkDescriptorSet>(909);
+ skin.sharedRemaps[{output,bones,1,0,64ull*seen.bones,0,0,0}]=fake<VkDescriptorSet>(909);
  upCmdPipelineBarrier=+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){};
  static unsigned dispatches=0;
  upCmdDispatch=+[](VkCommandBuffer,uint32_t x,uint32_t y,uint32_t z){assert(x==1&&y==1&&z==1);++dispatches;};
@@ -3870,7 +3890,7 @@ static void earlySkinTrial(){
  dev.skin.sharedOutput.at({output,91}).buffer={fake<VkBuffer>(9033),{},40,40};
  dev.skin.pool=fake<VkDescriptorPool>(9034);dev.skin.storage=fake<VkDescriptorSetLayout>(9035);dev.skin.uniform=fake<VkDescriptorSetLayout>(9036);
  dev.skin.profiles[0].count=fake<VkDescriptorSet>(9037);
- dev.skin.sharedRemaps[{output,palette,91,0,64,0}]=fake<VkDescriptorSet>(9038);
+ dev.skin.sharedRemaps[{output,palette,91,0,64,0,0,0}]=fake<VkDescriptorSet>(9038);
  static unsigned modDispatches=0;
  upCmdDispatch=+[](VkCommandBuffer,uint32_t x,uint32_t y,uint32_t z){assert(x==1&&y==1&&z==1);++modDispatches;};
  upCmdPipelineBarrier=+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){};
@@ -3911,25 +3931,39 @@ static void skinWorkTrial(){
 static void selectedSkinVerticesTrial(){
  using ms::vkcap::SkinChoiceSnapshot;
  SharedSkin skin;
- skin.mesh->vertices=256;skin.mesh->indexBytes=2;skin.mesh->indices={4,0,63,0,65,0,127,0,240,0,250,0};
- const ms::When left{{"$look"},{{0}}},right{{"$look"},{{1}}};
- skin.variants.vars={{"$look",{0,1}}};skin.variants.defaults["$look"]=1;
+ skin.mesh->vertices=512;skin.mesh->indexBytes=2;skin.mesh->indices={4,0,63,0,65,0,127,0,240,1,250,1};
+ const ms::When left{{"$look"},{{0}}},right{{"$look"},{{1},{2}}};
+ skin.variants.vars={{"$look",{0,1,2}}};skin.variants.defaults["$look"]=1;
  skin.iniDraws={{{{0,2},left},{{4,2},right}},{{{2,2},left}}};
- for(auto& rows:skin.iniDraws)for(auto& row:rows){row.vertexEnd=packedRowVertexEnd(*skin.mesh,row.range);}
+ for(auto& rows:skin.iniDraws)for(auto& row:rows){row.vertices=packedRowVertices(*skin.mesh,row.range);}
  auto& capture=T();
  const auto names=capture.skinMods;
- capture.skinMods={"Static Geometry"};
- const auto first=std::make_shared<const SkinChoiceSnapshot>(SkinChoiceSnapshot{{{"Static Geometry",{{"$look",0}}}},{}});
- const auto second=std::make_shared<const SkinChoiceSnapshot>(SkinChoiceSnapshot{{{"Static Geometry",{{"$look",1}}}},{}});
+ capture.skinMods={"Static Geometry","Other"};
+ const auto choose=[](int look,int other){
+  return std::make_shared<const SkinChoiceSnapshot>(SkinChoiceSnapshot{
+   {{{"Static Geometry"},{{"$look",look}}},{"Other",{{"$look",other}}}},{}});
+ };
+ const auto leftChoice=choose(0,0),rightChoice=choose(1,0);
  SharedGpuSkin gpu;
- assert(selectedSkinVertices(gpu,skin,0,first)==128);
- assert(selectedSkinVertices(gpu,skin,0,second)==256);
- const SkinProduction partial{1,fake<VkBuffer>(777),first};
- assert(partial.covers(first)&&!partial.covers(second)&&!partial.covers({}));
+ const auto leftRange=skinVertexDemand(gpu,skin,0,leftChoice);
+ assert(leftRange.first==4&&leftRange.end==128);
+ const auto rightRange=skinVertexDemand(gpu,skin,0,rightChoice);
+ const auto window=skinStorageWindow(rightRange,512,256);
+ assert(rightRange.first==496&&rightRange.end==507&&window.first==480&&window.end==507);
+ const SkinProduction partial{1,fake<VkBuffer>(777),window};
+ assert(partial.coverage.covers(skinVertexDemand(gpu,skin,0,choose(2,1))));
+ assert(partial.coverage.covers(skinVertexDemand(gpu,skin,0,choose(1,2))));
+ assert(!partial.coverage.covers(leftRange));
+ assert(skinVertexDemand(gpu,skin,0,leftChoice,1).end==128);
  skin.presentDrivenGeometry=true;
- assert(selectedSkinVertices(gpu,skin,0,first)==256);
+ assert(skinVertexDemand(gpu,skin,0,leftChoice).end==512);
+ // A converted real-time rule can select any subrange of its pre-validated rows.
+ skin.liveVertexBounds={rightRange,{}};
+ const auto live=skinVertexDemand(gpu,skin,0,leftChoice);
+ assert(live.first==rightRange.first&&live.end==rightRange.end);
+ assert(skinStorageWindow(live,512,0).end==512);
  capture.skinMods=names;
- std::cout<<"Vulkan skin coverage: PASS (256 to 128 vertices, all static slots, guarded pose, full dynamic fallback)\n";
+ std::cout<<"Vulkan skin coverage: PASS (leading and trailing trim, unrelated MOD, material-only choice, bounded live INI)\n";
 }
 static void skinDescriptorRangesTrial(){
  using namespace ms::vkcap;
@@ -4013,8 +4047,11 @@ static void skinGateArgumentsTrial(){
  applySkinGate(page,gate,false);
  assert((*slots)[0][1]==2);
  plan.attachments.before.emplace_back(TimedAttachmentOperation{0,0,RecordedTemporaryClear{}});
+ plan.attachments.after.emplace_back(TimedAttachmentOperation{0,0,RecordedBufferCopy{}});
  assert(!skinGateArguments(plan,caller,false,false));
+ assert(skinGateEffects(plan)==(skinBranchBit(SkinBranch::Clear)|skinBranchBit(SkinBranch::BufferCopy)));
  plan.attachments.before.clear();
+ plan.attachments.after.clear();
  plan.skip=false;plan.bindings=1;plan.originalAfter=1;
  auto& procedural=plan.draws.emplace_back();
  procedural.instances.procedural=migoto::DrawArguments{false,3,1,7,0,0};
@@ -4027,7 +4064,34 @@ static void skinGateArgumentsTrial(){
  assert(slots&&slots->size()==4);
  assert((*slots)[1]==(SkinGateSlot{3,1,7,0,0})&&(*slots)[2]==(*slots)[0]&&(*slots)[3][0]==0);
  plan.draws[1].dispatch=std::make_unique<TextureExecution::Dispatch>();
- assert(!skinGateArguments(plan,caller,false,true));
+ assert(!skinGateArguments(plan,caller,false,true)&&skinGateEffects(plan)==skinBranchBit(SkinBranch::Compute));
+}
+static void immutableIniParamsTrial(){
+ TintDevice dev;
+ TintCmd command;
+ command.pool=fake<VkCommandPool>(10080);
+ dev.families[command.pool]=0;
+ dev.upload.queued=true;dev.upload.usedFamily=0;
+ upCmdCopyBufferToImage=+[](VkCommandBuffer,VkBuffer,VkImage,VkImageLayout,uint32_t,const VkBufferImageCopy*){};
+ migoto::IssuedDraw issued;
+ issued.shaderParams[{1,'x'}]=.5f;
+ VkImageView view{};
+ std::optional<ParameterUpdate> update;
+ std::string reason;
+ const auto bind=[&]{return bindIniParams(dev,command,issued,view,update,reason,true);};
+ assert(!bind()&&dev.shaders.parameterSnapshotRequests.size()==1&&dev.shaders.parameterImageRequests.empty());
+ auto& first=dev.shaders.parameterSnapshots.begin()->second;
+ first.gpu.view=fake<VkImageView>(10081);first.lease=std::make_shared<char>(0);
+ dev.shaders.parameterSnapshotRequests.clear();
+ dev.upload.initializingResource=first.lease;
+ assert(!bind());
+ dev.upload.initializingResource.reset();
+ assert(bind()&&view==first.gpu.view&&!update&&command.attachmentPins.count(first.lease));
+ issued.shaderParams[{1,'x'}]=.75f;
+ assert(!bind()&&dev.shaders.parameterSnapshots.size()==2);
+ issued.shaderParams[{1,'x'}]=.5f;
+ assert(bind()&&view==first.gpu.view);
+ std::cout<<"Vulkan cross-CB IniParams: PASS (same-width snapshots isolated, fence and recording lease, no inline upload)\n";
 }
 static void skinSubmissionTrial(){
  using namespace ms::vkcap;
@@ -4081,11 +4145,11 @@ static void skinSubmissionTrial(){
  check({{first},{second},{parent},{consumer}},false,queue); // another output is actually last
  auto& produced=state.commands.at(first).second.sharedProduced.at(current.key);
  auto& guarded=state.commands.at(consumer).second.skinGates->gates.front();
- produced.trimmedChoice=std::make_shared<SkinChoiceSnapshot>();
- guarded.needs[0].choice=std::make_shared<SkinChoiceSnapshot>();
+ produced.coverage={2,3};
+ guarded.needs[0].required={0,3};
  check({{first},{parent},{consumer}},false,queue);
- assert(guarded.failure==SkinOrder::Choice);
- guarded.needs[0].choice=produced.trimmedChoice;
+ assert(guarded.failure==SkinOrder::Coverage);
+ guarded.needs[0].required={2,3};
  check({{first},{parent},{consumer}},true,queue);
  // A hidden part records just the native indirect fallback.
  guarded.instances.resize(1);args[1].instanceCount=0;
@@ -4093,7 +4157,7 @@ static void skinSubmissionTrial(){
  assert(args[0].instanceCount==0&&args[1].instanceCount==0);
  resolveSkinSubmission(queue,{{consumer}});
  assert(args[0].instanceCount==2&&args[1].instanceCount==0);
- guarded.instances.push_back(5);produced.trimmedChoice.reset();guarded.needs[0].choice.reset();
+ guarded.instances.push_back(5);produced.coverage={0,3};guarded.needs[0].required={0,3};
  submittedCommand(queue,first);submittedCommand(queue,parent);
  const auto initial=dev.skin.submittedOutputs.at(current.key).execution;
  check({{consumer}},true,queue);
@@ -4354,6 +4418,7 @@ int main(){
  skinWorkTrial();
  skinDescriptorRangesTrial();
  skinGateArgumentsTrial();
+ immutableIniParamsTrial();
  selectedSkinVerticesTrial();
  skinSubmissionTrial();
  startupTextureBudgetTrial();

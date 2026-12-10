@@ -268,7 +268,11 @@ struct ShaderDrawSample {
  std::optional<EvidenceCall> evidence{};
 };
 enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,PoseOrder,Total};
-enum class SkinOrder : unsigned {Ready,Recording,Previous,SubmitContext,HostAccess,MissingWriter,Overwritten,Identity,BranchEffects,Choice,Total};
+enum class SkinOrder : unsigned {Ready,Recording,Previous,SubmitContext,HostAccess,MissingWriter,Overwritten,Identity,BranchEffects,Coverage,Total};
+enum class SkinBranch : unsigned {IniParams,ImageCopy,BufferCopy,Clear,Output,Compute,TexFx,Total};
+inline constexpr const char* skinBranchNames[]={"customshader_iniparams","image_copy","buffer_copy","clear","attachment_binding","customshader_compute","texfx_layers"};
+static_assert(std::size(skinBranchNames)==unsigned(SkinBranch::Total));
+constexpr unsigned skinBranchBit(SkinBranch effect){return 1u<<unsigned(effect);}
 enum class SkinPhase : unsigned {Index,Textures,Association,Pose,FirstDraw,Total};
 using SkinChoices=std::map<std::string,std::map<std::string,int>>;
 using SkinChoiceEdits=std::map<std::string,std::map<std::string,uint64_t>>;
@@ -1368,6 +1372,7 @@ public:
  }
  std::array<std::atomic<uint64_t>,unsigned(SkinMiss::Total)> skinMisses{};
  std::array<std::atomic<uint64_t>,unsigned(SkinOrder::Total)> skinOrderFailures{};
+ std::array<std::atomic<uint64_t>,unsigned(SkinBranch::Total)> skinBranchFailures{};
  std::deque<std::atomic<uint32_t>> skinBoneErrors; // required in high bits, live palette in low bits
  std::atomic<bool> tintOn{false};
  std::atomic<int> textureUpload{0}; // 0 waiting, 1 queued on the only graphics queue, -1 failed
@@ -1503,6 +1508,12 @@ public:
  void noteSkinOrder(SkinOrder why){
   noteSkinMiss(SkinMiss::PoseOrder);
   skinOrderFailures[unsigned(why)].fetch_add(1,std::memory_order_relaxed);
+ }
+ void noteSkinBranch(unsigned effects){
+  noteSkinOrder(SkinOrder::BranchEffects);
+  for(unsigned i=0;i<unsigned(SkinBranch::Total);++i){
+   if(effects&(1u<<i)){skinBranchFailures[i].fetch_add(1,std::memory_order_relaxed);}
+  }
  }
  void noteSkinLayout(unsigned profile,uintptr_t pipeline,const char* details){
   std::lock_guard<std::mutex> lock(m);
