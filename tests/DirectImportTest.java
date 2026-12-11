@@ -108,6 +108,29 @@ public final class DirectImportTest {
             require(Arrays.equals(packed,Files.readAllBytes(new File(relabelled.model,"model.bin").toPath())),
                 "manual classification altered Vulkan geometry");
 
+            File library=new File(root,"android/data/library");
+            File nestedMod=new File(library,"Aliased import (2)");
+            File nestedIni=new File(nestedMod,"Merged");
+            Importer.copy(source,nestedIni,0);
+            File aliasedLibrary=new File(root,"user-library");
+            Files.createSymbolicLink(aliasedLibrary.toPath(),library.toPath());
+            File archivedIni=new File(nestedIni,"Citlali.ini");
+            String layout=new String(Files.readAllBytes(archivedIni.toPath()),StandardCharsets.UTF_8)
+                .replace("filename = CitlaliPosition.buf","filename = .\\CitlaliPosition.buf");
+            write(nestedIni,archivedIni.getName(),layout);
+            File aliasMod=new File(aliasedLibrary,nestedMod.getName());
+            File aliasedOutput=Importer.convertAuto(aliasMod,models,emptyBones,decoder,new StringBuilder(),false).model;
+            require(streams(aliasedOutput).equals(streams(result.model)),"aliased root changed nested geometry paths");
+            Files.copy(new File(nestedIni,"CitlaliPosition.buf").toPath(),new File(library,"OutsidePosition.buf").toPath());
+            write(nestedIni,archivedIni.getName(),layout.replace(".\\CitlaliPosition.buf","..\\..\\OutsidePosition.buf"));
+            try {
+                Importer.convertAuto(aliasMod,models,emptyBones,decoder,new StringBuilder(),false);
+                throw new AssertionError("accepted a resource outside the aliased MOD root");
+            } catch(IllegalArgumentException expected) {
+                require(expected.getMessage().contains("资源超出 MOD 目录"),expected.toString());
+            }
+            Files.delete(aliasedLibrary.toPath());
+
             File combined=new File(root,"Combined collection");
             Files.createDirectories(combined.toPath());
             Importer.copy(source,new File(combined,"base"),0);

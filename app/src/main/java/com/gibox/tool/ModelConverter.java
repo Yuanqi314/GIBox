@@ -2471,7 +2471,10 @@ public final class ModelConverter {
     /** Converts one PC mod into one GIBox model folder. Variant combinations share the vertices; each has its own draws. */
     public static File convert(File src,File boneDir,File dest,int id,Options o,TextureDecoder decoder,StringBuilder log)throws Exception {
         synchronized(insideCache){insideCache.clear();}
-        Ini ini=new Ini(src,o.ini);ini.resourceOnly=o.resourceOnly;ini.pcSkin=o.pcSkin;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
+        // Resolve the MOD root and the selected INI in the same path space before computing resource-relative paths.
+        src=src.getCanonicalFile();
+        File chosen=o.ini==null?null:o.ini.getCanonicalFile();
+        Ini ini=new Ini(src,chosen);ini.resourceOnly=o.resourceOnly;ini.pcSkin=o.pcSkin;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
         ini.managedShaderLibraryRoot=o.managedShaderLibraryRoot;List<Bones> bones;
         // A mod that converts (or fails for another reason) leaves no texture-only diagnostic of an earlier import behind.
         if(o.textureDiag!=null&&(!textureOnly(ini)||o.textureMods))TextureDiag.remove(o.textureDiag,dest.getName());
