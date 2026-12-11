@@ -20,7 +20,6 @@ private data class ModDetails(
     val variants: Variants?,
     val schemes: List<Pair<String, String>>,
     val scheme: String,
-    val animationBoneFallback: Boolean,
     val record: File?,
 )
 
@@ -41,7 +40,6 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
                 variants = variants,
                 schemes = schemes.map { it to schemeLabel(it, schemes) },
                 scheme = state.scheme(source),
-                animationBoneFallback = state.animationBoneFallback(source),
                 record = model?.let { File(it, "conversion.log") }?.takeIf { it.isFile },
             )
         }
@@ -91,13 +89,6 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
                 if (candidates.isNotEmpty()) Footer(text = "候选目标 ${candidates.joinToString("、")}")
                 Divider()
                 ActionRow(if (mod.converted) "重新转换" else "转换", "源文件变更后重新转换") { state.reconvert(mod) }
-            }
-            if (state.logLevel == "debug" && modelDetails != null) {
-                Group(title = "动画转换实验（调试）") {
-                    ToggleRow("忽略越界骨骼关联", modelDetails.animationBoneFallback,
-                        "只作用于此 MOD 的逐帧动画：保留有效权重并重新归一化，需完整骨骼库。保存后重新转换。",
-                        enabled = state.busy == null) { state.setAnimationBoneFallback(mod, it) }
-                }
             }
             if (modelDetails != null && modelDetails.schemes.size > 1) Group(title = "INI 方案") {
                 ChoiceRow("转换方案", modelDetails.scheme, modelDetails.schemes,

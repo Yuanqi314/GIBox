@@ -150,8 +150,6 @@ public final class Importer {
         try { File ini = ModLibrary.mainIni(mod); return Outfits.current().guess(id, ModelConverter.overrideHashes(ModConfig.switchedOn(mod, ini), ini), boneRoot.getAbsoluteFile().getParentFile()); }
         catch (Exception e) { return new Outfits.Guess(); }
     }
-    public static boolean animationBoneFallback(File mod) { return "retain-valid".equals(ModLibrary.overrides(mod).get("animationbones")); }
-    public static void setAnimationBoneFallback(File mod, boolean enabled) throws Exception { ModLibrary.setOverride(mod, "animationbones", enabled ? "retain-valid" : null); }
     /** The ordinary import route. The library labels never supply conversion inputs. */
     public static Result convertAuto(File mod, File modelsRoot, File boneRoot, ModelConverter.TextureDecoder decoder,
                                      StringBuilder log, boolean use3dm) throws Exception {
@@ -356,7 +354,7 @@ public final class Importer {
         opt.transparencyRehearsal=request -> {try{return NativeBridge.rehearse(request);}catch(UnsatisfiedLinkError e){throw new IllegalStateException("逻辑核心预演不可用："+e.getMessage());}};
         opt.deviceRenderers(DeviceHashes.load(boneRoot.getAbsoluteFile().getParentFile()).renderers(id, outfit != null ? outfit.prefab : null));
         opt.pcTextures(DeviceHashes.pcTextures(boneRoot.getAbsoluteFile().getParentFile()));
-        opt.animationBoneFallback(animationBoneFallback(mod)).textureDiag(textureDiagDir(modelsRoot)).textureMods(true);
+        opt.textureDiag(textureDiagDir(modelsRoot)).textureMods(true);
         if (use3dm) {
             opt.core(opt.transparencyCore);
             opt.rehearsal(opt.transparencyRehearsal);
@@ -380,7 +378,7 @@ public final class Importer {
             : outfit != null && !outfit.original() ? "：骨骼库中尚无此外观，在大世界穿上该外观或在衣装页预览后识别部件"
             : "：骨骼库中尚无该角色，" + (opt.names.isEmpty() ? "需要该角色在大世界出场一次后生效" : "在大世界、队伍界面或角色详情页出现时识别部件"));
         if (offlinePrefab == null) r.summary += "\n内置表暂无此角色/外观骨骼：打开游戏图鉴中的该角色并停留，或在大世界切换到该角色，软件会自动采集。采集后可在角色页导出骨骼，供补充内置表。";
-        for (String l : log.toString().split("\n")) if (l.startsWith("款式变量") || l.startsWith("模型动画：") || l.startsWith("动画骨骼兼容：") || l.contains("个顶点没有权重")) r.summary += "\n" + l;
+        for (String l : log.toString().split("\n")) if (l.startsWith("款式变量") || l.startsWith("模型动画：") || l.contains("个顶点没有权重")) r.summary += "\n" + l;
         return r;
     }
 

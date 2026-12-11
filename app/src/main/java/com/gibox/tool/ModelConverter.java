@@ -764,24 +764,9 @@ public final class ModelConverter {
         final Map<String,Integer> sourceSlots=new HashMap<>(), sectionSlots=new HashMap<>();final List<Object> sourceDraws=new ArrayList<>();
         Group transparency;boolean vulkanOnly;
         Map<String,Object> sourceSkin;boolean ambiguousSkin;
-        final ExtraBoneFallback extraBones=new ExtraBoneFallback();Group(Bones b,String n){bones=b;name=n;} }
+        Group(Bones b,String n){bones=b;name=n;} }
     static final class MaterialDef {String name;Resource diffuse,light,normal;boolean flipRows=true;}
-    static final class Build {boolean animationBoneFallback=false,indexedVulkan=false,resourceOnly=false;final LinkedHashMap<String,Group> groups=new LinkedHashMap<>();final LinkedHashMap<String,MaterialDef> materials=new LinkedHashMap<>();final BufferCache cache=new BufferCache();}
-    /** Explicit, lossy import experiment for baked geometry animation, never the default or a PC-equivalence claim.
-     * Keep each vertex's own supported associations; refuse a vertex with no supported association instead of
-     * inventing a bone, borrowing a neighbour, or dropping the vertex. tidy() then normalizes the retained weights. */
-    static final class ExtraBoneFallback {
-        int vertices,associations,min=Integer.MAX_VALUE,max=-1;float keptMin=Float.POSITIVE_INFINITY,keptMax;String first="";
-        void apply(float[] w,int[] ids,int count,String file,int vertex){
-            float total=0;for(float x:w){check(Float.isFinite(x)&&x>=0,"非法权重");total+=x;}check(Float.isFinite(total),"非法权重");if(total==0)return;
-            int bad=0;float kept=0;for(int k=0;k<4;k++)if(w[k]/total>WEIGHT_EPSILON){check(ids[k]>=0,"负骨骼索引："+ids[k]);if(ids[k]>=count)bad++;else kept+=w[k];}
-            if(bad==0)return;check(kept>0,"动画骨骼兼容失败："+file+" 顶点 "+vertex+" 的有效权重全部引用库外骨骼，不能确定如何绑定；未修改已有模型");
-            if(first.isEmpty())first=file+" vertex="+vertex+" rawWeights="+Arrays.toString(w)+" rawIndices="+Arrays.toString(ids);
-            vertices++;associations+=bad;keptMin=Math.min(keptMin,kept);keptMax=Math.max(keptMax,kept);
-            for(int k=0;k<4;k++)if(ids[k]>=count){if(w[k]/total>WEIGHT_EPSILON){min=Math.min(min,ids[k]);max=Math.max(max,ids[k]);}w[k]=0;ids[k]=0;}
-        }
-        String summary(){return vertices+" 个顶点，忽略 "+associations+" 条库外关联，编号 "+min+".."+max+"；保留权重原始总和 "+keptMin+".."+keptMax+"；"+first;}
-    }
+    static final class Build {boolean indexedVulkan=false,resourceOnly=false;final LinkedHashMap<String,Group> groups=new LinkedHashMap<>();final LinkedHashMap<String,MaterialDef> materials=new LinkedHashMap<>();final BufferCache cache=new BufferCache();}
     /** Relative to this vertex's total: a little above one float32 ULP at 1. Unused exporter slots can contain a tiny
      * positive residue and a sentinel bone index. Remove that residue before checking indices; real weights still fail. */
     static final float WEIGHT_EPSILON=2e-7f;
@@ -817,14 +802,13 @@ public final class ModelConverter {
         for(int channel=0;channel<2;channel++){float u=half(in.getShort(at+16+channel*4)),w=half(in.getShort(at+18+channel*4));byte[] uv=uv(u,w,true);if(channel==0)v.uv=uv;else v.extra.add(uv);}
         return v;
     }
-    private static Vertex vertex(Resource position,Resource blend,Resource tex,byte[] p,byte[] b,byte[] t,int i,int boneCount,ExtraBoneFallback fallback,boolean flipV,boolean exactWeights){
+    private static Vertex vertex(Resource position,Resource blend,Resource tex,byte[] p,byte[] b,byte[] t,int i,int boneCount,boolean flipV,boolean exactWeights){
         if(position.stride==28)return packed28(p,i);
         check(position.stride>=40&&blend.stride==32&&texcoordStride(tex.stride),"顶点流 stride 不兼容");check(i>=0&&(long)(i+1)*position.stride<=p.length&&(long)(i+1)*32<=b.length&&(long)(i+1)*tex.stride<=t.length,"顶点索引越界");int po=i*position.stride,bo=i*32,to=i*tex.stride;Vertex v=new Vertex();v.pos=Arrays.copyOfRange(p,po,po+12);v.norm=Arrays.copyOfRange(p,po+12,po+24);v.tangent=Arrays.copyOfRange(p,po+24,po+40);
         int colorSize=tex.stride==8?0:4;v.color=colorSize==0?new byte[]{-1,-1,-1,-1}:Arrays.copyOfRange(t,to,to+4);
         ByteBuffer uvData=buf(t);v.uv=uv(uvData.getFloat(to+colorSize),uvData.getFloat(to+colorSize+4),flipV);
         for(int k=12;k+8<=tex.stride;k+=8)v.extra.add(uv(uvData.getFloat(to+k),uvData.getFloat(to+k+4),flipV));
         v.weights=new byte[32];ByteBuffer bi=buf(b),wo=buf(v.weights);float[] w=new float[4];int[] ids=new int[4];for(int k=0;k<4;k++){w[k]=bi.getFloat(bo+4*k);ids[k]=bi.getInt(bo+16+4*k);}
-        if(fallback!=null)fallback.apply(w,ids,boneCount,blend.file.getName(),i);
         try{
             if(exactWeights)validateIndexedWeights(w,ids,boneCount);
             else v.trimmedWeights=cleanWeights(w,ids,boneCount);
@@ -1134,7 +1118,7 @@ public final class ModelConverter {
                 int compact=remap[old]-1;
                 if(compact<0){
                     compact=g.vertices.size();check(compact<500000,"顶点数超限");remap[old]=compact+1;
-                    g.vertices.add(vertex(pos,blend,tex,p,bl,t,old,boneLimit,b.animationBoneFallback?g.extraBones:null,flipV,b.resourceOnly));
+                    g.vertices.add(vertex(pos,blend,tex,p,bl,t,old,boneLimit,flipV,b.resourceOnly));
                 }
                 g.indices.add(compact);
             }
@@ -2219,14 +2203,10 @@ public final class ModelConverter {
     }
     private static File convertAnimation(Ini ini,File src,List<Bones> bones,Map<String,String> mapping,File dest,int id,Options o,
                                          TextureDecoder decoder,StringBuilder log,Animation animation,boolean tryEffects)throws Exception {
-        if(o.animationBoneFallback){for(Bones bone:bones)check(!bone.synthetic,"动画骨骼兼容需要完整骨骼库或本 MOD 已保存的完整骨骼记录，不能用未知的索引上限判断哪些关联可忽略");
-            for(Section section:ini.sections.values()){String n=lower(section.name);check(!n.startsWith("customshader")&&!n.startsWith("shaderoverride"),"动画骨骼兼容暂不支持自定义着色器；需要先实现其矩阵资源和蒙皮规则");
-                for(String line:section.lines){String[] a=kv(line);if(a!=null)check(!a[0].startsWith("vs-t")&&!a[0].startsWith("vs-cb")&&!a[0].startsWith("cs-t")&&!a[0].startsWith("cs-u"),"动画骨骼兼容暂不支持自定义矩阵资源绑定："+a[0]);}}}
         dest=dest.getCanonicalFile();File parent=dest.getParentFile();check(parent.isDirectory()||parent.mkdirs(),"无法创建输出根目录");check(o.replace||!dest.exists(),"输出目录已存在："+dest);
         File tmp=Files.createTempDirectory(parent.toPath(),".model-convert-").toFile();
         if(animation.sequence.isEmpty())log.append("模型动画：").append(animation.values.size()).append(" 帧，按 Present 次数推进；计数周期 ").append(animation.period).append("，完整转换，不合并为款式网格\n");
         else log.append("模型动画：").append(animation.values.size()).append(" 帧，由逻辑核心预演 Present 程序得出（不是固定的取余循环）；无按键时的顺序 ").append(animation.sequence.size()).append(" 步，从第 ").append(animation.loop).append(" 步起循环；").append(animation.rehearsal).append("\n");
-        log.append("动画骨骼兼容：").append(o.animationBoneFallback?"开启（实验）：忽略库外关联，保留每个顶点自身的有效权重并重新归一化；可能改变运动，不保证与 PC 等价":"关闭：越界的有效权重仍会拒绝转换").append('\n');
         try{
             List<Map<String,Integer>> frameVars=new ArrayList<>();for(int fi=0;fi<animation.values.size();fi++)frameVars.add(animation.vars(ini,fi));
             if(o.core!=null)coreDraws(ini,src,frameVars,mapping,o.core,log);
@@ -2241,13 +2221,10 @@ public final class ModelConverter {
             Build registry=new Build();Map<String,WeightOrder> weights=new HashMap<>();List<Object> frames=new ArrayList<>(),firstParts=null;String layout=null;
             try(BlobWriter blob=new BlobWriter(new File(tmp,"model.bin"))){
                 for(int fi=0;fi<animation.values.size();fi++){int frame=animation.values.get(fi);Map<String,Integer> vars=frameVars.get(fi);memoryBudget(ini,src,bones,mapping,Collections.singletonList(vars),o.fallback,log);
-                    Build b=new Build();b.animationBoneFallback=o.animationBoneFallback;b.materials.putAll(registry.materials);
-                    try{collect(ini,src,bones,mapping,vars,0,b,log,o.fallback);}
-                    catch(IllegalArgumentException ex){if(o.animationBoneFallback||ex.getMessage()==null||!ex.getMessage().startsWith("骨骼索引越界"))throw ex;
-                        throw new IllegalArgumentException(ex.getMessage()+"。手机上此角色的骨骼中没有这些编号；如果它们在 PC 上本就不起作用，可在设置中将日志级别设为“调试”，在此 MOD 详情的“动画转换实验”中打开“忽略越界骨骼关联”后重新转换（实验：去掉库外关联、其余权重重新归一化，不保证与 PC 等价）",ex);}
+                    Build b=new Build();b.materials.putAll(registry.materials);
+                    collect(ini,src,bones,mapping,vars,0,b,log,o.fallback);
                     if(liveEffects)packTransparency(ini,b,bones,mapping,o.fallback,replay,Collections.singletonList(replay.frames.get(fi)),resources(ini,src,vars),log);
                     check(!b.groups.isEmpty(),"动画帧没有有效模型绘制："+frame);
-                    for(Group g:b.groups.values())if(g.extraBones.vertices>0)log.append("animation-bone-fallback 帧 ").append(frame).append("，部件 ").append(g.name).append("：").append(g.extraBones.summary()).append('\n');
                     Variation one=new Variation(ini,new ArrayList<>(),new ArrayList<>());for(Group g:b.groups.values()){
                         fixUnweighted(g);
                         if(!g.vulkanOnly){
@@ -2283,7 +2260,7 @@ public final class ModelConverter {
                 Map<String,Object> shaderTextures=liveEffects?emitShaderTextures(registry,shaderAssets(ini,src,log,true),decoder,blob,log):Collections.emptyMap();
                 Map<String,Object> presentTextures=emitPresentTextures(presentAssets(ini,src),decoder,blob,log);
                 blob.out.flush();String generation;synchronized(ModelConverter.class){generation=System.currentTimeMillis()+"-"+(++generationCounter);}
-                Map<String,Object> animationInfo=animation.json(frames);animationInfo.put("bonePolicy",o.animationBoneFallback?"retain-valid-experimental":"strict");
+                Map<String,Object> animationInfo=animation.json(frames);
                 Map<String,Object> manifest=Json.of("format","gibox-model","version",liveEffects?6:4,"name",dest.getName(),"generation",generation,"character",o.character(id),"flags",Json.of("originalMaterials",false,"diffuseOnly",false),"animation",animationInfo,"parts",firstParts,"materials",materials,"blob",Json.of("file","model.bin","size",blob.size,"crc32",blob.crc.getValue()));
                 manifest.put("gpuTextureVersion",GpuTextures.MODEL_VERSION);
                 if(swaps!=null)manifest.put("textures",swaps);
@@ -2301,9 +2278,6 @@ public final class ModelConverter {
     public static final class Options {
         /** Set by convert when the same model's checked, embedded source skeleton was reused. */
         public boolean reusedSkeleton=false;
-        /** Lossy, opt-in experiment, applied only to present-loop geometry animation with a known skeleton. */
-        public boolean animationBoneFallback=false;
-        public Options animationBoneFallback(boolean value){animationBoneFallback=value;return this;}
         /** The logic core's rehearsal of a Present program the frame-loop pattern does not cover (NativeBridge.rehearse in
          *  the App); null: such programs are refused as before. */
         public Rehearsal rehearsal=null;
@@ -2493,7 +2467,7 @@ public final class ModelConverter {
         if(!o.mapping.trim().isEmpty())for(String row:o.mapping.split(";")){String[] a=row.trim().split("=",-1);check(a.length==2&&!a[0].trim().isEmpty()&&!a[1].trim().isEmpty(),"映射格式：部件=渲染器;部件=skip");check(map.put(lower(a[0].trim()),a[1].trim())==null,"重复映射");}
         deviceParts(ini,bones,map,o,log);
         Map<String,Section> projected=null;
-        if(o.indexedVulkan&&o.variants&&!o.gpuScene&&!o.animationBoneFallback)try{projected=runtimeGeometrySections(ini,src);}
+        if(o.indexedVulkan&&o.variants&&!o.gpuScene)try{projected=runtimeGeometrySections(ini,src);}
         catch(IllegalArgumentException ex){log.append("运行时几何保留原有转换方式：").append(ex.getMessage()).append('\n');}
         if(projected!=null){
             try{return convertGeometry(ini,src,dest,id,o,decoder,log,bones,map,projected);}
