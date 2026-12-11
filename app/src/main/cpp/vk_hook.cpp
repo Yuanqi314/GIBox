@@ -5343,6 +5343,9 @@ void issueSkin(VkCommandBuffer cmd,TintCmd& cstate,VkDescriptorSet set,VkDescrip
  T().skinModVertices.fetch_add(vertices,std::memory_order_relaxed);
 }
 bool skinFits(const SharedSkin& skin,const SkinSource& source,unsigned profile){
+ if(skin.mesh->pcMatrixView&&skin.mesh->pcMatrixView!=source.bones){
+  T().noteSkinMiss(ms::vkcap::SkinMiss::PaletteLayout);return false;
+ }
  if(skin.mesh->requiredBones>source.bones){
   T().skinBoneErrors[profile].store(skin.mesh->requiredBones<<16|source.bones,std::memory_order_relaxed);
   T().noteSkinMiss(ms::vkcap::SkinMiss::Bones);return false;
@@ -5355,7 +5358,7 @@ bool skinFits(const SharedSkin& skin,const SkinSource& source,unsigned profile){
    (skin.pcSkinInputs->second==*blend||skin.pcSkinInputs->second==ms::vkcap::pcVertexHash(*blend,source.vertices*32));
   const bool explicitMatch=source.inputCatalog==T().registryVersion&&
    std::binary_search(source.verifiedInputs.begin(),source.verifiedInputs.end(),profile);
-  if(!pc&&!explicitMatch){T().noteSkinMiss(ms::vkcap::SkinMiss::InputEvidence);return false;}
+  if(!pc&&(skin.mesh->pcMatrixView||!explicitMatch)){T().noteSkinMiss(ms::vkcap::SkinMiss::InputEvidence);return false;}
  }
  if(skin.generic()||(skin.originalVertices==source.vertices&&skin.bones==source.bones))return true;
  T().noteSkinMiss(ms::vkcap::SkinMiss::SkinOutput);return false;
@@ -14213,6 +14216,8 @@ Catalog prepareAnimation(const ModelSummary& summary,const ModelFile& model,cons
    if(logic){skin.persistFile=persistFile;}
    if(frame){
     const auto& first=prepared.skins[animation.profiles.front()[i-start]];
+    require(!skin.mesh->pcMatrixView||(skin.pcSkinInputs&&skin.pcSkinInputs==first.pcSkinInputs),
+            "动画帧的 PC 蒙皮输入身份不同，无法确认越界读取语义");
     skin.pcSkinInputs=first.pcSkinInputs;skin.gpuSkinInputs=first.gpuSkinInputs;skin.requireInputEvidence=first.requireInputEvidence;
    }
    parts.push_back(i);

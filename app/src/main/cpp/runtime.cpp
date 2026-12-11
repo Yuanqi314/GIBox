@@ -690,10 +690,10 @@ struct Runtime::Impl {
     std::map<std::string,uint64_t> draws;for(size_t i=0;i<capture.skinMods.size();i++){
      draws[capture.skinMods[i]]+=capture.profileDraws[i].load(std::memory_order_relaxed);
      if(const auto bones=capture.skinBoneErrors[i].exchange(0,std::memory_order_relaxed))
-      log("vulkan-skin-bounds",capture.skinMods[i]+"：MOD 骨骼索引至少需要 "+std::to_string(bones>>16)+" 根，实时矩阵只有 "+std::to_string(bones&0xffffu)+" 根，保留原版绘制");
+      log("vulkan-skin-bounds",capture.skinMods[i]+"：MOD 骨骼索引至少需要 "+std::to_string(bones>>16)+" 根，实时矩阵只有 "+std::to_string(bones&0xffffu)+" 根，未确认 PC 矩阵读取范围或额外矩阵来源，保留原版绘制");
     }
     std::string models;for(const auto& entry:draws)models+=(models.empty()?"；":"，")+entry.first+" "+std::to_string(entry.second);
-    static constexpr const char* reasons[]={"绘制范围或实例不符","INI 规则冲突","未登记兼容的顶点布局","未关联原版蒙皮输出","骨骼超出实时矩阵","资源未就绪","等待姿势","顶点缓冲绑定不兼容","贴图绑定未确认","蒙皮描述符不兼容","实时 INI 无对应绘制资源","蒙皮生产与消费顺序未验证","原版 Position / Blend 身份未验证"};
+    static constexpr const char* reasons[]={"绘制范围或实例不符","INI 规则冲突","未登记兼容的顶点布局","未关联原版蒙皮输出","骨骼超出实时矩阵","资源未就绪","等待姿势","顶点缓冲绑定不兼容","贴图绑定未确认","蒙皮描述符不兼容","实时 INI 无对应绘制资源","蒙皮生产与消费顺序未验证","原版 Position / Blend 身份未验证","实时矩阵范围与已验证的 PC 视图不符"};
     static_assert(std::size(reasons)==unsigned(vkcap::SkinMiss::Total));
     for(size_t i=0;i<std::size(reasons);i++){
      const auto n=capture.skinMisses[i].load(std::memory_order_relaxed);if(n)models+="；"+std::string(reasons[i])+" "+std::to_string(n);

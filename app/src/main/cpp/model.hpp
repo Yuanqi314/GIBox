@@ -269,7 +269,7 @@ inline std::vector<MergedDraw> mergeDraws(const std::vector<Submesh>& subs,const
 inline Bytes joinedIndices(const Bytes& indices,const MergedDraw& d){Bytes out;out.reserve(4ull*d.count);
  for(auto& r:d.ranges){require(4ull*(uint64_t(r.start)+r.count)<=indices.size(),"绘制范围超出索引缓冲");out.insert(out.end(),indices.begin()+4ull*r.start,indices.begin()+4ull*(uint64_t(r.start)+r.count));}
  return out;}
-struct PartGeometry {Geometry geo;Bytes weights;std::set<unsigned> used;std::vector<std::pair<std::string,Bytes>> channels;};
+struct PartGeometry {unsigned pcMatrixView=0;Geometry geo;Bytes weights;std::set<unsigned> used;std::vector<std::pair<std::string,Bytes>> channels;};
 struct TransparencyFile : PartGeometry {
  struct Draw {std::string key;Submesh range;std::string material;unsigned sourceSlot;bool extra;};
  std::vector<Draw> draws;
@@ -415,25 +415,30 @@ inline TexRef textureRef(const Json& t,uint64_t size,const std::string& what){
 inline std::shared_ptr<Texture> texture(const Json& t,Blob& blob,const std::string& what){
  const auto ref=textureRef(t,blob.size(),what);
  return std::make_shared<Texture>(ref.decoded(blob.read(ref.off,ref.len)));}
-inline void readGeometry(PartGeometry& f,const Json& p,Blob& blob,unsigned bones,const std::string& name){
+inline void readGeometry(PartGeometry& f,const Json& p,Blob& blob,unsigned bones,const std::string& name,bool authored=false){
+ if(p.at("pcMatrixView").type!=Json::Null){
+  require(authored&&juint(p,"pcMatrixView",1,model::maxBones)==bones,"PC 矩阵视图与蒙皮布局不符");
+  f.pcMatrixView=bones;
+ }
  unsigned n=unsigned(juint(p,"vertices",1,model::maxVertices)),ni=unsigned(juint(p,"indices",3,model::maxIndices));require(ni%3==0,name+"：索引数不是 3 的倍数");
  f.geo.n=n;f.geo.ni=ni;const auto& d=jfield(p,"data");auto at=[&](const char* k,uint64_t len){return detail::view(jfield(d,k),blob,len,name+"."+k);};
  f.geo.positions=at("positions",12ull*n);f.geo.normals=at("normals",12ull*n);f.geo.uvs=at("uv",8ull*n);f.geo.indices=at("indices",4ull*ni);f.weights=at("weights",32ull*n);
  detail::finite(f.geo.positions,name+".positions");detail::finite(f.geo.normals,name+".normals");detail::finite(f.geo.uvs,name+".uv");
  for(unsigned i=0;i<ni;i++)
   if(u32(f.geo.idx()+4ull*i)>=n)throw std::runtime_error(name+".indices：顶点编号超出范围");
- // Skin: four weights (finite, non-negative, sum 1) then four bone indices (inside the part's skeleton) per vertex.
+ // GIMI Blend streams carry four independent coefficients. Legacy remapped meshes use unit weights.
  std::array<bool,model::maxBones> usedBones{};
  for(unsigned i=0;i<n;i++){const uint8_t* w=f.weights.data()+32ull*i;float sum=0;
   for(unsigned j=0;j<4;j++){
    float weight=f32(w+4*j);
    unsigned bone=u32(w+16+4*j);
    if(!std::isfinite(weight)||weight<0)throw std::runtime_error(name+".weights：权重无效");
-   if(bone>=bones)throw std::runtime_error(name+".weights：骨骼编号超出范围");
    sum+=weight;
+   if(authored&&(weight==0||(f.pcMatrixView&&bone>=f.pcMatrixView)))continue;
+   if(bone>=bones)throw std::runtime_error(name+".weights：骨骼编号超出范围");
    if(weight>0)usedBones[bone]=true;
   }
-  if(sum<.999f||sum>1.001f)throw std::runtime_error(name+".weights：权重之和不为 1");
+  if(!std::isfinite(sum)||(!authored&&(sum<.999f||sum>1.001f)))throw std::runtime_error(name+".weights：权重之和不为 1");
  }
  for(unsigned bone=0;bone<bones;bone++)if(usedBones[bone])f.used.insert(f.used.end(),bone);
  for(auto ch:{std::pair<const char*,unsigned>{"uv2",8},{"uv3",8},{"uv4",8},{"colors",4},{"tangents",16}}){
@@ -505,7 +510,7 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
  for(size_t pi=0;pi<parts.size();pi++){const auto& p=parts[pi];const auto& ps=summary.parts[pi];PartFile f;
   if(staticPartsOnly&&!staticModelPart(ps))continue;
   f.spec={ps.name,ps.renderer,0,ps.bones};
-  detail::readGeometry(f,p,blob,ps.bones,ps.name);
+  detail::readGeometry(f,p,blob,ps.bones,ps.name,summary.resourceOnly);
   const auto ni=f.geo.ni;
   const auto& layers=p.at("transparency");
   if(readTransparency&&layers.type!=Json::Null){
@@ -513,7 +518,7 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
    auto extra=std::make_shared<TransparencyFile>();
    if(layers.at("data").type!=Json::Null){
     const auto bones=unsigned(juint(layers,"bones",1,model::maxBones));
-    detail::readGeometry(*extra,layers,blob,bones,ps.name+".transparency");
+    detail::readGeometry(*extra,layers,blob,bones,ps.name+".transparency",summary.resourceOnly);
     require(uint64_t(f.geo.n)+extra->geo.n<=model::maxVertices&&uint64_t(ni)+extra->geo.ni<=model::maxIndices,"透明绘制超出模型几何预算");
    }
    std::set<std::pair<unsigned,std::string>> keys;
@@ -587,6 +592,7 @@ inline std::set<std::string> materialsNeeded(const ModelFile& m,const Assignment
 // The verified Vulkan skinning shader takes the same weight and joint layout already produced by the
 // converter. The two vertex streams follow the captured Unity Vulkan layouts, not the imported DX bindings.
 struct VulkanSkinPayload {
+ unsigned pcMatrixView=0;
  uint32_t vertices=0,indexBytes=2,requiredBones=0;Bytes rest,weights,attributes,indices;std::vector<Submesh> slots{Submesh{},Submesh{}};
 };
 inline void packVulkanVertices(const PartGeometry& part,VulkanSkinPayload& out,size_t offset,const std::vector<int>& mapping){
@@ -597,6 +603,10 @@ inline void packVulkanVertices(const PartGeometry& part,VulkanSkinPayload& out,s
   g.positions.size()==size_t(n)*12&&g.normals.size()==size_t(n)*12&&g.uvs.size()==size_t(n)*8&&part.weights.size()==size_t(n)*32,
   "Vulkan：缺少原着色器需要的顶点通道");
 
+ if(part.pcMatrixView){
+  require(mapping.empty()&&(!out.pcMatrixView||out.pcMatrixView==part.pcMatrixView),"PC 矩阵视图不能与其他骨骼映射合并");
+  out.pcMatrixView=part.pcMatrixView;
+ }
  if(mapping.empty()){out.weights.insert(out.weights.end(),part.weights.begin(),part.weights.end());}
  else{Skin skin{part.weights,part.used};remap(skin,mapping);out.weights=std::move(skin.data);}
  for(size_t i=0;i<n;i++){
@@ -604,7 +614,12 @@ inline void packVulkanVertices(const PartGeometry& part,VulkanSkinPayload& out,s
   auto* a=out.attributes.data()+20*(offset+i);std::memcpy(a,color->data()+4*i,4);std::memcpy(a+4,g.uv()+8*i,8);if(uv2)std::memcpy(a+12,uv2->data()+8*i,8);
   auto* w=out.weights.data()+32*(offset+i);
   for(size_t k=0;k<4;k++){
-   if(f32(w+4*k)>0)out.requiredBones=std::max(out.requiredBones,u32(w+16+4*k)+1);
+   const auto joint=u32(w+16+4*k);
+   if(f32(w+4*k)>0&&part.pcMatrixView&&joint>=part.pcMatrixView){
+    // A direct D3D structured-buffer read outside the verified PC view contributes the zero matrix.
+    // Only the private upload changes. Other coefficients keep their magnitude.
+    std::memset(w+4*k,0,4);std::memset(w+16+4*k,0,4);
+   }else if(f32(w+4*k)>0)out.requiredBones=std::max(out.requiredBones,joint+1);
    else std::memset(w+16+4*k,0,4);
   }
  }

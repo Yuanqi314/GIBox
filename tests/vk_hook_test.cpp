@@ -4410,6 +4410,13 @@ $choice = $choice + 1
  live.blendIdentity.hash=0x34567891u;
  assert(!skinFits(identified,live,0));
  assert(T().skinMisses[unsigned(vkcap::SkinMiss::InputEvidence)].load()>0);
+ identified.mesh->pcMatrixView=4;
+ live.inputCatalog=T().registryVersion;live.verifiedInputs={0};
+ assert(!skinFits(identified,live,0));
+ live.blendIdentity.hash=identified.pcSkinInputs->second;
+ assert(skinFits(identified,live,0));
+ live.bones=5;assert(!skinFits(identified,live,0));
+ assert(T().skinMisses[unsigned(vkcap::SkinMiss::PaletteLayout)].load()>0);
  std::cout<<"Vulkan package scope: PASS (shared raw INI across geometry and textures, native skin evidence gate)\n";
 }
 #endif

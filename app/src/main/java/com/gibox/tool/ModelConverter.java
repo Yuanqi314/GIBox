@@ -49,6 +49,8 @@ public final class ModelConverter {
     static final class Section { final String name;final List<String> lines=new ArrayList<>(); Section(String n){name=n;} }
     static final class Ini {
         boolean resourceOnly;
+        Boolean ordinarySkinCommands;
+        Map<String,Integer> pcMatrixViews=Collections.emptyMap();
         Map<String,Resource> peerResources;
         String mainNamespace;
         Map<String,String[]> pcSkin = Collections.emptyMap();
@@ -734,7 +736,11 @@ public final class ModelConverter {
         void add(Vertex v){check(count<500000,"顶点数超限");if(count%CHUNK==0)chunks.add(new byte[CHUNK*STRIDE]);byte[] out=chunk(count);int p=offset(count);
             System.arraycopy(v.pos,0,out,p,12);System.arraycopy(v.norm,0,out,p+12,12);System.arraycopy(v.uv,0,out,p+24,8);System.arraycopy(v.weights,0,out,p+32,32);System.arraycopy(v.color,0,out,p+64,4);System.arraycopy(v.tangent,0,out,p+68,16);
             extras=Math.min(extras,v.extra.size());for(int k=0;k<v.extra.size();k++)System.arraycopy(v.extra.get(k),0,out,p+84+8*k,8);
-            out[p+108]=(byte)(v.unweighted?1:0);if(v.trimmedWeights>0)trimmed++;ByteBuffer skin=buf(v.weights);for(int k=0;k<4;k++)if(skin.getFloat(4*k)>0)requiredBones=Math.max(requiredBones,skin.getInt(16+4*k)+1);count++;}
+            out[p+108]=(byte)(v.unweighted?1:0);if(v.trimmedWeights>0)trimmed++;ByteBuffer skin=buf(v.weights);for(int k=0;k<4;k++)if(skin.getFloat(4*k)>0){
+                int joint=skin.getInt(16+4*k);
+                requiredBones=Math.max(requiredBones,(int)Math.min(513L,Integer.toUnsignedLong(joint)+1));
+            }
+            count++;}
         boolean unweighted(int i){return chunk(i)[offset(i)+108]!=0;}
         float position(int i,int axis){return buf(chunk(i)).getFloat(offset(i)+axis*4);}
         void copyWeights(int to,int from){System.arraycopy(chunk(from),offset(from)+32,chunk(to),offset(to)+32,32);chunk(to)[offset(to)+108]=0;}
@@ -763,7 +769,7 @@ public final class ModelConverter {
     static final class Group {Bones bones;String name;PackedVertices vertices=new PackedVertices();IntList indices=new IntList();Map<String,int[]> compact=new LinkedHashMap<>();Map<String,int[]> ranges=new HashMap<>();Map<Integer,ComboRows> combos=new HashMap<>();List<Object> draws,runtimeDraws;
         final Map<String,Integer> sourceSlots=new HashMap<>(), sectionSlots=new HashMap<>();final List<Object> sourceDraws=new ArrayList<>();
         Group transparency;boolean vulkanOnly;
-        Map<String,Object> sourceSkin;boolean ambiguousSkin;
+        Map<String,Object> sourceSkin;boolean ambiguousSkin;Integer pcMatrixView;
         Group(Bones b,String n){bones=b;name=n;} }
     static final class MaterialDef {String name;Resource diffuse,light,normal;boolean flipRows=true;}
     static final class Build {boolean indexedVulkan=false,resourceOnly=false;final LinkedHashMap<String,Group> groups=new LinkedHashMap<>();final LinkedHashMap<String,MaterialDef> materials=new LinkedHashMap<>();final BufferCache cache=new BufferCache();}
@@ -778,16 +784,14 @@ public final class ModelConverter {
         }
         return trimmed;
     }
-    static void validateIndexedWeights(float[] weights,int[] indices,int boneLimit){
+    static void validateIndexedWeights(float[] weights){
         float sum=0;
         for(int k=0;k<4;k++){
             float w=weights[k];
             check(Float.isFinite(w)&&w>=0,"非法权重");
-            if(w==0)indices[k]=0;
-            else check(indices[k]>=0&&indices[k]<boneLimit,"骨骼索引越界：索引 "+indices[k]+"，骨骼数 "+boneLimit);
             sum+=w;
         }
-        check(sum>=.999f&&sum<=1.001f,"蒙皮权重之和不为 1");
+        check(Float.isFinite(sum),"蒙皮权重总和溢出");
     }
     private static float half(short bits){int h=bits&65535,sign=(h&32768)<<16,exp=(h>>>10)&31,m=h&1023;
         if(exp==0)return Math.scalb((float)((h&32768)==0?m:-m),-24);
@@ -810,7 +814,7 @@ public final class ModelConverter {
         for(int k=12;k+8<=tex.stride;k+=8)v.extra.add(uv(uvData.getFloat(to+k),uvData.getFloat(to+k+4),flipV));
         v.weights=new byte[32];ByteBuffer bi=buf(b),wo=buf(v.weights);float[] w=new float[4];int[] ids=new int[4];for(int k=0;k<4;k++){w[k]=bi.getFloat(bo+4*k);ids[k]=bi.getInt(bo+16+4*k);}
         try{
-            if(exactWeights)validateIndexedWeights(w,ids,boneCount);
+            if(exactWeights)validateIndexedWeights(w);
             else v.trimmedWeights=cleanWeights(w,ids,boneCount);
         }catch(IllegalArgumentException ex){float[] originalWeights=new float[4];int[] originalIndices=new int[4];for(int k=0;k<4;k++){originalWeights[k]=bi.getFloat(bo+4*k);originalIndices[k]=bi.getInt(bo+16+4*k);}
             String whole=ex.getMessage()!=null&&ex.getMessage().startsWith("骨骼索引越界")?"；"+outOfRange(b,boneCount):"";
@@ -1037,6 +1041,33 @@ public final class ModelConverter {
         if(first!=null)rule.put("first",first);if(count!=null)rule.put("count",count);
         return rule;
     }
+    // Keep the verified stock matrix view only while the original commands leave it intact.
+    private static boolean ordinarySkinCommands(Ini ini,File src)throws Exception{
+        if(ini.ordinarySkinCommands!=null)return ini.ordinarySkinCommands;
+        boolean ordinary=true;
+        outer:for(File file:logicSet(ini,src)){
+            for(String raw:ModConfig.source(file).split("\\r?\\n")){
+                String line=lower(clean(raw));
+                if(line.isEmpty())continue;
+                if(line.startsWith("[")){
+                    if(!line.matches("\\[(?:textureoverride|resource|key|commandlist)[^\\]]+\\]|\\[(?:constants|present)\\]")){ordinary=false;break outer;}
+                    continue;
+                }
+                if(line.startsWith("if ")||line.startsWith("else if ")||line.equals("else")||line.equals("endif"))continue;
+                String[] assignment=kv(line);
+                if(assignment==null){
+                    if(line.matches("(?:global |persist )+\\$[a-z0-9_]+"))continue;
+                    ordinary=false;break outer;
+                }
+                String key=assignment[0].replaceFirst("^(?:pre|post)\\s+","");
+                if(key.equals("run")&&lower(assignment[1]).matches("commandlist[a-z0-9_.]+")&&ini.sections.containsKey(lower(assignment[1])))continue;
+                if(key.matches("(?:(?:global|persist) )*\\$[a-z0-9_]+|namespace|hash|match_first_index|match_index_count|handling|draw|drawindexed|ib|vb[012]|ps-t[0-9]+|type|stride|format|filename|key|back|condition"))continue;
+                ordinary=false;break outer;
+            }
+        }
+        ini.ordinarySkinCommands=ordinary;
+        return ordinary;
+    }
     private static void recordSourceSkin(Ini ini,Group group,Draw draw,List<Evaluated> providers,Map<String,Resource> resources,Resource position,Resource blend){
         if(group.ambiguousSkin)return;
         Set<String> positions=new HashSet<>(),blends=new HashSet<>();
@@ -1045,6 +1076,11 @@ public final class ModelConverter {
             if(!unbound(pos)&&identity(position).equals(identity(resource(resources,pos))))positions.add(provider.hash);
             if(!unbound(weight)&&identity(blend).equals(identity(resource(resources,weight))))blends.add(provider.hash);
         }
+        String[] stock=ini.pcSkin.get(draw.hash);
+        int view=!ini.pcMatrixViews.isEmpty()&&stock!=null&&positions.equals(Collections.singleton(stock[0]))&&blends.equals(Collections.singleton(stock[1]))
+            ?ini.pcMatrixViews.getOrDefault(draw.hash,0):0;
+        if(group.pcMatrixView==null)group.pcMatrixView=view;
+        else if(group.pcMatrixView!=view)group.pcMatrixView=0;
         Map<String,Object> evidence=new LinkedHashMap<>();
         if(positions.size()==1&&blends.size()==1){
             evidence.put("position",positions.iterator().next());evidence.put("blend",blends.iterator().next());
@@ -1089,6 +1125,9 @@ public final class ModelConverter {
             Resource[] tx=textures(d,rs);
             boolean flipV=rigid||tx[0]!=null;
             int[] range=packRange(g,b,d,pos,blend,tex,indices,boneLimit,flipV);
+            if(g.pcMatrixView!=null&&g.pcMatrixView>0&&g.vertices.requiredBones>g.pcMatrixView&&
+                (sourceSlot<0||g.ambiguousSkin||!ordinarySkinCommands(ini,src)))
+                throw new IllegalArgumentException("蒙皮索引超过 PC 原版矩阵视图，存在未确认的额外绑定或绘制命令");
             ComboRows rows=g.combos.computeIfAbsent(combo,k->new ComboRows());
             if("8b268d05".equals(d.hash)&&!d.bindings.containsKey("mat-nn-color")&&!d.bindings.containsKey("mat-or0")&&!d.bindings.containsKey("mat-diffuse")&&tx[0]!=null&&tx[1]!=null&&tx[2]!=null)
                 ini.compatibility.add("已按纳西妲 IB 8b268d05 识别贴图：ps-t0 为法线，ps-t1 为颜色，ps-t2 为光照遮罩（优先于文件名）");
@@ -1190,6 +1229,9 @@ public final class ModelConverter {
                 boolean indexed=g.bones.synthetic||g.vertices.requiredBones>g.bones.count;
                 int bones=indexed?g.vertices.requiredBones:g.bones.count;
                 Map<String,Object> part=Json.of("name",g.name,"renderer",g.bones.name,"bones",bones);
+                if(b.resourceOnly&&g.pcMatrixView!=null&&g.pcMatrixView>0&&!g.ambiguousSkin&&g.vertices.requiredBones>g.pcMatrixView){
+                    part.put("pcMatrixView",g.pcMatrixView);part.put("bones",g.pcMatrixView);
+                }else check(bones<=512,"蒙皮索引超过实时后端支持的 512 根上限，PC 矩阵读取范围或额外绑定未确认");
                 if(g.vulkanOnly)part.put("vulkanOnly",true);
                 if(g.bones.rigid)part.put("rigid",true);
                 part.putAll(emitGeometry(g,blob));
@@ -1923,6 +1965,7 @@ public final class ModelConverter {
                     int[] range=owner.ranges.get(indexRange(layer,vertexStreams(pos,blend,tex,rigid,flip),ib,stride,count));
                     boolean ownGeometry=range==null;
                     if(ownGeometry)range=packRange(extra,b,layer,pos,blend,tex,ib,rigid?owner.bones.count:512,flip);
+                    check(extra.vertices.requiredBones<=512,"透明绘制的独立蒙皮输入超出矩阵范围");
                     MaterialDef mat=packedMaterial(materialRegistry,tx,flip);
                     packed.add(Json.of("key",entry.getKey().get(1),"start",range[0],"count",range[1],"material",mat.name,
                         "extra",ownGeometry&&!onlyLayers,"sourceSlot",sourceSlot));
@@ -2222,6 +2265,7 @@ public final class ModelConverter {
             try(BlobWriter blob=new BlobWriter(new File(tmp,"model.bin"))){
                 for(int fi=0;fi<animation.values.size();fi++){int frame=animation.values.get(fi);Map<String,Integer> vars=frameVars.get(fi);memoryBudget(ini,src,bones,mapping,Collections.singletonList(vars),o.fallback,log);
                     Build b=new Build();b.materials.putAll(registry.materials);
+                    b.resourceOnly=o.resourceOnly;b.indexedVulkan=o.resourceOnly&&o.indexedVulkan;
                     collect(ini,src,bones,mapping,vars,0,b,log,o.fallback);
                     if(liveEffects)packTransparency(ini,b,bones,mapping,o.fallback,replay,Collections.singletonList(replay.frames.get(fi)),resources(ini,src,vars),log);
                     check(!b.groups.isEmpty(),"动画帧没有有效模型绘制："+frame);
@@ -2310,6 +2354,7 @@ public final class ModelConverter {
         public Options deviceRenderers(Map<String,String> m){deviceRenderers=new HashMap<>();if(m!=null)for(Map.Entry<String,String> e:m.entrySet())deviceRenderers.put(lower(e.getKey()),e.getValue());return this;}
         public List<Object> sceneTargets=new ArrayList<>();boolean gpuScene=false,indexedVulkan=false,resourceOnly=false,allTextureInis=false,sharedIni=false;
         Map<String,String[]> pcSkin=Collections.emptyMap();
+        Map<String,Integer> pcMatrixViews=Collections.emptyMap();
         List<Object> lodTargets=Collections.emptyList();
         Set<String> packedHashes=new TreeSet<>();
         Map<String,Object> character(int id){Map<String,Object> c=Json.of("id",id,"names",new ArrayList<Object>(names));if(outfit!=null&&!outfit.isEmpty())c.put("outfit",outfit);
@@ -2448,7 +2493,7 @@ public final class ModelConverter {
         // Resolve the MOD root and the selected INI in the same path space before computing resource-relative paths.
         src=src.getCanonicalFile();
         File chosen=o.ini==null?null:o.ini.getCanonicalFile();
-        Ini ini=new Ini(src,chosen);ini.resourceOnly=o.resourceOnly;ini.pcSkin=o.pcSkin;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
+        Ini ini=new Ini(src,chosen);ini.resourceOnly=o.resourceOnly;ini.pcSkin=o.pcSkin;ini.pcMatrixViews=o.pcMatrixViews;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
         ini.managedShaderLibraryRoot=o.managedShaderLibraryRoot;List<Bones> bones;
         // A mod that converts (or fails for another reason) leaves no texture-only diagnostic of an earlier import behind.
         if(o.textureDiag!=null&&(!textureOnly(ini)||o.textureMods))TextureDiag.remove(o.textureDiag,dest.getName());

@@ -36,6 +36,22 @@ int main(int argc,char**argv){
    assert(unity->parts.size()==i);
   }
   for(auto& part:m->parts){assert(!part.draws.empty());for(auto& d:part.draws)assert(m->materials.count(d.row.name));std::vector<Submesh> subs;std::vector<Material> rows;activeDraws(part.draws,m->variants.defaults,subs,rows);assert(!subs.empty());
+   if(part.pcMatrixView){
+    const auto mesh=packVulkanSkin(part,{},1,{},true);
+    assert(mesh.pcMatrixView==part.pcMatrixView&&mesh.requiredBones<=part.pcMatrixView);
+    for(unsigned vertex=0;vertex<mesh.vertices;vertex++){
+     const auto* raw=part.weights.data()+32*vertex;
+     const auto* uploaded=mesh.weights.data()+32*vertex;
+     for(unsigned lane=0;lane<4;lane++){
+      const auto joint=u32(raw+16+4*lane);
+      const auto weight=f32(raw+4*lane);
+      assert(u32(uploaded+16+4*lane)<part.pcMatrixView);
+      if(joint>=part.pcMatrixView||weight==0){
+       assert(f32(uploaded+4*lane)==0&&u32(uploaded+16+4*lane)==0);
+      }else assert(u32(uploaded+16+4*lane)==joint&&f32(uploaded+4*lane)==weight);
+     }
+    }
+   }
    if(part.transparency){
     const auto& extra=*part.transparency;
     const auto mesh=packVulkanSkin(part,{},1,{},true,true);

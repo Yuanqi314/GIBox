@@ -270,7 +270,7 @@ public final class Importer {
         ModelConverter.Options options=new ModelConverter.Options().variants(true).replace(true).ini(ini).textureMods(true);
         options.indexedVulkan=true;options.resourceOnly=true;options.sharedIni=multiple;
         ModTargets.Index resourceIndex=ModTargets.index(shared);
-        options.pcSkin=resourceIndex.skin;
+        options.pcSkin=resourceIndex.skin;options.pcMatrixViews=resourceIndex.pcMatrixViews;
         options.lodTargets=ModTargets.lodTargets(ini,resourceIndex);
         options.pcTextures(DeviceHashes.pcTextures(shared));
         options.source(mod.getAbsolutePath(),ModLibrary.signature(mod));

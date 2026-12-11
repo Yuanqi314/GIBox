@@ -161,12 +161,11 @@ public final class DirectImportTest {
                 "independent texture and dedicated UI were not retained together");
 
             float[] weights={1.0f,1.0e-8f,0f,0f};
-            int[] indices={1,13,-1,-1};
-            ModelConverter.validateIndexedWeights(weights,indices,14);
-            require(weights[1]==1.0e-8f&&indices[1]==13&&indices[2]==0,"positive author weight was rewritten");
+            ModelConverter.validateIndexedWeights(weights);
+            require(weights[0]==1.0f&&weights[1]==1.0e-8f,"positive author weight was rewritten");
             try {
-                ModelConverter.validateIndexedWeights(weights,indices,13);
-                throw new AssertionError("out-of-range effective author weight accepted");
+                ModelConverter.validateIndexedWeights(new float[]{1f,Float.NaN,0f,0f});
+                throw new AssertionError("non-finite author weight accepted");
             } catch(IllegalArgumentException expected) {}
             System.out.println("Direct import: role-free geometry equals full skeleton conversion, one identity for multiple active INIs, manual labels leave blob bytes intact");
         } finally { ModelConverter.remove(root); }

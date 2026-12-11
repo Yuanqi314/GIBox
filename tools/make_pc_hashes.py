@@ -72,6 +72,14 @@ def main():
                 value = e.get(field, "").lower()
                 if HEX8.fullmatch(value) and value != "00000000":
                     c[field] = value
+            # Optional reviewed PC evidence. Only direct matrix array reads with a
+            # verified effective view (after overrides) are eligible. Never derive
+            # this from the largest vertex-group index or an Android skeleton.
+            view = e.get("verifiedDirectMatrixView")
+            if (c["ib"] and "position_vb" in c and "blend_vb" in c and isinstance(view, dict)
+                    and view.get("stride") == 64 and type(view.get("elements")) is int
+                    and 1 <= view["elements"] <= 512):
+                c["verifiedDirectMatrixView"] = {"stride": 64, "elements": view["elements"]}
             if c["ib"]:
                 c["indexes"] = idx
             if e.get("object_index_counts"):

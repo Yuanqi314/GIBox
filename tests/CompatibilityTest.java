@@ -555,6 +555,40 @@ public final class CompatibilityTest {
         ok(rejected&&generation.equals(ModelManifest.read(out).generation),"unsupported programs fail before replacing a working conversion");
         GimiPatternsTest.put(src,"Citlali.ini",text);File models=new File(base,"animation-models");models.mkdir();
         Importer.Result result=Importer.convert(src,10000107,models,new File(base,"no-skeleton"),DECODE,new StringBuilder());ok(result.summary.contains("模型动画：3 帧"),"the import dialog must explain full animation conversion");
+        ModelConverter.Options direct=new ModelConverter.Options().variants(true);
+        direct.resourceOnly=true;direct.indexedVulkan=true;
+        File pc=new File(base,"pc-view");ok(pc.mkdir(),"create PC reference fixture");
+        Map<String,Object> component=Json.of("ib","44444444","position_vb","11111111","blend_vb","22222222",
+            "verifiedDirectMatrixView",Json.of("elements",2,"stride",64));
+        Map<String,Object> database=Json.of("characters",Collections.singletonList(Json.of("name","Synthetic","avatar",0,
+            "components",Collections.singletonList(component))));
+        GimiPatternsTest.put(pc,"pc-hashes.json",Json.write(database));
+        ModTargets.Index references=ModTargets.index(pc);
+        direct.pcSkin=references.skin;direct.pcMatrixViews=references.pcMatrixViews;
+        File authored=new File(base,"direct-animation");
+        for(int i=0;i<6;i++){
+            skin.putFloat(i*32,.5f).putFloat(i*32+4,1f).putInt(i*32+16,i%2).putInt(i*32+20,i%2==0?119:-1);
+            skin.putInt(i*32+24,99999);
+        }
+        GimiPatternsTest.put(src,"CitlaliBlend.buf",skin.array());
+        ModelConverter.convert(src,null,authored,0,direct,DECODE,new StringBuilder());
+        Map<String,Object> directManifest=Fixtures.manifest(authored);
+        for(Object frame:Json.arr(Json.obj(directManifest.get("animation"),"animation").get("frames"),"frames",3,3)){
+            Map<String,Object> row=Json.obj(Json.arr(Json.obj(frame,"frame").get("parts"),"parts",1,1).get(0),"part");
+            ok(Fixtures.number(row,"pcMatrixView")==2,"stock Blend lacks zero-read evidence");
+            ok(Arrays.equals(skin.array(),Fixtures.view(authored,Json.obj(row.get("data"),"data").get("weights")).array()),
+                "animation changed an authored index or normalized a non-unit blend");
+        }
+        if(nativeChecker!=null){
+            Process check=new ProcessBuilder(nativeChecker,authored.getAbsolutePath()).inheritIO().start();
+            ok(check.waitFor()==0,"native reader rejected raw animated Blend");
+        }
+        GimiPatternsTest.put(src,"Extra.ini","[ShaderOverrideOther]\nhash = 123456789abcdef0\nvs-t0 = ResourceMatrices\n");
+        try{
+            ModelConverter.convert(src,null,new File(base,"unknown-palette"),0,direct,DECODE,new StringBuilder());
+            throw new AssertionError("assumed stock PC matrix access with a custom binding");
+        }catch(IllegalArgumentException expected){ok(expected.getMessage().contains("额外绑定"),expected.toString());}
+        Files.delete(new File(src,"Extra.ini").toPath());
         // Invalid animation weights fail both directly and through a source carrying the retired setting.
         File library=new File(base,"animation-library/10000107");library.mkdirs();Fixtures.skeleton(library,10000107,"Scene/Avatar_Girl_Catalyst_Citlali",new String[]{"Body"},new String[]{"BoneA","BoneB"},Collections.singletonMap("Body",Fixtures.target("Body",6,2,2)));
         for(int i=0;i<6;i++){skin.putFloat(i*32,1).putFloat(i*32+4,1).putInt(i*32+16,119).putInt(i*32+20,i%2);}GimiPatternsTest.put(src,"CitlaliBlend.buf",skin.array());

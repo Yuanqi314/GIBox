@@ -44,6 +44,7 @@ public final class ModTargets {
         final Map<String,List<Evidence>> byHash=new HashMap<>();
         final Map<String,String[]> skin=new HashMap<>();
         final Set<String> ambiguousSkin=new HashSet<>();
+        final Map<String,Integer> pcMatrixViews=new HashMap<>();
 
         void add(String h,Target t,String resource,String mesh,Map<Long,Long> ranges) {
             if(h.isEmpty())return;
@@ -85,7 +86,16 @@ public final class ModTargets {
                         add(hash(part.get(key)),target,"vb",mesh,Collections.emptyMap());
                     }
                     String pos=hash(part.get("position_vb")), blend=hash(part.get("blend_vb"));
+                    if(!ib.isEmpty()&&(pos.isEmpty()||blend.isEmpty()))pcMatrixViews.put(ib,0);
                     if(!ib.isEmpty()&&!pos.isEmpty()&&!blend.isEmpty()){
+                        // Only a verified stock PC direct-index view is evidence for a zero read.
+                        // Mesh bone counts and the maximum index in the stock Blend are not view lengths.
+                        Map<?,?> view=object(part.get("verifiedDirectMatrixView"));
+                        Object elements=view.get("elements");
+                        int count=elements instanceof Number?((Number)elements).intValue():0;
+                        if(!(elements instanceof Number)||((Number)elements).doubleValue()!=count||count<1||count>512||
+                            !(view.get("stride") instanceof Number)||((Number)view.get("stride")).doubleValue()!=64)count=0;
+                        pcMatrixViews.merge(ib,count,(a,b)->a.equals(b)?a:0);
                         String[] pair={pos,blend};String[] old=skin.putIfAbsent(ib,pair);
                         if(old!=null&&!Arrays.equals(old,pair))ambiguousSkin.add(ib);
                     }
@@ -95,7 +105,8 @@ public final class ModTargets {
                     }
                 }
             }
-            for(String ib:ambiguousSkin)skin.remove(ib);
+            for(String ib:ambiguousSkin){skin.remove(ib);pcMatrixViews.remove(ib);}
+            pcMatrixViews.values().removeIf(n->n==0);
         }
         private void device(File shared, String file, OfflineSkeletons skeletons, Map<String,Target> prefabs) throws Exception {
             for(Object it:array(object(Json.read(new File(shared,file),64L<<20)).get("meshes"))){
