@@ -2467,6 +2467,46 @@ static void vertexLayoutTrial(){
  assert(tracked.skin.drawLayouts.at(handle).bindings==3&&tracked.pipelines.empty());
  tintState().devices.erase(device);T().allSkins=false;
 }
+static void descriptorSets2Trial(){
+#ifdef VK_KHR_maintenance6
+ static unsigned coreCalls,khrCalls;
+ const auto core=tintCmdBindDescriptorSets2.exchange(+[](VkCommandBuffer,const VkBindDescriptorSetsInfo*){++coreCalls;});
+ const auto khr=tintCmdBindDescriptorSets2KHR.exchange(+[](VkCommandBuffer,const VkBindDescriptorSetsInfo*){++khrCalls;});
+ const char* ext[]={"VK_KHR_maintenance6","VK_EXT_shader_object","VK_EXT_descriptor_buffer","VK_KHR_push_descriptor"};
+ VkDeviceCreateInfo create{};create.ppEnabledExtensionNames=ext;create.enabledExtensionCount=3;
+ assert(!unsupportedDescriptorState(create,VK_API_VERSION_1_3));
+#ifdef VK_VERSION_1_4
+ assert(!unsupportedDescriptorState(create,VK_API_VERSION_1_4));
+ VkPhysicalDeviceVulkan14Features features{};features.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES;
+ features.pushDescriptor=true;create.pNext=&features;
+ assert(unsupportedDescriptorState(create,VK_API_VERSION_1_4));create.pNext=nullptr;
+#endif
+ create.enabledExtensionCount=4;assert(unsupportedDescriptorState(create,VK_API_VERSION_1_3));
+ const auto device=fake<VkDevice>(9021);
+ const auto command=fake<VkCommandBuffer>(9022);
+ auto& state=tintState();state.devices.try_emplace(device);
+ state.commands[command]={device,TintCmd{}};
+ auto& cmd=state.commands.at(command).second;
+ const bool oldSkin=T().skinnedModel,oldTextures=T().renderTextures;
+ T().skinnedModel=true;T().renderTextures=true;
+ VkDescriptorSet sets[]{fake<VkDescriptorSet>(9023),fake<VkDescriptorSet>(9024)};
+ VkBindDescriptorSetsInfo info{};
+ info.sType=VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO_KHR;info.layout=fake<VkPipelineLayout>(9025);
+ info.descriptorSetCount=2;info.pDescriptorSets=sets;info.stageFlags=VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_COMPUTE_BIT;
+ tintOnCmdBindDescriptorSets2(command,&info);
+ assert(coreCalls==1&&cmd.set==sets[0]&&cmd.sampledSets[1]==sets[1]&&cmd.computeSets[1]==sets[1]);
+ info.stageFlags=VK_SHADER_STAGE_FRAGMENT_BIT;info.firstSet=1;info.descriptorSetCount=1;
+ tintOnCmdBindDescriptorSets2KHR(command,&info);
+ assert(khrCalls==1&&cmd.sampledSets[1]==sets[0]&&cmd.computeSets[1]==sets[1]);
+ info.layout={};tintOnCmdBindDescriptorSets2KHR(command,&info);
+ assert(khrCalls==2&&!cmd.sampledSets[1]&&!cmd.set&&cmd.computeSets[1]==sets[1]);
+ info.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;tintOnCmdBindDescriptorSets2(command,&info);
+ assert(coreCalls==2&&!cmd.computeSets[1]&&cmd.computeRestoreUnknown);
+ state.commands.erase(command);state.devices.erase(device);
+ T().skinnedModel=oldSkin;T().renderTextures=oldTextures;
+ tintCmdBindDescriptorSets2=core;tintCmdBindDescriptorSets2KHR=khr;
+#endif
+}
 static void tintTrial(){
  const auto d=fake<VkDevice>(1);const auto c=fake<VkCommandBuffer>(2);const auto p=fake<VkPipeline>(3);
  const auto layout=fake<VkPipelineLayout>(4);const auto original=fake<VkDescriptorSet>(5);const auto a=fake<VkImageView>(6),b=fake<VkImageView>(7);
@@ -4536,6 +4576,7 @@ int main(){
  publicObservationTrial();
  pcRouteTrial();
  vertexLayoutTrial();
+ descriptorSets2Trial();
  tintTrial();
  ordinaryTextureTrial();
  registryReloadTrial();

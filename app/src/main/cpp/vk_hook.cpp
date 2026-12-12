@@ -61,6 +61,11 @@ using VkMemoryMapInfo = VkMemoryMapInfoKHR;
 using VkMemoryUnmapInfo = VkMemoryUnmapInfoKHR;
 #endif
 
+#if defined(VK_KHR_maintenance6) && !defined(VK_VERSION_1_4)
+using VkBindDescriptorSetsInfo = VkBindDescriptorSetsInfoKHR;
+using PFN_vkCmdBindDescriptorSets2 = PFN_vkCmdBindDescriptorSets2KHR;
+#endif
+
 #ifndef VK_API_VERSION_1_4
 #define VK_API_VERSION_1_4 VK_MAKE_API_VERSION(0, 1, 4, 0)
 #endif
@@ -133,6 +138,10 @@ ms::vkcap::Tracker& T(){return ms::vkcap::tracker();}
  X(CmdDrawIndirectCountKHR) X(CmdDrawIndexedIndirectCountKHR) X(CmdDrawMultiEXT) X(CmdDrawMultiIndexedEXT) X(CmdBeginRendering) X(CmdBeginRenderingKHR)
 #define TINT_DECLARE(F) std::atomic<PFN_vk##F> tint##F{nullptr};
 TINT_FUNCTIONS(TINT_DECLARE)
+#ifdef VK_KHR_maintenance6
+TINT_DECLARE(CmdBindDescriptorSets2)
+TINT_DECLARE(CmdBindDescriptorSets2KHR)
+#endif
 TINT_DECLARE(CmdSetViewportWithCount)
 TINT_DECLARE(CmdSetViewportWithCountEXT)
 TINT_DECLARE(CreateDescriptorPool)
@@ -3508,6 +3517,52 @@ VkImageView skinImage(TextureUpload& u,unsigned id){
  return {};
 }
 
+// An optional command is intercepted only when its loader trampoline exists.
+// Extension advertisement alone does not enable descriptor buffers or shader objects.
+const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t api){
+ bool maintenance=false;
+ for(uint32_t i=0;i<create.enabledExtensionCount;++i){
+  const std::string_view ext=create.ppEnabledExtensionNames[i];
+  if(ext=="VK_KHR_push_descriptor")return "VK_KHR_push_descriptor 的内联描述符无法用普通集合恢复";
+#ifndef VK_EXT_descriptor_buffer
+  if(ext=="VK_EXT_descriptor_buffer")return "编译头文件缺少 VK_EXT_descriptor_buffer";
+#endif
+#ifndef VK_EXT_shader_object
+  if(ext=="VK_EXT_shader_object")return "编译头文件缺少 VK_EXT_shader_object";
+#endif
+  maintenance|=ext=="VK_KHR_maintenance6";
+ }
+ for(auto next=static_cast<const VkBaseInStructure*>(create.pNext);next;next=next->pNext){
+#ifdef VK_VERSION_1_4
+  if(next->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES&&
+     reinterpret_cast<const VkPhysicalDeviceVulkan14Features*>(next)->pushDescriptor)
+   return "Vulkan 1.4 pushDescriptor 内联描述符无法恢复";
+#endif
+#ifdef VK_EXT_descriptor_buffer
+  if(next->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT&&
+     reinterpret_cast<const VkPhysicalDeviceDescriptorBufferFeaturesEXT*>(next)->descriptorBuffer)
+   return "VK_EXT_descriptor_buffer 的设备地址描述符无法恢复";
+#endif
+#ifdef VK_EXT_shader_object
+  if(next->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT&&
+     reinterpret_cast<const VkPhysicalDeviceShaderObjectFeaturesEXT*>(next)->shaderObject)
+   return "VK_EXT_shader_object 的独立阶段状态无法恢复";
+#endif
+ }
+#ifdef VK_KHR_maintenance6
+ if(maintenance&&!tintCmdBindDescriptorSets2KHR.load())return "加载器缺少 vkCmdBindDescriptorSets2KHR 跳板";
+#else
+ if(maintenance)return "编译头文件缺少 VK_KHR_maintenance6";
+#endif
+ if(api>=VK_API_VERSION_1_4){
+#if defined(VK_VERSION_1_4) && defined(VK_KHR_maintenance6)
+  if(!tintCmdBindDescriptorSets2.load())return "加载器缺少 vkCmdBindDescriptorSets2 跳板";
+#else
+  return "编译头文件无法校验 Vulkan 1.4 描述符特性";
+#endif
+ }
+ return nullptr;
+}
 ::VkResult uploadOnCreateDevice(VkPhysicalDevice p,const VkDeviceCreateInfo* c,const VkAllocationCallbacks* a,VkDevice* d){
  T().deviceCreates.fetch_add(1,std::memory_order_relaxed);
  const auto r=upCreateDevice.load()(p,c,a,d);
@@ -3541,10 +3596,6 @@ VkImageView skinImage(TextureUpload& u,unsigned id){
       (ext=="VK_KHR_copy_commands2"&&(!gpuCmdCopyBuffer2KHR.load()||!gpuCmdCopyImageToBuffer2KHR.load()))){
     device.trackedBufferWriters=false;
    }
-   if(ext=="VK_KHR_push_descriptor")device.shaders.descriptorGuard="VK_KHR_push_descriptor 的绑定状态尚未跟踪";
-   if(ext=="VK_EXT_descriptor_buffer")device.shaders.descriptorGuard="VK_EXT_descriptor_buffer 的绑定状态尚未跟踪";
-   if(ext=="VK_KHR_maintenance6")device.shaders.descriptorGuard="VK_KHR_maintenance6 的绑定状态尚未跟踪";
-   if(ext=="VK_EXT_shader_object")device.shaders.descriptorGuard="VK_EXT_shader_object 的绑定状态尚未跟踪";
   }
   VkFormatProperties fmt{};upGetPhysicalDeviceFormatProperties.load()(p,VK_FORMAT_R8G8B8A8_SRGB,&fmt);
   constexpr auto required=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
@@ -3558,9 +3609,7 @@ VkImageView skinImage(TextureUpload& u,unsigned id){
   if((properties.apiVersion>=VK_API_VERSION_1_2&&(!gpuWaitSemaphores.load()||!gpuGetSemaphoreCounterValue.load()))||
      (properties.apiVersion>=VK_API_VERSION_1_3&&!gpuCmdWaitEvents2.load()))device.trackedSkinHostAccess=false;
   if(properties.apiVersion>=VK_API_VERSION_1_4&&(!gpuMapMemory2.load()||!gpuUnmapMemory2.load()))device.trackedBufferWriters=false;
-  if(!device.shaders.descriptorGuard&&properties.apiVersion>=VK_MAKE_API_VERSION(0,1,4,0)){
-   device.shaders.descriptorGuard="Vulkan 1.4 的扩展描述符绑定状态尚未跟踪";
-  }
+  device.shaders.descriptorGuard=unsupportedDescriptorState(*c,properties.apiVersion);
   u.maxTextureSide=properties.limits.maxImageDimension2D;
   bool bc=c->pEnabledFeatures&&c->pEnabledFeatures->textureCompressionBC;
   bool astc=c->pEnabledFeatures&&c->pEnabledFeatures->textureCompressionASTC_LDR;
@@ -5212,8 +5261,7 @@ bool rememberSceneDescriptors(SceneDescriptors& bound,const ShaderPipelines& sha
  }
  return used==offsetCount;
 }
-void tintOnCmdBindDescriptorSets(VkCommandBuffer c,VkPipelineBindPoint bp,VkPipelineLayout layout,uint32_t first,uint32_t n,const VkDescriptorSet* p,uint32_t offsets,const uint32_t* values){
- tintCmdBindDescriptorSets.load()(c,bp,layout,first,n,p,offsets,values);
+void recordDescriptorSets(VkCommandBuffer c,VkPipelineBindPoint bp,VkPipelineLayout layout,uint32_t first,uint32_t n,const VkDescriptorSet* p,uint32_t offsets,const uint32_t* values){
  if(T().gpuEnabled()&&n&&p&&first<8&&(bp==VK_PIPELINE_BIND_POINT_GRAPHICS||bp==VK_PIPELINE_BIND_POINT_COMPUTE)){
   std::array<uint64_t,8> handles{};const auto count=std::min(n,8u-first);
   for(unsigned i=0;i<count;i++)handles[i]=gpuHandle(p[i]);
@@ -5261,6 +5309,48 @@ void tintOnCmdBindDescriptorSets(VkCommandBuffer c,VkPipelineBindPoint bp,VkPipe
  });
 }
 
+void tintOnCmdBindDescriptorSets(VkCommandBuffer c,VkPipelineBindPoint bp,VkPipelineLayout layout,uint32_t first,uint32_t n,const VkDescriptorSet* p,uint32_t offsets,const uint32_t* values){
+ tintCmdBindDescriptorSets.load()(c,bp,layout,first,n,p,offsets,values);
+ recordDescriptorSets(c,bp,layout,first,n,p,offsets,values);
+}
+#ifdef VK_KHR_maintenance6
+void recordDescriptorSets2(VkCommandBuffer c,const VkBindDescriptorSetsInfo* info){
+ if(!info||!info->descriptorSetCount)return;
+ const auto bind=[&](VkPipelineBindPoint bp){
+  if(info->layout&&!info->pNext&&info->pDescriptorSets&&(!info->dynamicOffsetCount||info->pDynamicOffsets)){
+   recordDescriptorSets(c,bp,info->layout,info->firstSet,info->descriptorSetCount,info->pDescriptorSets,
+                        info->dynamicOffsetCount,info->pDynamicOffsets);
+   return;
+  }
+  // Inline layouts (dynamicPipelineLayout) have no restorable VkPipelineLayout.
+  // Forget both the resource tracker's old slots and the draw/skin restore recipe.
+  const bool compute=bp==VK_PIPELINE_BIND_POINT_COMPUTE;
+  const uint64_t empty=0;
+  if(T().gpuEnabled())T().bindDescriptors(gpuHandle(c),compute,0,0,&empty,1,nullptr,0);
+  tintObserve([&](auto& state){
+   auto it=state.commands.find(c);if(it==state.commands.end())return;
+   auto& cmd=it->second.second;
+   if(compute){
+    cmd.computeLayout={};cmd.computeSets={};cmd.computeRestoreUnknown=true;
+    cmd.computeRestoreLayout={};cmd.computeRestoreRecipe.reset();cmd.computeRestoreSets={};cmd.computeRestoreOffsets={};
+   }else{
+    cmd.layout={};cmd.set={};cmd.sampledLayout={};cmd.sampledSets={};
+    cmd.boundSetZeroLayout.reset();cmd.graphicsSetsUsed=UINT32_MAX;
+    if(cmd.deferred)cmd.deferred->descriptors={};
+   }
+  });
+ };
+ if(info->stageFlags&(VK_SHADER_STAGE_ALL_GRAPHICS|VK_SHADER_STAGE_MESH_BIT_EXT|VK_SHADER_STAGE_TASK_BIT_EXT))
+  bind(VK_PIPELINE_BIND_POINT_GRAPHICS);
+ if(info->stageFlags&VK_SHADER_STAGE_COMPUTE_BIT)bind(VK_PIPELINE_BIND_POINT_COMPUTE);
+}
+void tintOnCmdBindDescriptorSets2(VkCommandBuffer c,const VkBindDescriptorSetsInfo* info){
+ tintCmdBindDescriptorSets2.load()(c,info);recordDescriptorSets2(c,info);
+}
+void tintOnCmdBindDescriptorSets2KHR(VkCommandBuffer c,const VkBindDescriptorSetsInfo* info){
+ tintCmdBindDescriptorSets2KHR.load()(c,info);recordDescriptorSets2(c,info);
+}
+#endif
 void recordVertexBindings(VkCommandBuffer c,uint32_t first,uint32_t n,const VkBuffer* buffers,const VkDeviceSize* offsets,const VkDeviceSize* sizes=nullptr,bool dynamicStride=false){
  if(T().gpuBuffersEnabled()&&buffers&&offsets&&first<32)for(uint32_t j=0;j<std::min(n,32u-first);j++)
   T().bindVertex(gpuHandle(c),first+j,gpuHandle(buffers[j]),offsets[j],sizes?sizes[j]:VK_WHOLE_SIZE);
@@ -12573,6 +12663,10 @@ PFN wrapped(const char* name,PFN real){if(!real||!name||!T().enabled)return real
  if(T().tintHooks||T().gpuEnabled()){
 #define TINT_WRAP(F) if(n=="vk" #F)return wrap(tint##F,real,&tintOn##F);
   TINT_FUNCTIONS(TINT_WRAP)
+#ifdef VK_KHR_maintenance6
+  TINT_WRAP(CmdBindDescriptorSets2)
+  TINT_WRAP(CmdBindDescriptorSets2KHR)
+#endif
   TINT_WRAP(CmdSetViewportWithCount)
   TINT_WRAP(CmdSetViewportWithCountEXT)
   TINT_WRAP(UpdateDescriptorSetWithTemplate)
@@ -14959,6 +15053,10 @@ bool install(std::string& detail){
   TINT_FUNCTIONS(TINT_LOAD)
   TINT_LOAD(CreateDescriptorPool)
 #undef TINT_LOAD
+#ifdef VK_KHR_maintenance6
+  get(tintCmdBindDescriptorSets2,"vkCmdBindDescriptorSets2");
+  get(tintCmdBindDescriptorSets2KHR,"vkCmdBindDescriptorSets2KHR");
+#endif
   get(tintCmdSetViewportWithCount,"vkCmdSetViewportWithCount");
   get(tintCmdSetViewportWithCountEXT,"vkCmdSetViewportWithCountEXT");
   get(tintUpdateDescriptorSetWithTemplate,"vkUpdateDescriptorSetWithTemplate");
