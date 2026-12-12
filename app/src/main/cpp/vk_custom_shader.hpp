@@ -331,7 +331,7 @@ inline State parseState(const migoto::Section& section){
  for(const auto& [key,value]:values){
   if(key=="vs"||key=="ps"||key=="cs")continue;
   if((key=="hs"||key=="ds"||key=="gs")&&value=="null")continue;
-  if(key=="max_executions_per_frame"&&value=="0")continue;
+  if(key=="max_executions_per_frame"&&migoto::descriptorNumber(value))continue;  // Enforced by CustomShaderRun.
   if(key=="blend_state_merge"){state.blendMerge=boolValue(value);}
   else if(key=="depth_stencil_state_merge"){state.depthMerge=boolValue(value);}
   else if(key=="rasterizer_state_merge"){state.rasterMerge=boolValue(value);}

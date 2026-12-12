@@ -86,7 +86,13 @@ struct BufferDeclaration {
  const char* error=nullptr;
  uint32_t misc=0;
 };
+struct FrameLimit {
+ uint64_t frame=UINT64_MAX;
+ uint32_t maximum=0,used=0;
+ bool invalid=false;
+};
 struct ResourceDef {
+ mutable FrameLimit limit{};
  std::string name,shortName,ns,path;
  std::map<std::string,std::string> values;
  std::optional<BufferDeclaration> buffer{};
@@ -349,6 +355,7 @@ struct DrawUndo {
  bool persistDirty=false;
  bool publicPersistDirty=false;
  std::map<Var*,float> vars;
+ std::map<FrameLimit*,FrameLimit> limits;
  std::map<std::pair<int,char>,std::optional<float>> params;
  std::map<std::pair<ResourceBindings*,std::string>,std::optional<Ref>> resources;
  std::map<FramePreset*,PresetTriggers> presets;
@@ -370,7 +377,7 @@ using CommandPtr=std::shared_ptr<Command>;
 struct CommandList {std::vector<CommandPtr> commands;bool post=false;std::string section,unavailable{};bool captureTexFxDraw=false;};
 // A section with command lists ([TextureOverride], [CommandList], [Present], [Constants], a key's run). Locals live
 // with the section, start at 0 and keep their value between runs (upstream static_vars).
-struct ListSection {std::string name,ns;CommandList pre,post;std::deque<Var> locals;};
+struct ListSection {std::string name,ns;CommandList pre,post;std::deque<Var> locals;FrameLimit limit{};};
 
 struct FuzzyNumber {enum Op {Any,Eq,Ne,Lt,Le,Gt,Ge} op=Any;uint32_t value=0;
  bool matches(uint32_t v)const{switch(op){case Any:return true;case Eq:return v==value;case Ne:return v!=value;case Lt:return v<value;case Le:return v<=value;case Gt:return v>value;case Ge:return v>=value;}return false;}};
@@ -769,7 +776,7 @@ public:
  // ---- loading
  bool referenceOnly=false;
  bool executeShaderLists=false;
- bool hasRuntimeResources=false;
+ bool hasRuntimeResources=false,hasFrameLimits=false;
  bool hasStoreCommands=false;
  bool hasAutoVertexDraw=false;
  std::array<ListSection*,2> texFxDrawLists{};
@@ -997,6 +1004,7 @@ inline void DrawUndo::remember(ResourceBindings& refs,const std::string& key){
 }
 inline DrawUndo::~DrawUndo(){
  if(!engine)return;
+ for(const auto& [limit,prior]:limits)*limit=prior;
  for(auto& [preset,triggers]:presets){preset->triggers=std::move(triggers);}
  for(auto& [pool,description]:poolDefinitions){*pool=std::move(description);}
  for(auto& [pool,state]:pools){pool->state=std::move(state);}
@@ -1126,12 +1134,33 @@ inline void bindOutput(RunState& s,unsigned slot,const Ref& ref,const std::strin
  s.result->outputs.push_back({slot,ref,s.afterCaller,s.result->draws.size(),s.result->nextAttachmentOrder(),where});
  s.outputs.insert_or_assign(slot,ref);
 }
+// The limit belongs to the target, including a library shared by several callers.
+// Like variables it must roll back when the Vulkan plan cannot be recorded.
+inline bool updateFrameLimit(RunState& s,FrameLimit& limit,const std::string& where,bool reset=false){
+ if(limit.invalid){resourceUnsupported(s,where,"每帧执行上限需要非负整数");return false;}
+ if(!limit.maximum)return true;
+ const uint64_t frame=s.e.publicScope?s.e.publicScope->frameNumber:s.e.frameNumber;
+ if(!reset&&limit.frame==frame&&limit.used>=limit.maximum)return false;
+ if(s.undo)s.undo->limits.try_emplace(&limit,limit);
+ if(reset||limit.frame!=frame){limit.frame=frame;limit.used=0;}
+ if(!reset)++limit.used;
+ return true;
+}
+struct ResetLimit:Command {
+ FrameLimit* target=nullptr;
+ std::string where;
+ void run(RunState& s)override{
+  if(target)updateFrameLimit(s,*target,where,true);
+  else resourceUnsupported(s,where+" "+line,"reset_per_frame_limits 找不到目标");
+ }
+};
 inline void CustomShaderRun::run(RunState& s){
  if(!s.result||!target){
   s.e.note(Event::Unported,where,"run = "+name);
   if(s.result){s.result->customShaders.push_back(name);}
   return;
  }
+ if(!updateFrameLimit(s,target->limit,where))return;
  if(s.shaderStack.size()>=32){
   resourceUnsupported(s,where,"CustomShader 嵌套超过上限");return;
  }
@@ -1549,6 +1578,11 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
     resetPoolElement(s,*destination,*index,false,true);
    }
    dynamicDestination=destination->key(*index);
+  }
+  // Upstream counts non-null custom-resource assignments before choosing copy vs ref.
+  if(dstResource&&!destination&&r.kind!=Ref::Null&&r.kind!=Ref::None&&
+     (s.e.hasFrameLimits||(s.e.publicScope&&s.e.publicScope->hasFrameLimits))){
+   if(const auto* def=s.e.resourceDefinition(to);def&&!updateFrameLimit(s,def->limit,where))return;
   }
   if(live&&outputSlot(to)){
    const auto slot=outputIndex(to);
@@ -2144,7 +2178,17 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
   add(command,explicitList,&ls.pre,ls.pre,ls.post);
   return true;
  }
- static const std::set<std::string> unported={"reset_per_frame_limits","analyse_options","dump","special"};
+ if(key=="reset_per_frame_limits"){
+  auto command=std::make_shared<ResetLimit>();command->line=line.raw;command->where=where;
+  if(startsWith(val,"resource")){
+   if(const auto* def=resourceDefinition(resourceKey(val,ns)))command->target=&def->limit;
+  }else if(customShaderSection(val)){
+   if(auto* shader=listSection(val,ns))command->target=&shader->limit;
+  }
+  if(!command->target)limitation(where,"reset_per_frame_limits 找不到目标 "+val);
+  add(command,explicitList,&ls.pre,ls.pre,ls.post);return true;
+ }
+ static const std::set<std::string> unported={"analyse_options","dump","special"};
  if(unported.count(key)||startsWith(key,"commandlist")){auto c=std::make_shared<Unported>();c->where=where;c->what=line.raw;c->line=line.raw;
   limitation(where,key+" 未移植（属于 GPU 或帧分析操作）");add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;}
  static const std::map<std::string,size_t> drawKinds={{"draw",2},{"drawauto",0},{"drawindexed",3},{"drawindexedinstanced",5},{"drawinstanced",4},{"dispatch",3}};
@@ -2539,10 +2583,17 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
  std::set<std::string> libraryPaths,regexNamespaces;
  if(vulkanShaders){for(const auto& file:files){if(file.library){libraryPaths.insert(file.path);}}}
  std::vector<Line> constants;parseConstantsGlobals(constants);
+ const auto parseLimit=[&](FrameLimit& limit,const std::string& value){
+  const auto count=descriptorNumber(trim(value));
+  limit.invalid=!count;limit.maximum=count.value_or(0);
+  hasFrameLimits|=limit.invalid||limit.maximum!=0;
+ };
  // Every command list section exists before any is parsed, so a run may name one defined later.
  for(auto& kv:ini.sections){const Section& s=kv.second;if(!isCommandListSection(s.name)||
   (!vulkanShaders&&istarts(s.name,"ShaderOverride"))||(!executeShaderLists&&customShaderSection(s.name))||istarts(s.name,"ShaderRegex")||istarts(s.name,"Clear"))continue;
-  auto ls=std::make_unique<ListSection>();ls->name=s.name;ls->ns=s.ns;lists[kv.first]=std::move(ls);}
+  auto ls=std::make_unique<ListSection>();ls->name=s.name;ls->ns=s.ns;
+  if(customShaderSection(s.name))for(const auto& l:s.lines)if(l.hasEquals&&lower(l.key)=="max_executions_per_frame"){parseLimit(ls->limit,l.val);break;}
+  lists[kv.first]=std::move(ls);}
  for(const auto& file:files)if(file.texFxLifecycle){
   const auto projected=[&](const char* name)->ListSection*{
    const auto* section=ini.find(name);
@@ -2559,6 +2610,7 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
   if(istarts(s.name,"Resource")){ResourceDef r;r.name=s.name;r.ns=s.ns;r.path=s.path;const char* p=sectionPrefix(s.name);
    r.shortName=s.ns.empty()?s.name:std::string(p)+s.name.substr(std::string(p).size()+s.ns.size()+2);
    for(auto& l:s.lines)if(l.hasEquals&&!r.values.count(lower(l.key)))r.values[lower(l.key)]=l.val;
+   if(auto it=r.values.find("max_copies_per_frame");it!=r.values.end()){parseLimit(r.limit,it->second);r.values.erase(it);}
    if(vulkanShaders){r.buffer=bufferDeclaration(r);r.attachmentFormat=attachmentFormat(r);hasRuntimeResources|=bool(r.buffer);}
    resources[kv.first]=std::move(r);}
   else if(istarts(s.name,"ShaderRegex")&&libraryPaths.count(s.path)){
@@ -2645,6 +2697,10 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
  }}
 
 inline void Engine::start(const std::map<std::string,float>& persisted){
+ if(hasFrameLimits){
+  for(auto& row:lists)row.second->limit.used=0;
+  for(auto& row:resources)row.second.limit.used=0;
+ }
  releasePublicOverrides();
  for(auto& key:keys)for(auto& preset:key.presets){preset.active=false;}
  for(auto& kv:globals)kv.second.value=initial[kv.first];
@@ -2884,7 +2940,7 @@ inline void pairTexFxTransparency(DrawResult& result,const DrawInfo& caller){
 inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  DrawResult r;r.bindings=d.bindings;
  std::optional<DrawUndo> localUndo;
- if(!undo&&d.live&&(hasRuntimeResources||hasStoreCommands||publicScope||!framePresets.empty())){undo=&localUndo.emplace();}
+ if(!undo&&d.live&&(hasFrameLimits||hasRuntimeResources||hasStoreCommands||publicScope||!framePresets.empty())){undo=&localUndo.emplace();}
  if(undo){undo->begin(*this);}
  auto shaders=[&](RunState& s){
   for(const auto& name:d.shaderLists){

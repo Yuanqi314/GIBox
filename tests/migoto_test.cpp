@@ -127,6 +127,58 @@ static void customShaders(){
  CHECK_EQ(draws[1].bindings.at("ps-t0").resource,"resource\\lib\\b");
  CHECK_EQ(draws[2].bindings.at("ps-t0").resource,"resource\\lib\\b");
 }
+static void frameLimits(){
+ Engine e;
+ e.load({{"lib.ini",R"ini(
+namespace = Test
+[ResourceTarget]
+max_copies_per_frame = 1
+[CustomShaderOnce]
+max_executions_per_frame = 1
+draw = 3,0
+[TextureOverrideCalls]
+hash = 11112222
+ResourceTarget = ref ps-t0
+ResourceTarget = ref ps-t1
+run = CustomShaderOnce
+run = CustomShaderOnce
+[TextureOverrideReset]
+hash = 11113333
+reset_per_frame_limits = ResourceTarget
+ResourceTarget = ref ps-t1
+reset_per_frame_limits = CustomShaderOnce
+run = CustomShaderOnce
+post reset_per_frame_limits = CustomShaderOnce
+[TextureOverrideBad]
+hash = 11114444
+run = CustomShaderOnce
+pre clear = o0 0
+)ini"}},true);
+ e.start();
+ auto info=drawOf({{"ib",Ref::game(0x11112222)},{"ps-t0",Ref::game(42)},{"ps-t1",Ref::game(99)}},{"ib"});
+ info.live=true;
+ {
+  DrawUndo undo;
+  CHECK(e.draw(info,&undo).draws.size()==1);
+ }
+ auto first=e.draw(info);
+ CHECK(!first.unsupported&&first.draws.size()==1&&first.shaderCalls.size()==1);
+ CHECK(e.draw(info).draws.empty());
+ const auto key=e.resourceKey("resourcetarget","Test");
+ CHECK(!key.empty()&&e.customResources.count(key)&&e.customResources.at(key).hash==42);
+ info.bindings["ib"]=Ref::game(0x11113333);
+ auto reset=e.draw(info);
+ CHECK(!reset.unsupported&&reset.draws.size()==1);
+ CHECK(e.customResources.count(key)&&e.customResources.at(key).hash==99);
+ info.bindings["ib"]=Ref::game(0x11114444);
+ CHECK(e.draw(info).unsupported);
+ info.bindings["ib"]=Ref::game(0x11112222);
+ CHECK(e.draw(info).draws.size()==1);
+ CHECK(e.draw(info).draws.empty());
+ ++e.frameNumber;
+ CHECK(e.draw(info).draws.size()==1);
+ CHECK(e.customResources.count(key)&&e.customResources.at(key).hash==42);
+}
 static void customShaderOutputs(){
  Engine e;
  e.load({{"",R"ini(
@@ -1794,7 +1846,7 @@ int main(){
  sampledDescriptionRules();
  explicitPointerRegions();
  publicTextOwnership();
- expressions();namespaces();conditions();prePost();customShaders();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "
