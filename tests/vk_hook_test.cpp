@@ -2530,6 +2530,20 @@ static void descriptorSets2Trial(){
  features.pushDescriptor=true;create.pNext=&features;
  assert(unsupportedDescriptorState(create,VK_API_VERSION_1_4));create.pNext=nullptr;
 #endif
+#ifdef VK_EXT_descriptor_buffer
+ VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptors{};
+ descriptors.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
+ create.pNext=&descriptors;assert(!unsupportedDescriptorState(create,VK_API_VERSION_1_3));
+ descriptors.descriptorBuffer=true;assert(unsupportedDescriptorState(create,VK_API_VERSION_1_3));
+ create.pNext=nullptr;
+#endif
+#ifdef VK_EXT_shader_object
+ VkPhysicalDeviceShaderObjectFeaturesEXT objects{};
+ objects.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT;
+ create.pNext=&objects;assert(!unsupportedDescriptorState(create,VK_API_VERSION_1_3));
+ objects.shaderObject=true;assert(unsupportedDescriptorState(create,VK_API_VERSION_1_3));
+ create.pNext=nullptr;
+#endif
  create.enabledExtensionCount=4;assert(unsupportedDescriptorState(create,VK_API_VERSION_1_3));
  const auto device=fake<VkDevice>(9021);
  const auto command=fake<VkCommandBuffer>(9022);

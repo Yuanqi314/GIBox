@@ -3658,6 +3658,9 @@ const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t
      (properties.apiVersion>=VK_API_VERSION_1_3&&!gpuCmdWaitEvents2.load()))device.trackedSkinHostAccess=false;
   if(properties.apiVersion>=VK_API_VERSION_1_4&&(!gpuMapMemory2.load()||!gpuUnmapMemory2.load()))device.trackedBufferWriters=false;
   device.shaders.descriptorGuard=unsupportedDescriptorState(*c,properties.apiVersion);
+  if(device.shaders.descriptorGuard){
+   T().noteTextureEvent("vulkan-descriptor-guard",device.shaders.descriptorGuard);
+  }
   u.maxTextureSide=properties.limits.maxImageDimension2D;
   bool bc=c->pEnabledFeatures&&c->pEnabledFeatures->textureCompressionBC;
   bool astc=c->pEnabledFeatures&&c->pEnabledFeatures->textureCompressionASTC_LDR;
@@ -4144,7 +4147,12 @@ void tintOnDestroyImage(VkDevice d,VkImage image,const VkAllocationCallbacks* a)
  if(r==VK_SUCCESS&&T().gpuEnabled()&&p&&out){
   std::vector<std::pair<unsigned,unsigned>> offsets;
   std::map<unsigned,unsigned> counts,storage;
-  bool complete=true,opaqueStorage=false;
+  // A push or device-address layout has no ordinary descriptor set identity.
+  // Do not publish dynamic offsets or writable ranges from such a layout.
+  bool complete=!(p->flags&VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR),opaqueStorage=false;
+#ifdef VK_EXT_descriptor_buffer
+  complete=complete&&!(p->flags&VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT);
+#endif
   for(uint32_t i=0;p->pBindings&&i<p->bindingCount;i++){
    const auto& b=p->pBindings[i];
    counts[b.binding]=b.descriptorCount;
@@ -4158,6 +4166,7 @@ void tintOnDestroyImage(VkDevice d,VkImage image,const VkAllocationCallbacks* a)
    for(uint32_t j=0;j<b.descriptorCount;j++)offsets.emplace_back(b.binding,j);
   }
   if(complete)T().descriptorLayout(gpuHandle(*out),std::move(offsets),std::move(counts),std::move(storage),opaqueStorage);
+  else T().descriptorLayoutDestroyed(gpuHandle(*out));
  }
  if(r==VK_SUCCESS&&p&&out)tintObserve([&](auto& s){auto& dev=s.devices[d];auto& l=dev.layouts;auto shape=tintShape(*p);
   if(T().renderTextures||T().allSkins){
