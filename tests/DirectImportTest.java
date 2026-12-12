@@ -119,6 +119,13 @@ public final class DirectImportTest {
                 .replace("filename = CitlaliPosition.buf","filename = .\\CitlaliPosition.buf");
             write(nestedIni,archivedIni.getName(),layout);
             File aliasMod=new File(aliasedLibrary,nestedMod.getName());
+            // Simulate two distinct mount names that survive canonicalization on Android.
+            require("Merged/Citlali.ini".equals(ModConfig.relativeInside(aliasMod,archivedIni)),
+                "same directory through another mount lost the nested INI path");
+            require("".equals(ModConfig.relativeInside(aliasMod,nestedMod)),
+                "the MOD root through another mount was not recognized");
+            require(ModConfig.relativeInside(aliasMod,new File(library,"OutsidePosition.buf"))==null,
+                "a sibling of the MOD was accepted through an alias");
             File aliasedOutput=Importer.convertAuto(aliasMod,models,emptyBones,decoder,new StringBuilder(),false).model;
             require(streams(aliasedOutput).equals(streams(result.model)),"aliased root changed nested geometry paths");
             Files.copy(new File(nestedIni,"CitlaliPosition.buf").toPath(),new File(library,"OutsidePosition.buf").toPath());
@@ -129,6 +136,16 @@ public final class DirectImportTest {
             } catch(IllegalArgumentException expected) {
                 require(expected.getMessage().contains("资源超出 MOD 目录"),expected.toString());
             }
+            File escape=new File(nestedIni,"Redirect.buf");
+            Files.createSymbolicLink(escape.toPath(),new File(library,"OutsidePosition.buf").toPath());
+            write(nestedIni,archivedIni.getName(),layout.replace(".\\CitlaliPosition.buf","redirect.buf"));
+            try {
+                Importer.convertAuto(aliasMod,models,emptyBones,decoder,new StringBuilder(),false);
+                throw new AssertionError("case-insensitive lookup accepted an external symlink");
+            } catch(IllegalArgumentException expected) {
+                require(expected.getMessage().contains("资源超出 MOD 目录"),expected.toString());
+            }
+            Files.delete(escape.toPath());
             Files.delete(aliasedLibrary.toPath());
 
             File combined=new File(root,"Combined collection");

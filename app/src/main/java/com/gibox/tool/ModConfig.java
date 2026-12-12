@@ -67,13 +67,24 @@ final class ModConfig {
     static List<File> geometryInis(File dir) { List<File> out = new ArrayList<>(); for (File f : allInis(dir)) if (geometry(f)) out.add(f); return out; }
     /** The scheme's path as stored in modelswap.txt ("ini"): relative to the mod folder, with forward slashes. */
     static String relative(File dir, File ini) { return dir.toPath().toAbsolutePath().normalize().relativize(ini.toPath().toAbsolutePath().normalize()).toString().replace('\\', '/'); }
+    /** Both arguments are canonical. Bind mounts can still give the same directory two names. */
+    static String relativeInside(File root, File target) throws IOException {
+        if (target.toPath().startsWith(root.toPath())) return root.toPath().relativize(target.toPath()).toString();
+        for (File dir = target; dir != null; dir = dir.getParentFile()) {
+            if (dir.isDirectory() && Files.isSameFile(root.toPath(), dir.toPath())) {
+                return dir.toPath().relativize(target.toPath()).toString();
+            }
+        }
+        return null;
+    }
     /** A stored scheme, only if it is still a model INI inside dir. */
     static File scheme(File dir, String rel) {
         if (rel == null || rel.isEmpty() || rel.startsWith("/") || rel.contains("..")) return null;
         try {
-            File f = new File(dir, rel).getCanonicalFile(); String root = dir.getCanonicalPath() + File.separator;
-            if (!f.getPath().startsWith(root) || !f.isFile() || !f.getName().toLowerCase(Locale.ROOT).endsWith(".ini") || !geometry(f)) return null;
-            return f;
+            File f = new File(dir, rel).getCanonicalFile();
+            String path = relativeInside(dir.getCanonicalFile(), f);
+            if (path == null || !f.isFile() || !f.getName().toLowerCase(Locale.ROOT).endsWith(".ini") || !geometry(f)) return null;
+            return new File(dir, path);
         } catch (IOException e) { return null; }
     }
     /** The model INI to convert: the stored scheme, else the only one. Several without a choice ask for one. */

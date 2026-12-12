@@ -34,16 +34,35 @@ public final class ModelConverter {
     private static File inside(File root,String path)throws Exception {
         String key=root.getPath()+"\0"+path;synchronized(insideCache){File hit=insideCache.get(key);if(hit!=null)return hit;}
         File f=insideUncached(root,path);synchronized(insideCache){if(insideCache.size()>8192)insideCache.clear();insideCache.put(key,f);}return f;}
+    private static String checkedRelative(File root,File target,String original)throws IOException {
+        String relative=ModConfig.relativeInside(root,target);
+        check(relative!=null,"资源超出 MOD 目录："+original);
+        return relative;
+    }
+    private static String resourcePrefix(File root,File base)throws IOException {
+        if(root.equals(base))return "";
+        String path=checkedRelative(root.getCanonicalFile(),base.getCanonicalFile(),base.getPath());
+        return path.isEmpty()?"":path+"/";
+    }
     private static File insideUncached(File root,String path)throws Exception {
-        path=path.replace('\\','/').replace("\"","");File f=new File(root,path).getCanonicalFile();String r=root.getCanonicalPath()+File.separator;
-        check(f.getPath().startsWith(r),"资源超出 MOD 目录："+path);
+        path=path.replace('\\','/').replace("\"","");
+        File canonicalRoot=root.getCanonicalFile(),f=new File(root,path).getCanonicalFile();
+        String relative=checkedRelative(canonicalRoot,f,path);
         // PC archives commonly differ only in casing (TexCoord / Texcoord, Resources / resources). Resolve each
         // missing component uniquely; retain the canonical containment check, including after following symlinks.
-        if(!f.exists()){File cursor=root;String relative=f.getPath().substring(r.length());for(String part:relative.split("/")){
-            File exact=new File(cursor,part);if(exact.exists()){cursor=exact;continue;}File[] hits=cursor.listFiles(x->x.getName().equalsIgnoreCase(part));
-            check(hits==null||hits.length<=1,"资源大小写有歧义："+path);cursor=hits!=null&&hits.length==1?hits[0]:exact;
-        }f=cursor.getCanonicalFile();check(f.getPath().startsWith(r),"资源超出 MOD 目录："+path);}
-        return f;
+        if(!f.exists()){
+            File cursor=canonicalRoot;
+            for(String part:relative.split("/")){
+                File exact=new File(cursor,part);
+                if(exact.exists()){cursor=exact;continue;}
+                File[] hits=cursor.listFiles(x->x.getName().equalsIgnoreCase(part));
+                check(hits==null||hits.length<=1,"资源大小写有歧义："+path);
+                cursor=hits!=null&&hits.length==1?hits[0]:exact;
+            }
+            relative=checkedRelative(canonicalRoot,cursor.getCanonicalFile(),path);
+        }
+        check(!relative.isEmpty(),"资源超出 MOD 目录："+path);
+        return new File(canonicalRoot,relative);
     }
 
     static final class Section { final String name;final List<String> lines=new ArrayList<>(); Section(String n){name=n;} }
@@ -332,6 +351,7 @@ public final class ModelConverter {
 
     private static Map<String,Resource> resourceDeclarations(Ini ini,File root,File base,Map<String,Integer> vars)throws Exception {
         Map<String,Resource> out=new HashMap<>();
+        String prefix=resourcePrefix(root,base);
         for(Section s:ini.sections.values()){
             if(!lower(s.name).startsWith("resource"))continue;
             String file=null,format="";int stride=0,color=DDS_COLOR_DEFAULT;
@@ -345,8 +365,7 @@ public final class ModelConverter {
                 }
             }
             if(file!=null){
-                String path=base.equals(root)?file:ModConfig.relative(root,base)+"/"+file;
-                Resource r=new Resource(inside(root,path),stride,format);
+                Resource r=new Resource(inside(root,prefix+file),stride,format);
                 r.colorSpace=color;out.put(lower(s.name),r);
             }
         }
@@ -1414,7 +1433,9 @@ public final class ModelConverter {
     private static final String[] LOGIC_FIELDS={"ib","position","blend","texcoord","ps-t0","ps-t1","ps-t2"};
     /** The namespace XXMI gives an INI: Mods\<mod folder>\<path>, or what its "namespace =" line (before the first
      *  section) says. */
-    static String logicNamespace(File root,File f,String text)throws Exception{String ns="Mods\\"+root.getName()+"\\"+f.getCanonicalPath().substring(root.getCanonicalPath().length()+1).replace('/','\\');
+    static String logicNamespace(File root,File f,String text)throws Exception{
+        String path=checkedRelative(root.getCanonicalFile(),f.getCanonicalFile(),f.getPath());
+        String ns="Mods\\"+root.getName()+"\\"+path.replace('/','\\');
         for(String raw:text.split("\\r?\\n")){String l=raw.trim();if(l.isEmpty()||l.startsWith(";"))continue;if(l.startsWith("["))break;String[] a=kv(l);if(a!=null&&a[0].equals("namespace"))ns=a[1];}
         return ns;}
     /** Every [Resource] of the logic INIs by the key the logic core gives it (lowercase "resource\<namespace>\<name>"),
@@ -1422,12 +1443,14 @@ public final class ModelConverter {
      *  matched like the conversion does) and the layout keys. Equal identities are the same resource to a renderer.
      *  The game side has no access to the mod folder; it looks resources up here (logic_game.hpp), so both use one rule. */
     private static Map<String,String> logicResources(File root,List<File> files,List<String> namespaces,List<String> texts)throws Exception{
-        Map<String,String> out=new TreeMap<>();String base=root.getCanonicalPath();
+        Map<String,String> out=new TreeMap<>();
+        root=root.getCanonicalFile();
         for(int i=0;i<files.size();i++){File f=files.get(i);String name=null;Map<String,String> kv=null;
+            String prefix=resourcePrefix(root,f.getParentFile());
             List<String> lines=new ArrayList<>(Arrays.asList(texts.get(i).split("\\r?\\n")));lines.add("[]");
             for(String raw:lines){String l=raw.trim();if(l.isEmpty()||l.startsWith(";"))continue;
                 if(l.startsWith("[")){
-                    if(name!=null){String key="resource\\"+lower(namespaces.get(i))+"\\"+lower(name.substring(8));if(!out.containsKey(key))out.put(key,logicIdentity(root,base,f,kv,key));}
+                    if(name!=null){String key="resource\\"+lower(namespaces.get(i))+"\\"+lower(name.substring(8));if(!out.containsKey(key))out.put(key,logicIdentity(root,prefix,kv,key));}
                     int e=l.indexOf(']');String n=(e<0?l.substring(1):l.substring(1,e)).trim();boolean res=lower(n).startsWith("resource")&&n.length()>8;name=res?n:null;kv=res?new LinkedHashMap<>():null;continue;}
                 if(kv!=null){String[] a=kv(l);if(a!=null&&!kv.containsKey(a[0]))kv.put(a[0],a[1].trim());}}}
         return out;}
@@ -1545,9 +1568,9 @@ public final class ModelConverter {
         }
         return null;
     }
-    private static String logicIdentity(File root,String base,File ini,Map<String,String> kv,String key){String id;String file=kv.get("filename");
-        if(file!=null){try{String rel=ini.getParentFile().getCanonicalPath().substring(base.length());rel=(rel.startsWith(File.separator)?rel.substring(1)+"/":rel.isEmpty()?"":rel+"/")+file.replace('\\','/').replace("\"","").trim();
-                File r=inside(root,rel);id="file:"+lower(r.getCanonicalPath().substring(base.length()+1).replace('\\','/'));}
+    private static String logicIdentity(File root,String prefix,Map<String,String> kv,String key){String id;String file=kv.get("filename");
+        if(file!=null){try{File r=inside(root,prefix+file.trim());
+                id="file:"+lower(checkedRelative(root,r,file));}
             catch(Exception ex){id="outside:"+lower(file.trim());}}
         else if(kv.containsKey("data")){String d=lower(kv.get("data"));id="data:"+(d.length()<=128?d:Integer.toHexString(d.hashCode())+":"+d.length());}
         else id="empty:"+key;
@@ -2492,7 +2515,7 @@ public final class ModelConverter {
         synchronized(insideCache){insideCache.clear();}
         // Resolve the MOD root and the selected INI in the same path space before computing resource-relative paths.
         src=src.getCanonicalFile();
-        File chosen=o.ini==null?null:o.ini.getCanonicalFile();
+        File chosen=o.ini==null?null:new File(src,checkedRelative(src,o.ini.getCanonicalFile(),o.ini.getPath()));
         Ini ini=new Ini(src,chosen);ini.resourceOnly=o.resourceOnly;ini.pcSkin=o.pcSkin;ini.pcMatrixViews=o.pcMatrixViews;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
         ini.managedShaderLibraryRoot=o.managedShaderLibraryRoot;List<Bones> bones;
         // A mod that converts (or fails for another reason) leaves no texture-only diagnostic of an earlier import behind.
