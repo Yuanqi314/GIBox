@@ -206,7 +206,7 @@ struct DrawInfo {
  std::function<Ref(const std::string&)> attachmentAt{};
  std::function<Ref()> backBufferAt{};
  std::function<std::optional<ImageDimensions>(AttachmentRef)> describeAttachment{};
- std::function<AttachmentAllocation(uint64_t,const std::string&,AttachmentRef,std::string_view)> allocateAttachment{};
+ std::function<AttachmentAllocation(uint64_t,const std::string&,AttachmentRef,std::string_view,bool)> allocateAttachment{};
  std::function<const char*(const Ref&)> checkAttachmentCopy{};
  bool attachmentClears=false;
 };
@@ -295,6 +295,7 @@ struct ResourceCopy {
  bool afterCaller=false;
  size_t beforeDraw=0,order=0;
  std::string where;
+ bool resolve=false;
 };
 struct AttachmentBinding {
  unsigned slot; // 0–7 color, 8 depth/stencil
@@ -1512,7 +1513,8 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
       emptyResource(s.e,r)&&!s.draw->hasModAsset(r))return;
   }
   // Vulkan views are bound from the current resource identity. No D3D cached-view reference is retained by Bind.
-  if(live&&(options&unmappedCopyOptions)&&r.kind!=Ref::Null){
+  const bool resolve=has(CopyResolveMsaa)&&dstResource&&r.kind==Ref::Attachment;
+  if(live&&(options&unmappedCopyOptions&~(resolve?CopyResolveMsaa:0))&&r.kind!=Ref::Null){
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 后端不支持该资源格式转换选项");return;
   }
   if(destination){
@@ -1537,7 +1539,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   if(live&&has(CopySetViewport)&&r.kind!=Ref::Null){
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 后端仅支持 Present 交换链目标的 set_viewport");return;
   }
-  const bool attachmentCopy=live&&dstResource&&r.kind==Ref::Attachment&&plainCopy();
+  const bool attachmentCopy=live&&dstResource&&r.kind==Ref::Attachment&&(plainCopy()||(resolve&&!description));
   bool bufferOperation=false;
   if(live&&dstResource&&r.kind!=Ref::Null&&r.kind!=Ref::Attachment&&(description||plainCopy())&&s.draw){
    ResourceAllocation found;
@@ -1590,12 +1592,12 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
     return;
    }
    auto& scope=&s.e.resourceBindings(to)==&s.e.customResources?s.e:*s.e.publicScope;
-   auto allocation=s.draw->allocateAttachment(scope.runtimeResourceScope(),to,r.attachment,definition->attachmentFormat);
+   auto allocation=s.draw->allocateAttachment(scope.runtimeResourceScope(),to,r.attachment,definition->attachmentFormat,resolve);
    if(allocation.error){resourceUnsupported(s,where+" "+line,allocation.error);return;}
    if(attachmentCopy){
     if(r.attachment==allocation.ref.attachment){resourceUnsupported(s,where,"附件不能复制到自身");return;}
     s.result->copies.push_back({r,allocation.ref,s.afterCaller,s.result->draws.size(),
-                                s.result->nextAttachmentOrder(),where});
+                                s.result->nextAttachmentOrder(),where,resolve});
    }
    r=std::move(allocation.ref);
   }else if(r.kind==Ref::Attachment&&(copies()||(!dstResource&&

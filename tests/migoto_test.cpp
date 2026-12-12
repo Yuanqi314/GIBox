@@ -791,6 +791,9 @@ pre ResourceTemporary = copy o0
 pre clear = ResourceTemporary 0.5
 draw = ResourceTemporary->width, 0
 post ResourceTemporary = copy o0
+[TextureOverrideResolve]
+hash = 22334456
+ResourceTemporary = resolve_msaa o0
 )ini"}},true);
  engine.start();
  DrawInfo draw=drawOf({{"ib",Ref::game(0x11223344u)}},{"ib"});
@@ -804,7 +807,7 @@ post ResourceTemporary = copy o0
  bool ready=false;
  unsigned requests=0;
  const auto lease=std::make_shared<int>(0);
- draw.allocateAttachment=[&](uint64_t scope,const std::string& key,AttachmentRef view,std::string_view format){
+ draw.allocateAttachment=[&](uint64_t scope,const std::string& key,AttachmentRef view,std::string_view format,bool){
   CHECK(scope!=0&&key=="resourcetemporary"&&view==source&&format.empty());
   ++requests;
   if(!ready)return AttachmentAllocation{{},"等待分配"};
@@ -829,6 +832,9 @@ post ResourceTemporary = copy o0
   CHECK(snapshot.copies[1].afterCaller&&snapshot.copies[1].order==3&&snapshot.copies[1].beforeDraw==1);
   CHECK(snapshot.copies[0].source.attachment==source&&snapshot.copies[0].destination.attachment==temporary);
  }
+ draw.bindings["ib"]=Ref::game(0x22334456u);
+ const auto resolved=engine.draw(draw);
+ CHECK(!resolved.unsupported&&resolved.copies.size()==1&&resolved.copies.front().resolve);
  draw.checkAttachmentCopy=[](auto)->const char*{return "缺少 TRANSFER_SRC";};
  const auto unsafe=engine.draw(draw);
  CHECK(unsafe.unsupported&&unsafe.copies.empty());
@@ -874,7 +880,7 @@ post clear = o0 0.25
  };
  draw.renderTargetSize=[](){return std::optional(std::array<uint32_t,2>{128,64});};
  unsigned allocations=0;
- draw.allocateAttachment=[&](uint64_t,const std::string&,AttachmentRef view,std::string_view format){
+ draw.allocateAttachment=[&](uint64_t,const std::string&,AttachmentRef view,std::string_view format,bool){
   CHECK(view==source&&format=="dxgi_format_r8g8b8a8_unorm");
   ++allocations;
   auto ref=Ref::attached(temporary);ref.attachmentLease=lease;

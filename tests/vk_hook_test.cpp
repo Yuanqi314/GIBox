@@ -1016,6 +1016,32 @@ static void temporaryAttachmentFormatTrial(){
                       (VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
  assert(request("").error&&device.temporaryRequests.size()==2);
  assert(device.targets.describe(view,source.generation)->format==VK_FORMAT_R8G8B8A8_SRGB);
+ assert(attachmentCopyCompatible(create.format,VK_FORMAT_R8G8B8A8_UNORM));
+ assert(!attachmentCopyCompatible(create.format,VK_FORMAT_B8G8R8A8_UNORM));
+ static unsigned calls,barriers;
+ const auto resolve=gpuCmdResolveImage.exchange(+[](VkCommandBuffer,VkImage,VkImageLayout src,VkImage,VkImageLayout dst,
+                                                    uint32_t n,const VkImageResolve* region){
+  assert(src==VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL&&dst==VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL&&n==1);
+  assert(region->extent.width==16&&region->extent.height==8&&region->srcSubresource.layerCount==1);
+  assert(barriers==1);++calls;
+ });
+ const auto barrier=upCmdPipelineBarrier.exchange(+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,
+                  uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t n,const VkImageMemoryBarrier* b){
+  assert(n==2);
+  if(!barriers)assert(b[0].oldLayout==VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  else assert(b[0].newLayout==VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL&&b[1].newLayout==VK_IMAGE_LAYOUT_GENERAL);
+  ++barriers;
+ });
+ assert(!temporaryImageSpec(device,command,source,"",false,true));
+ device.targets.images.at(image).samples=VK_SAMPLE_COUNT_4_BIT;
+ const auto single=temporaryImageSpec(device,command,source,"",false,true);
+ assert(single&&single->samples==VK_SAMPLE_COUNT_1_BIT&&!temporaryImageSpec(device,command,source,"r8g8b8a8_unorm",false,true));
+ RecordedAttachmentCopy copy{};
+ copy.source=image;copy.destination=fake<VkImage>(9814);copy.range=single->range;copy.extent=create.extent;
+ copy.sourceLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;copy.resolve=true;
+ copy.record(fake<VkCommandBuffer>(9815));
+ assert(barriers==2&&calls==1);
+ upCmdPipelineBarrier=barrier;gpuCmdResolveImage=resolve;
 }
 static void temporaryGroupBudgetTrial(){
  static uint64_t serial=10000,created=0,allocated=0,submits=0;

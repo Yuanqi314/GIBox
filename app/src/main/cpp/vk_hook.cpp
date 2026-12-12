@@ -2824,7 +2824,7 @@ void collectCompositionUniforms(VkDevice device,TintDevice& dev){
 }
 std::optional<attachments::ImageSpec> temporaryImageSpec(TintDevice& dev,const TintCmd& command,
                                                           migoto::AttachmentRef source,std::string_view format,
-                                                          bool storage=false){
+                                                          bool storage=false,bool resolve=false){
  if(!dev.unprotectedPools.count(command.pool)||!command.targets.inlineCommands||!graphicsRecordingQueue(dev,command)){
   return {};
  }
@@ -2839,6 +2839,11 @@ std::optional<attachments::ImageSpec> temporaryImageSpec(TintDevice& dev,const T
   }
   spec->format=replacement;
  }
+ if(resolve){
+  if(spec->range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT||spec->samples==VK_SAMPLE_COUNT_1_BIT||
+     !gpuCmdResolveImage.load()||dev.targets.views.at(reinterpret_cast<VkImageView>(uintptr_t(source.view))).format!=spec->format)return {};
+  spec->samples=VK_SAMPLE_COUNT_1_BIT;
+ }
  if(storage&&spec->range.aspectMask==VK_IMAGE_ASPECT_COLOR_BIT&&spec->samples==VK_SAMPLE_COUNT_1_BIT){
   const auto ci=spec->create();
   VkImageFormatProperties props{};
@@ -2852,8 +2857,9 @@ std::optional<attachments::ImageSpec> temporaryImageSpec(TintDevice& dev,const T
 }
 migoto::AttachmentAllocation requestTemporaryImage(TintDevice& dev,const TintCmd& command,uint64_t scope,
                                                   const std::string& name,migoto::AttachmentRef source,
-                                                  std::string_view format,bool storage=false){
- const auto spec=temporaryImageSpec(dev,command,source,format,storage);
+                                                  std::string_view format,bool storage=false,bool resolve=false){
+ const auto spec=temporaryImageSpec(dev,command,source,format,storage,resolve);
+ if(!spec&&resolve)return {{},"resolve_msaa 需要同格式的多采样颜色附件和可用的 Vulkan resolve 命令"};
  if(!spec)return {{},"copy_desc 缺少可用的附件描述或绘制上下文"};
  const TemporaryImageKey key{scope,name,*spec};
  auto it=dev.temporaryImages.find(key);
@@ -5620,9 +5626,9 @@ const char* checkAttachmentCopy(TintDevice& device,const TintCmd& command,const 
  if(range.aspectMask!=attachments::imageAspects(image->format))return "copy 需要完整的图像平面";
  const auto extent=attachments::mipExtent(image->size,range.baseMipLevel);
  const auto& area=command.targets.area;
- if(image->samples!=VK_SAMPLE_COUNT_1_BIT||range.levelCount!=1||range.layerCount!=1||
+ if(range.levelCount!=1||range.layerCount!=1||
     (!source.attachmentLease&&(area.offset.x||area.offset.y||area.extent.width!=extent.width||area.extent.height!=extent.height))){
-  return "copy 需要完整覆盖附件的单采样、单层、单 mip 视图";
+  return "copy 需要完整覆盖附件的单层、单 mip 视图";
  }
  return requestResumePass(device,command);
 }
@@ -5646,8 +5652,8 @@ void describeRenderTarget(migoto::DrawInfo& draw,TintDevice& device,const TintCm
    return current?migoto::Ref::attached({gpuHandle(current->view),current->viewGeneration}):migoto::Ref{};
   };
   draw.allocateAttachment=[&device,&command,computeImages](uint64_t scope,const std::string& name,migoto::AttachmentRef source,
-                                                          std::string_view format){
-   return requestTemporaryImage(device,command,scope,name,source,format,computeImages);
+                                                          std::string_view format,bool resolve){
+   return requestTemporaryImage(device,command,scope,name,source,format,computeImages,resolve);
   };
   draw.checkAttachmentCopy=[&device,&command](const migoto::Ref& source){return checkAttachmentCopy(device,command,source);};
  }
@@ -7476,6 +7482,18 @@ struct RecordedOutputBinding {
   scope.restore(command);
  }
 };
+// CopyResource preserves bytes, including for UNORM/SRGB views of the same DXGI format family.
+bool attachmentCopyCompatible(VkFormat src,VkFormat dst){
+ if(src==dst)return true;
+ const auto family=[](VkFormat f){
+  switch(f){
+   case VK_FORMAT_R8G8B8A8_SRGB:return VK_FORMAT_R8G8B8A8_UNORM;
+   case VK_FORMAT_B8G8R8A8_SRGB:return VK_FORMAT_B8G8R8A8_UNORM;
+   default:return f;
+  }
+ };
+ return family(src)==family(dst);
+}
 struct RecordedAttachmentCopy {
  VkImage source{},destination{};
  VkImageSubresourceRange range{};
@@ -7484,6 +7502,7 @@ struct RecordedAttachmentCopy {
  AttachmentTransferScope scope;
  std::shared_ptr<const void> lease;
  std::shared_ptr<const void> sourceLease;
+ bool resolve=false;
  void record(VkCommandBuffer command)const{
   const auto allAccess=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
   constexpr auto all=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,transfer=VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -7503,7 +7522,11 @@ struct RecordedAttachmentCopy {
    const VkImageSubresourceLayers plane{VkImageAspectFlags(aspect),range.baseMipLevel,range.baseArrayLayer,1};
    regions[count++]={plane,{},plane,{},extent};
   }
-  gpuCmdCopyImage.load()(command,source,read,destination,write,count,regions.data());
+  if(resolve){
+   const auto& first=regions.front();
+   const VkImageResolve region{first.srcSubresource,{},first.dstSubresource,{},extent};
+   gpuCmdResolveImage.load()(command,source,read,destination,write,1,&region);
+  }else gpuCmdCopyImage.load()(command,source,read,destination,write,count,regions.data());
   auto after=before;
   after[0].srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;after[0].dstAccessMask=allAccess;
   after[0].oldLayout=read;after[0].newLayout=sourceLayout;
@@ -8274,13 +8297,19 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
   };
   const auto extent=attachments::mipExtent(source->size,read.range.baseMipLevel);
   const auto destinationExtent=attachments::mipExtent(destination->size,target.range.baseMipLevel);
-  if(read.image==target.image||source->format!=destination->format||source->samples!=destination->samples||
+  if(op.resolve){
+   if(!gpuCmdResolveImage.load()||source->format!=destination->format||source->samples==VK_SAMPLE_COUNT_1_BIT||
+      destination->samples!=VK_SAMPLE_COUNT_1_BIT||read.range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT)
+    return "resolve_msaa 源和目标必须为同格式的多采样和单采样颜色图像";
+  }else if(!attachmentCopyCompatible(source->format,destination->format)||source->samples!=destination->samples)
+   return "copy 需要兼容的图像格式及相同的采样数";
+  if(read.image==target.image||!(source->usage&VK_IMAGE_USAGE_TRANSFER_SRC_BIT)||
      subresource(read)!=subresource(target)||extent.width!=destinationExtent.width||extent.height!=destinationExtent.height||
      !(destination->usage&VK_IMAGE_USAGE_TRANSFER_DST_BIT))return "复制源和目标的图像描述不兼容";
   if(const char* error=prepareTransfer())return error;
   phase.push_back({draw,op.order,RecordedAttachmentCopy{read.image,target.image,read.range,
                                                         {extent.width,extent.height,1},layout,scope(),op.destination.attachmentLease,
-                                                        op.source.attachmentLease}});
+                                                        op.source.attachmentLease,op.resolve}});
   return {};
  };
  using Input=std::variant<const migoto::AttachmentClear*,const migoto::ResourceCopy*,const migoto::AttachmentBinding*>;
@@ -9735,8 +9764,8 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
     }
     return {};
    };
-   input.allocateAttachment=[&](uint64_t scope,const std::string& name,migoto::AttachmentRef ref,std::string_view format){
-    if(const auto* image=surface())return requestTemporaryImage(dev,image->state,scope,name,ref,format);
+   input.allocateAttachment=[&](uint64_t scope,const std::string& name,migoto::AttachmentRef ref,std::string_view format,bool resolve){
+    if(const auto* image=surface())return requestTemporaryImage(dev,image->state,scope,name,ref,format,false,resolve);
     return migoto::AttachmentAllocation{{},"交换链渲染资源尚未就绪"};
    };
    input.checkAttachmentCopy=[&](const migoto::Ref& ref){
