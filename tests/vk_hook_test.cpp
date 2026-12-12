@@ -739,6 +739,15 @@ static void indirectRecordingTrial(){
  gpuCmdEndRenderPass=oldEnd;gpuCmdBeginRenderPass=oldBegin;tintCmdBindPipeline=oldPipeline;
 }
 static void shaderViewportTrial(){
+ unsigned effect=0;bool guarded=false;
+ customShader::Shader patch;patch.regexEffect=customShader::regex::Bloom;
+ customShader::mergeRegex(effect,guarded,patch);
+ customShader::mergeRegex(effect,guarded,patch);
+ assert(effect==patch.regexEffect&&!guarded&&customShader::regexStageCandidate(patch));
+ patch.guardedCoverage=true;
+ try{customShader::mergeRegex(effect,guarded,patch);assert(false);}catch(const std::runtime_error&){}
+ patch.disabledStages=VK_SHADER_STAGE_FRAGMENT_BIT;
+ assert(!customShader::regexStageCandidate(patch));
  customShader::Interface standalone,menu;
  standalone.capabilities.insert(SpvCapabilityShader);
  menu.capabilities={SpvCapabilityShader,SpvCapabilitySampled1D,SpvCapabilityImageQuery};
@@ -2971,6 +2980,9 @@ endif
   dev.filterableTemporaryAttachments.insert(format);
   auto ref=migoto::Ref::attached({gpuHandle(view),dev.targets.views.at(view).generation});
   ref.attachmentLease=std::make_shared<char>(0);
+  assert(!managedAttachment(dev,ref));
+  dev.temporaryImageLeases[view]=ref.attachmentLease;
+  assert(managedAttachment(dev,ref));
   return ref;
  };
  const auto color=temporary(600,VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
@@ -3397,6 +3409,7 @@ static void ordinaryTextureTrial(){
  dev.temporaryDepthViews.emplace(layerView,depthSample);
  auto depthRef=migoto::Ref::attached({gpuHandle(layerView),10});
  depthRef.attachmentLease=std::make_shared<char>(0);
+ dev.temporaryImageLeases[layerView]=depthRef.attachmentLease;
  clearLogic.customResources["resourcetemporarydepth"]=depthRef;
  set.images[3].imageLayout=depthLayout;
  dev.samplers[sampler]={};
@@ -3578,6 +3591,7 @@ static void ordinaryTextureTrial(){
  dev.filterableTemporaryAttachments.insert(temp.format);
  auto sampledAttachment=migoto::Ref::attached({gpuHandle(temporaryView),dev.targets.views.at(temporaryView).generation});
  sampledAttachment.attachmentLease=std::make_shared<char>(0);
+ dev.temporaryImageLeases[temporaryView]=sampledAttachment.attachmentLease;
  auto& iniState=dev.textureLogic.at({textureKey(0),true}).engine();
  iniState.customResources["resourcecolor"]=sampledAttachment;
  tintAllocateDescriptorSets=+[](VkDevice,const VkDescriptorSetAllocateInfo*,VkDescriptorSet* out){

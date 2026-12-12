@@ -242,7 +242,16 @@ struct Patch : Module {
   for(size_t i=function+1;i<instructions.size();i++){
    const auto& x=instructions[i];
    if(x.is(SpvOpFunctionEnd,1))break;
-   if(x.is(SpvOpLoad,4)&&x[3]==mainTex&&x[1]==texType)loaded.insert(x[2]);
+   const auto op=x[0]&0xffff;
+   if(op==SpvOpLoad&&x.length>=4&&x[3]==mainTex&&x[1]==texType)loaded.insert(x[2]);
+   // A merge keeps the same sampled resource only when every incoming
+   // edge is proven. Unknown loop back edges cannot establish an alias.
+   if(op==SpvOpPhi&&x.length>=5&&x.length%2&&x[1]==texType){
+    bool same=true;
+    for(unsigned j=3;j<x.length;j+=2)same&=loaded.count(x[j])!=0;
+    if(same)loaded.insert(x[2]);
+   }
+   if(x.is(SpvOpSelect,6)&&x[1]==texType&&loaded.count(x[4])&&loaded.count(x[5]))loaded.insert(x[2]);
    if(x.is(SpvOpCopyObject,4)&&x[1]==texType&&loaded.count(x[3]))loaded.insert(x[2]);
    if((x[0]&0xffff)==SpvOpImageSampleImplicitLod&&x[1]==vec4&&loaded.count(x[3])){
     sample=i;break;

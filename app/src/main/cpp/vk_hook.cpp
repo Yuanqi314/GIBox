@@ -11099,7 +11099,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     if(issued.shaderRegex){
      for(const auto& section:issued.shaderStack){
       const auto& entry=program.original->customShaders.at(section);
-      if(entry->vertex||entry->fragment||(entry->disabledStages&(VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT)))break;
+      if(!customShader::regexStageCandidate(*entry))break;
       regexStates.push_back(entry);
      }
     }
@@ -11113,6 +11113,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      if(!variant){reject(issued.where+" "+issued.line);return;}
     }
     std::optional<TextureDraw> bindings;
+    if(shader&&!shader->variant.extra.empty()&&issued.shaderRegex)regexStates.clear();
     if(shader&&shader->variant.layout){
      auto remaining=issued.bindings;
      TextureDraw extra;
@@ -11130,7 +11131,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     if(automaticVertices){bindings->vertices=std::move(autoBindings);}
     if(issued.shaderRegex){
      if(regexStates.size()==issued.shaderStack.size()){
-      if(!applyRegex(*bindings,issued.shaderRegex,replay->count,regexStates,target)&&!execution.attachments.empty()){
+      if(!applyRegex(*bindings,issued.shaderRegex,replay->count,regexStates,target)&&(!execution.attachments.empty()||independentRegex)){
        reason="着色器效果尚未就绪";reject(issued.where+" "+issued.line);return;
       }
      }else{
@@ -12698,7 +12699,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
        disabled|=entry->disabledStages;
        if(entry->vertex){disabled&=~VK_SHADER_STAGE_VERTEX_BIT;}
        if(entry->fragment){disabled&=~VK_SHADER_STAGE_FRAGMENT_BIT;}
-       replacesShader|=bool(entry->vertex||entry->fragment);
+       replacesShader|=!customShader::regexStageCandidate(*entry);
        if(changesGraphicsPipeline(*entry)){states.push_back(entry);}
       }
      }

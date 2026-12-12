@@ -587,6 +587,24 @@ struct Variant {
  unsigned positiveViewports=0;
  bool viewportWithCount=false;
 };
+inline bool regexStageCandidate(const Shader& shader){
+ // Extra descriptors on a replacement stage need a combined layout. Until
+ // then only borrow the game's already-bound registers, confirmed by reflection.
+ if(shader.disabledStages&(VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT))return false;
+ for(const auto& stage:{shader.vertex,shader.fragment}){
+  if(stage)for(const auto& row:stage->bindings.resources){
+   if(row.second.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE||
+      (row.second.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER&&!row.second.readOnly))return false;
+  }
+ }
+ return true;
+}
+inline void mergeRegex(unsigned& effect,bool& guarded,const Shader& shader){
+ if(!shader.regexEffect)return;
+ require(!effect||(effect==shader.regexEffect&&guarded==shader.guardedCoverage),
+         "ShaderRegex 修改同一输出的数据流或覆盖率约束冲突");
+ effect=shader.regexEffect;guarded=shader.guardedCoverage;
+}
 inline bool regexHdr(const std::vector<VkFormat>& color){
  return color.size()==1&&color[0]==VK_FORMAT_B10G11R11_UFLOAT_PACK32;
 }
@@ -850,7 +868,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    require(shader&&shader->reason.empty(),"CustomShader 资源不可用");
    if(shader->vertex){vertex=shader->vertex.get();}
    if(shader->fragment){fragment=shader->fragment.get();}
-   if(shader->regexEffect){regexEffect=shader->regexEffect;guardedCoverage=shader->guardedCoverage;}
+   mergeRegex(regexEffect,guardedCoverage,*shader);
    const auto& s=shader->state;
    if(s.topology){
     require(!dynamic({VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE})&&
@@ -996,6 +1014,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   }
   std::map<unsigned,ExtraBinding> extra;
   const unsigned appendSet=game.layout?unsigned(game.layout->sets.size()):UINT32_MAX;
+  const bool customFragment=fragment!=nullptr;
   Stage patched;
   unsigned regexChannels=0;
   if(regexEffect){
@@ -1004,7 +1023,11 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    if(target){if(const auto* why=regexTargetError(game,target->layout,layer)){throw std::runtime_error(why);}}
    const auto& color=game.attachments.color;
    const bool hdr=regex::materialEffect(regexEffect)&&regexHdr(color);
-   require(!fragment&&appendSet<8&&(regexGbuffer(color)||hdr),
+   for(auto* stage:{vertex,fragment})if(stage){
+    for(const auto& resource:stage->bindings.resources)
+     require(resource.first.first<appendSet,"自定义阶段的独立资源与 ShaderRegex 需要联合描述符布局");
+   }
+   require(appendSet<8&&(regexGbuffer(color)||hdr),
            "ShaderRegex 附件或片元阶段不兼容");
    std::pair<float,float> coverageRange{0.f,1.f};
    if(layer&&regexEffect!=regex::OutlineLayerDiscard){
@@ -1020,10 +1043,12 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
     }
    }
    const auto& source=game.stages[1];
-   patched.code=regex::Patch(source.module->code,source.entry).build(regexEffect,appendSet,&regexChannels,hdr,
+   const auto& code=fragment?fragment->code:source.module->code;
+   const std::string entry=fragment?"main":source.entry;
+   patched.code=regex::Patch(code,entry).build(regexEffect,appendSet,&regexChannels,hdr,
                                                                   layer?unsigned(color.size()):UINT32_MAX,guardedCoverage,coverageRange);
    require(!patched.code.empty(),"ShaderRegex 未找到可安全修改的材质或描边数据流");
-   patched.bindings=reflect(patched.code,source.entry,VK_SHADER_STAGE_FRAGMENT_BIT);
+   patched.bindings=reflect(patched.code,entry,VK_SHADER_STAGE_FRAGMENT_BIT);
    fragment=&patched;
   }
   if(vertex||fragment||target){
@@ -1096,7 +1121,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    VkShaderModuleCreateInfo info{};
    info.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;info.codeSize=code.size()*4;info.pCode=code.data();
    require(api.createModule(device,&info,nullptr,&modules.handles[i])==VK_SUCCESS,"Vulkan 拒绝 ShaderModule");
-   const bool inherited=!replacement||replacement==&patched;
+   const bool inherited=!replacement||(replacement==&patched&&!customFragment);
    stages[i]=original.state;stages[i].module=modules.handles[i];stages[i].pName=inherited?original.entry.c_str():"main";
    if(inherited&&!original.entries.empty()){
     specialization[i]={uint32_t(original.entries.size()),original.entries.data(),original.specialization.size(),original.specialization.data()};
