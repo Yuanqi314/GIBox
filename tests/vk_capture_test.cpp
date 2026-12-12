@@ -45,6 +45,53 @@ int main(){
  auto hw=ibHashes(reinterpret_cast<const uint8_t*>(wide),sizeof wide);   // 32-bit data: as uploaded, widened, narrowed back
  assert(hw.size()==12&&hw[8].variant==8&&hw[8].value==hs[0].value&&hw[9].value==hs[1].value&&hw[0].value==hs[4].value);
  uint32_t big[2]={70000,1};assert(ibHashes(reinterpret_cast<const uint8_t*>(big),8).size()==8);   // a value over 16 bit: no narrowing
+ {Tracker track;track.hotReload=true;track.inspectResources=true;track.allForms=true;
+  std::array<uint8_t,128> data{};
+  for(unsigned i=0;i<data.size();++i)data[i]=uint8_t(i+10);
+  track.created(1,data.size(),1);track.bound(1,2,0);track.mapped(2,0,data.size(),data.data());
+  track.imageCreated(3,4,4,1,1,1,1,4,37,2,1,1,4,28);
+  track.imageView(4,3,0,0);track.pipelineCreated(5,6,{});
+  track.descriptorLayout(7,{},{{0,2}});track.descriptorAllocated(8,9,7);
+  track.descriptorWrite(8,0,1,{ResourceKind::Texture,4});
+  const uint64_t set=8;
+  const ResourceSlot tex{ResourceKind::Texture,0,0,1};
+  auto bind=[&](uintptr_t id){track.bindPipeline(id,false,5);track.bindDescriptors(id,false,6,0,&set,1,nullptr,0);};
+  bind(10);bind(11);
+  const ImageCopy left{0,4,0,0,2,4,false,0,0,0,0,true},right{8,4,0,0,2,4,false,2,0,0,0,true};
+  const auto hash=crc32c(0,data.data(),64);
+  const uint32_t desc[]={4,4,1,1,28,1,0,0,8,0,0};
+  const auto pc=crc32c(hash,desc,sizeof desc),legacy=crc32c(crc32c(0,data.data(),16),desc,sizeof desc);
+  assert(pc==pcTextureHash(hash,4,4,1,28,0));
+  std::unordered_set<uint32_t> index{hash,pc,legacy};
+  std::vector<ResourceMatch> hits;
+  track.copiedImage(10,1,3,right);
+  track.boundObservationResources(10,index,hits);assert(hits.empty());
+  track.copiedImage(11,1,3,left);
+  track.boundObservationResources(11,index,hits);assert(hits.empty());
+  track.submitted(10);
+  track.boundObservationResources(11,index,hits);assert(hits.size()==3);
+  for(const auto& hit:hits)assert(hit.slot==tex&&hit.raw.value_or(hit.hash)==hash);
+  track.submitted(11);track.beginCommands(10);bind(10);
+  assert(track.boundResource(10,tex)==hash);
+  track.copiedImage(10,1,3,left);assert(!track.boundResource(10,tex));
+  track.copiedImage(10,1,3,right);assert(track.boundResource(10,tex)==hash);
+  track.imageChanged(10,3,0,1,0,1);assert(!track.boundResource(10,tex));
+  track.imageDestroyed(3);track.imageCreated(3,4,4,1,1,1,1,4,37,2,1,1,4,28);
+  track.copiedImage(10,1,3,{0,0,0,0,4,4,true});assert(!track.boundResource(10,tex));
+  track.imageCreated(12,4,4,1,2,1,1,4,37,2,1,1,4,28);
+  track.imageView(13,12,0,1);track.descriptorWrite(8,0,1,{ResourceKind::Texture,13});
+  track.copiedImage(10,1,12,{0,4,0,1,4,4,false,0,0,4,1,true});
+  assert(track.boundResource(10,tex)==crc32c(0,data.data()+64,64));
+  for(unsigned window=0;window<3;window++){
+   for(unsigned i=0;i<70;i++){
+    data[0]=uint8_t(i+70*window);
+    track.copiedImage(10,1,12,{0,4,0,1,4,4,true});
+    for(unsigned pass=0;pass<32;pass++)track.observeResources(10,false);
+   }
+   const auto samples=track.takeResourceSamples();
+   assert(!samples.empty()&&samples.size()<=48);
+  }
+ }
  // Staging copy: the source bytes read when the copy is recorded; one region beyond the source is not read.
  Tracker t;uint8_t staging[32]={};std::memcpy(staging+8,idx,sizeof idx);
  t.created(1,12,0x40);t.created(2,32,0x1);t.bound(2,9,0);t.mapped(9,0,32,staging);

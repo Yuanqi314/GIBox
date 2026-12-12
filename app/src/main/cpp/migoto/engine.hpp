@@ -854,7 +854,7 @@ public:
  void finishFrame();
  DrawResult draw(const DrawInfo& d,DrawUndo* undo=nullptr);
  struct CallerReplay {size_t count=0;bool skip=false;};
- std::string observe(const std::string& name,const DrawInfo& info,bool post,CallerReplay* replay=nullptr);
+ std::string observe(const std::string& name,const DrawInfo& info,bool post,CallerReplay* replay=nullptr,std::vector<std::pair<std::string,float>>* changes=nullptr);
  void keyDown(const std::string& section){queue(section,Input::Down);}
  enum class KeyInput {Press,Back,Select,HoldDown,HoldUp};
  bool appKey(const KeySection& key,KeyInput in,int index=-1){
@@ -2903,7 +2903,7 @@ inline void Engine::finishFrame(){
  RunState s(*this);s.post=true;s.bindings=&contextBindings;if(present!=lists.end())runList(present->second->post,s);
 }
 
-inline std::string Engine::observe(const std::string& name,const DrawInfo& info,bool post,CallerReplay* replay){
+inline std::string Engine::observe(const std::string& name,const DrawInfo& info,bool post,CallerReplay* replay,std::vector<std::pair<std::string,float>>* changes){
  if(replay){*replay={};}
  auto* list=listSection(name,"");
  if(!list)return "找不到公共命令列表";
@@ -2920,6 +2920,9 @@ inline std::string Engine::observe(const std::string& name,const DrawInfo& info,
  if((!nativeOnly&&(result.skip||!result.draws.empty()))||!result.shaderCalls.empty()||!result.customShaders.empty()||!result.clears.empty()||!result.copies.empty()||!result.outputs.empty()||
     !undo.params.empty()||!undo.resources.empty()||bindings!=info.bindings)return "命令需要可执行的 Vulkan GPU 计划";
  if(nativeOnly){replay->count=result.draws.size();replay->skip=result.skip&&!post;}
+ if(changes)for(const auto& [var,before]:undo.vars){
+  if((var->flags&VarGlobal)&&var->value!=before)changes->emplace_back(var->name,before);
+ }
  undo.commit();
  return {};
 }

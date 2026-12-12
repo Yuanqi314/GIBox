@@ -210,8 +210,8 @@ uint32_t dxgiImageFormat(VkFormat format){
   case VK_FORMAT_R16_UNORM:return 56;
   case VK_FORMAT_R8_UNORM:return 61;
   case VK_FORMAT_R8_SNORM:return 63;
-  case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:return 71;
-  case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:return 72;
+  case VK_FORMAT_BC1_RGB_UNORM_BLOCK:case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:return 71;
+  case VK_FORMAT_BC1_RGB_SRGB_BLOCK:case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:return 72;
   case VK_FORMAT_BC2_UNORM_BLOCK:return 74;
   case VK_FORMAT_BC2_SRGB_BLOCK:return 75;
   case VK_FORMAT_BC3_UNORM_BLOCK:return 77;
@@ -279,7 +279,7 @@ void invalidateSceneImageWrite(VkCommandBuffer command,VkImage image);
   const bool hashable=p->imageType==VK_IMAGE_TYPE_2D&&!(p->usage&writable)&&p->samples==VK_SAMPLE_COUNT_1_BIT;
   const auto block=hashable?imageBlock(p->format):std::array<unsigned,3>{};
   T().imageCreated(gpuHandle(*out),p->extent.width,p->extent.height,p->mipLevels,p->arrayLayers,
-                   block[0],block[1],block[2],unsigned(p->format),unsigned(p->imageType)+1,p->extent.depth,p->samples,p->usage);
+                   block[0],block[1],block[2],unsigned(p->format),unsigned(p->imageType)+1,p->extent.depth,p->samples,p->usage,dxgiImageFormat(p->format));
  }
  return result;
 }
@@ -290,8 +290,11 @@ template<class R>void resourceImageCopies(VkCommandBuffer c,VkBuffer b,VkImage i
   const auto& r=copies[i];const auto& sub=r.imageSubresource;
   if(sub.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT)continue;
   const bool complete=sub.layerCount==1&&!r.imageOffset.x&&!r.imageOffset.y&&!r.imageOffset.z&&r.imageExtent.depth==1;
+  if(sub.layerCount>256)T().imageChanged(gpuHandle(c),gpuHandle(image),sub.mipLevel,1,sub.baseArrayLayer+256,sub.layerCount-256);
   for(unsigned j=0;j<std::min(sub.layerCount,256u);j++)T().copiedImage(gpuHandle(c),gpuHandle(b),gpuHandle(image),
-   {r.bufferOffset,r.bufferRowLength,sub.mipLevel,sub.baseArrayLayer+j,r.imageExtent.width,r.imageExtent.height,complete});
+   {r.bufferOffset,r.bufferRowLength,sub.mipLevel,sub.baseArrayLayer+j,r.imageExtent.width,r.imageExtent.height,complete,
+    uint32_t(r.imageOffset.x),uint32_t(r.imageOffset.y),r.bufferImageHeight,j,
+    r.imageOffset.x>=0&&r.imageOffset.y>=0&&!r.imageOffset.z&&r.imageExtent.depth==1});
  }
 }
 void resourceOnCmdCopyBufferToImage(VkCommandBuffer c,VkBuffer b,VkImage i,VkImageLayout l,uint32_t n,const VkBufferImageCopy* r){
@@ -328,7 +331,8 @@ void resourceOnCmdCopyQueryPoolResults(VkCommandBuffer c,VkQueryPool pool,uint32
  T().updated(gpuHandle(c),gpuHandle(dst),offset,VK_WHOLE_SIZE,nullptr);
  gpuCmdCopyQueryPoolResults.load()(c,pool,first,count,dst,offset,stride,flags);
 }
-bool renderTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw);
+struct PublicPass;
+bool renderTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw,PublicPass& observation);
 void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,uint32_t instance);
 template<class R>void resourceImageWrites(VkCommandBuffer c,VkImage dst,uint32_t n,const R* regions){
  if(n&&regions){invalidateSceneImageWrite(c,dst);}
@@ -620,6 +624,7 @@ uint64_t consumedSkinVertices(const SkinUses& uses){
  }
  return count;
 }
+struct PublicRecording;
 struct TintCmd {
  VkCommandPool pool{};
  VkCommandBufferLevel level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -641,6 +646,7 @@ struct TintCmd {
  std::map<VkBuffer,SkinSource> skinSources{};
  VkCommandBufferUsageFlags beginFlags=0;
  std::unique_ptr<SkinGateRecording> skinGates{};
+ std::shared_ptr<PublicRecording> publicRecording{};
  bool waitsForHost=false;
  SkinUses skinUses{};
  std::set<uint64_t> skinCatalogs{};
@@ -848,6 +854,7 @@ struct PublicIni {
   bool commands=false;
   std::optional<ms::vkcap::ResourceSlot> slot{};
   bool textureOnly=false;
+  std::optional<uint32_t> originalHash{};
   std::map<std::string,migoto::FuzzyNumber> ranges{};
   bool matches(const ms::vkcap::RenderDraw& draw,uint32_t first)const{
    for(const auto& [key,test]:ranges){
@@ -884,6 +891,28 @@ struct PublicIni {
  migoto::IniSet declarations;
  std::map<std::string,migoto::ResourceDef> definitions;
  mutable std::shared_ptr<migoto::Engine> prepared;
+};
+// Only immutable draw facts survive recording. Do not retain a DrawInfo
+// callback referring to the recording thread, TintCmd or current descriptor sets.
+struct PublicResourceCall {
+ struct Hit {const PublicIni::Observer* rule;ms::vkcap::ObservationIdentity id;};
+ std::vector<Hit> hits;
+ migoto::DrawArguments args;
+ std::optional<std::array<uint32_t,2>> extent;
+ std::map<std::string,float> filters;
+};
+std::atomic<unsigned> livePublicRecordings{0};
+struct PublicRecording {
+ std::shared_ptr<const PublicIni> program;
+ uint64_t version=0;
+ std::vector<std::shared_ptr<const PublicResourceCall>> calls;
+ bool overflow=false;
+ PublicRecording(){livePublicRecordings.fetch_add(1,std::memory_order_relaxed);}
+ ~PublicRecording(){livePublicRecordings.fetch_sub(1,std::memory_order_relaxed);}
+ void add(const std::shared_ptr<const PublicResourceCall>& call){
+  if(calls.size()>=4096){overflow=true;calls.clear();}
+  if(!overflow)calls.push_back(call);
+ }
 };
 struct TextureProgram {
  struct Original : ShaderResourceAssets {
@@ -1674,6 +1703,8 @@ struct TintDevice {
  std::shared_ptr<migoto::Engine> publicLogic;
  size_t publicDiagnostics=0;
  std::set<std::string> observationWarnings,observationHits;
+ std::map<std::string,float> observedPersist;
+ std::map<std::string,std::string> observationSources;
  std::set<std::pair<unsigned,unsigned>> deferredRoutes;
  uint64_t nextDeferredProbe=0;
  std::map<std::shared_ptr<const ms::AnimationSpec>,ms::FrameLoop> animationClocks;
@@ -4070,8 +4101,13 @@ uint64_t skinSubmitHostEpoch(uint32_t n,const VkSubmitInfo2* p){
  }
  return result;
 }
+void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial);
+std::atomic<uint64_t> publicSubmitSerial{0};
 void submittedCommand(VkQueue queue,VkCommandBuffer command,bool supported,uint64_t hostEpoch){
  if(T().gpuBuffersEnabled()){T().submitted(gpuHandle(command));}
+ if(livePublicRecordings.load(std::memory_order_relaxed)){
+  submitPublicResources(queue,command,publicSubmitSerial.fetch_add(1,std::memory_order_relaxed)+1);
+ }
  if(T().skinnedModel)tintObserve([&](auto& s){auto q=s.queues.find(queue);if(q==s.queues.end())return;
   auto& dev=s.devices.at(q->second.first);if(!dev.upload.queued||dev.upload.usedFamily!=q->second.second)return;
   auto it=s.commands.find(command);if(it==s.commands.end()||it->second.first!=q->second.first)return;
@@ -5236,6 +5272,16 @@ void trackExecutedResources(VkCommandBuffer command,uint32_t n,const VkCommandBu
    const auto child=state.commands.find(buffers[i]);
    if(child==state.commands.end()||child->second.first!=parent->second.first){to.waitsForHost=true;continue;}
    const auto& from=child->second.second;
+   if(from.publicRecording&&!to.conditionalRendering&&buffers[i]!=command){
+    const auto& src=*from.publicRecording;
+    if(!to.publicRecording){
+     to.publicRecording=std::make_shared<PublicRecording>();
+     to.publicRecording->program=src.program;to.publicRecording->version=src.version;
+    }
+    auto& dst=*to.publicRecording;
+    if(src.overflow||src.version!=dst.version||src.program!=dst.program)dst.overflow=true;
+    if(!dst.overflow)for(const auto& call:src.calls)dst.add(call);
+   }
    to.waitsForHost|=from.waitsForHost;
    for(const auto& [buffer,source]:from.skinSources){to.skinSources.insert_or_assign(buffer,source);}
    for(const auto& job:from.sharedProduced){to.sharedProduced.insert_or_assign(job.first,job.second);}
@@ -5700,11 +5746,29 @@ void syncSkinLogic(SkinLogic& logic,const SharedSkin& skin,unsigned profile){
  }
  logic.pushed=std::move(selected);
 }
+std::string publicVariableScope(const std::string& name){
+ auto at=name.rfind('\\');
+ return at==std::string::npos?std::string():migoto::lower(name.substr(0,at));
+}
 void savePublicLogic(TintDevice& device){
  if(!device.publicLogic||!device.publicLogic->persistDirty)return;
  auto values=device.publicLogic->persistent();
  if(!values.empty()&&!device.publicIni->persistFile.empty()){
-  T().rememberLogic(device.publicIni->persistFile,{"",std::move(values)},true);
+  std::string trace;
+  if(T().allForms){
+   for(const auto& [name,value]:values){
+    const auto old=device.observedPersist.find(name);
+    if(old==device.observedPersist.end()||old->second==value)continue;
+    const auto found=device.observationSources.find(publicVariableScope(name));
+    const auto change=name+" old="+std::to_string(old->second)+" new="+std::to_string(value)+
+     " present="+std::to_string(device.publicLogic->frameNumber);
+    T().noteTextureEvent("vulkan-public-change",change+(found==device.observationSources.end()?
+     " cause=unattributed":" last_scope_change="+found->second));
+    if(trace.size()<2048)trace+=change+" ";
+   }
+   device.observedPersist=values;
+  }
+  T().rememberLogic(device.publicIni->persistFile,{"",std::move(values),{},std::move(trace)},true);
  }
  device.publicLogic->persistDirty=false;
 }
@@ -5737,6 +5801,8 @@ std::shared_ptr<migoto::Engine> publicLogic(TintDevice& device,const std::shared
   startPublicLogic(*replacement,*program,saved.value_or(std::map<std::string,float>{}));
   device.publicIni=program;device.publicLogic=std::move(replacement);device.publicDiagnostics=0;
   device.observationWarnings.clear();device.observationHits.clear();
+  device.observationSources.clear();
+  device.observedPersist=device.publicLogic->persistent();
  for(const auto* scope:{"global\\tracking","global\\region","global\\healthbar"}){
   if(program->namespaces.count(scope)&&!program->observationScopes.count(scope)){
    T().noteTextureEvent("vulkan-public-observation",std::string(scope)+"：缺少经验证的 Android 观测规则，保留上游默认值或持久值");
@@ -5906,12 +5972,87 @@ void captureNativeEvidence(VkCommandBuffer command,const ms::vkcap::RenderDraw& 
  }
  captureNativeEvidence(command,std::move(call),false);
 }
+std::string observationTrace(const PublicResourceCall::Hit& hit,uint64_t serial,uint64_t frame){
+ const auto& id=hit.id;
+ const auto& resource=id.resource;
+ char text[280];
+ std::snprintf(text,sizeof text," pc=%08x android=%08x handle=%llx gen=%llu offset=%llu upload=%llu view_gen=%llu set_gen=%llu mip=%u layer=%u frame=%llu submit_cb=%llu submitted=1 visibility=unknown",
+  hit.rule->originalHash.value_or(resource.hash),resource.raw.value_or(resource.hash),
+  (unsigned long long)id.handle,(unsigned long long)id.generation,(unsigned long long)id.offset,
+  (unsigned long long)id.upload,(unsigned long long)id.viewGeneration,(unsigned long long)id.setGeneration,id.mip,id.layer,
+  (unsigned long long)frame,(unsigned long long)serial);
+ return hit.rule->section+" slot="+ms::vkcap::resourceSlotName(resource.slot)+text;
+}
+// This is a submission-order observation, not proof of rasterized pixels.
+// Nothing from an abandoned, reset or failed recording is published.
+void submitPublicResources(VkQueue queue,VkCommandBuffer command,uint64_t serial){
+ std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
+ if(!T().publicEnabled||!publicObservers)return;
+ tintObserve([&](auto& state){
+  const auto cb=state.commands.find(command);
+  if(cb==state.commands.end()||!cb->second.second.publicRecording)return;
+  const auto q=state.queues.find(queue);
+  if(q==state.queues.end()||cb->second.first!=q->second.first)return;
+  const auto& recording=*cb->second.second.publicRecording;
+  if(recording.version!=T().publicEpoch||recording.program!=publicObservers)return;
+  auto& device=state.devices.at(cb->second.first);
+  const auto engine=publicLogic(device,recording.program);
+  auto warn=[&](const std::string& reason){
+   if(device.observationWarnings.size()<32&&device.observationWarnings.insert(reason).second)
+    T().noteTextureEvent("vulkan-public-observation",reason);
+  };
+  if(recording.overflow){warn("公共观察记录超限或版本不一致，放弃本次提交的观察");return;}
+  const bool debug=T().allForms.load(std::memory_order_relaxed);
+  for(const auto& call:recording.calls){
+   const auto& args=call->args;
+   migoto::DrawInfo draw;draw.live=true;draw.callerGeometry=args;
+   draw.call=call->filters;
+   draw.call[args.indexed?"index_count":"vertex_count"]=float(args.count);
+   draw.call[args.indexed?"first_index":"first_vertex"]=float(args.first);
+   draw.call["instance_count"]=float(args.instances);draw.call["first_instance"]=float(args.firstInstance);
+   if(call->extent)draw.renderTargetSize=[size=call->extent]{return size;};
+   std::vector<const PublicResourceCall::Hit*> valid;
+   for(const auto& hit:call->hits){
+    if(!T().observationCurrent(hit.id)){
+     if(debug)warn(hit.rule->section+"：提交时资源身份或内容已变化");
+     continue;
+    }
+    const auto& resource=hit.id.resource;
+    draw.bindings.try_emplace(ms::vkcap::resourceSlotName(resource.slot),migoto::Ref::game(resource.hash));
+    if(hit.rule->commands&&(valid.empty()||valid.back()->rule->section!=hit.rule->section))valid.push_back(&hit);
+   }
+   for(const auto* hit:valid)draw.shaderLists.push_back(hit->rule->section);
+   for(bool post:{false,true})for(auto& hit:valid){
+    if(!hit)continue;
+    const auto& section=hit->rule->section;
+    std::vector<std::pair<std::string,float>> changes;
+    const auto reason=engine->observe(section,draw,post,nullptr,debug?&changes:nullptr);
+    if(!reason.empty()){warn(section+"："+reason);hit=nullptr;continue;}
+    if(!debug)continue;
+    if(post&&device.observationHits.size()<512&&device.observationHits.insert(section).second){
+     const auto& match=hit->id.resource;
+     char hash[9];std::snprintf(hash,sizeof hash,"%08x",match.hash);
+     T().noteTextureEvent("vulkan-public-hit",section+" "+ms::vkcap::resourceSlotName(match.slot)+"="+hash);
+    }
+    if(!changes.empty()){
+     const auto trace=observationTrace(*hit,serial,engine->frameNumber);
+     for(const auto& [name,before]:changes){
+      const auto var=engine->globals.find(name);if(var==engine->globals.end())continue;
+      device.observationSources[publicVariableScope(name)]=trace;
+      T().noteTextureEvent("vulkan-public-variable",name+" old="+std::to_string(before)+
+       " new="+std::to_string(var->second.value)+" "+trace);
+     }
+    }
+   }
+  }
+ });
+}
 struct PublicPass {
  VkCommandBuffer command{};
  std::shared_ptr<const PublicIni> program;
  std::optional<migoto::DrawInfo> observed;
  std::vector<std::pair<unsigned,unsigned>> computeRules;
- std::vector<std::pair<const PublicIni::Observer*,ms::vkcap::ResourceMatch>> diagnosticHits;
+ std::shared_ptr<PublicResourceCall> resourceCall;
  bool begun=false,compute=false;
  bool skipNative=false;
  size_t nativeCalls=0;
@@ -5986,13 +6127,6 @@ struct PublicPass {
     describeDrawBuffers(*observed,device,bind,command,*engine,&program->graphicsAssets.buffers,compute,true);
     for(auto rule=observed->shaderLists.begin();rule!=observed->shaderLists.end();){
      if(!run(*engine,*rule)){rule=observed->shaderLists.erase(rule);continue;}
-     if(post&&!diagnosticHits.empty()&&device.observationHits.size()<512){
-      for(const auto& [route,hit]:diagnosticHits){
-       if(route->section!=*rule||!device.observationHits.insert(*rule).second)continue;
-       char hash[9];std::snprintf(hash,sizeof hash,"%08x",hit.hash);
-       T().noteTextureEvent("vulkan-public-hit",*rule+" "+ms::vkcap::resourceSlotName(hit.slot)+"="+hash);
-      }
-     }
      ++rule;
     }
    }
@@ -6009,53 +6143,55 @@ struct PublicPass {
  }
  void draw(const ms::vkcap::RenderDraw& draw) noexcept{
   if(!draw.hasWork()){observed.reset();return;}
-  if(publicObservers&&publicObservers->observesResources()&&T().publicEnabled){
+  // Indirect / multi-draw counts and conditional execution are not proof of work.
+  if(!draw.opaque()&&publicObservers&&publicObservers->observesResources()&&T().publicEnabled){
    try{
     const auto& library=*publicObservers;
-    const auto collect=[&](const auto& index,const ms::vkcap::ResourceMatch& identity,uint32_t first){
+    const auto collect=[&](const auto& index,const ms::vkcap::ResourceMatch& identity,uint32_t first,uint64_t upload=0){
      const auto found=index.find(identity.hash);
      if(found==index.end())return;
      for(const auto& route:found->second){
-      if((route.textureOnly&&identity.slot.kind!=ResourceKind::Texture)||
+      if((identity.raw&&!upload&&(route.textureOnly||route.slot))||
+         (route.textureOnly&&identity.slot.kind!=ResourceKind::Texture)||
          (route.slot&&!(*route.slot==identity.slot)))continue;
       if(!route.matches(draw,first)||(!route.terms.empty()&&
          !T().renderMatches(gpuHandle(command),draw,route.terms,false)))continue;
-      if(!observed){observed.emplace();program=publicObservers;}
-      if(identity.slot.kind!=ResourceKind::Texture){
-       const auto slot=ms::vkcap::resourceSlotName(identity.slot);
-       observed->bindings.try_emplace(slot,migoto::Ref::game(identity.hash));
-      }
-      if(route.commands){
-       observed->shaderLists.push_back(route.section);
-       if(T().allForms)diagnosticHits.emplace_back(&route,identity);
-      }
+      auto id=T().observationIdentity(gpuHandle(command),identity);
+      if(!id)continue;
+      id->upload=upload;
+      if(!resourceCall)resourceCall=std::make_shared<PublicResourceCall>();
+      resourceCall->hits.push_back({&route,*id});
      }
     };
     if(draw.indexed)for(const auto& index:draw.indices){
      if(!index.observable)continue;
-     const ms::vkcap::ResourceMatch hit{{ResourceKind::Index},index.hash};
-     collect(library.indexObservers,hit,index.first);
-     collect(library.resourceObservers,hit,index.first);
+     const ms::vkcap::ResourceMatch hit{{ResourceKind::Index},index.hash,index.raw};
+     collect(library.indexObservers,hit,index.first,index.upload);
+     collect(library.resourceObservers,hit,index.first,index.upload);
     }
     if(!library.resourceObservers.empty()){
      std::vector<ms::vkcap::ResourceMatch> hits;
      T().boundObservationResources(gpuHandle(command),library.resourceObservers,hits);
      for(const auto& hit:hits)collect(library.resourceObservers,hit,draw.first);
     }
-    if(observed&&observed->shaderLists.empty())observed.reset();
-    if(observed){
-     auto& lists=observed->shaderLists;
-     const auto priority=[&](const std::string& name){
-      const auto it=library.priorities.find(name);
-      return it!=library.priorities.end()?it->second:0;
-     };
-     std::sort(lists.begin(),lists.end(),[&](const auto& a,const auto& b){
-      const auto x=priority(a),y=priority(b);
-      return x==y?a<b:x<y;
-     });
-     lists.erase(std::unique(lists.begin(),lists.end()),lists.end());
+    if(resourceCall){
+     auto& hits=resourceCall->hits;
+     if(std::none_of(hits.begin(),hits.end(),[](const auto& hit){return hit.rule->commands;})){
+      resourceCall.reset();
+     }else{
+      const auto priority=[&](const std::string& name){
+       const auto it=library.priorities.find(name);
+       return it!=library.priorities.end()?it->second:0;
+      };
+      std::stable_sort(hits.begin(),hits.end(),[&](const auto& a,const auto& b){
+       const auto x=priority(a.rule->section),y=priority(b.rule->section);
+       return x==y?a.rule->section<b.rule->section:x<y;
+      });
+      resourceCall->args={draw.indexed,draw.count,draw.instances,draw.first,draw.firstInstance,draw.baseVertex};
+      if(observed)resourceCall->filters=observed->call;
+     }
     }
-   }catch(...){observed.reset();}
+   }catch(...){resourceCall.reset();}
   }
   if(!observed)return;
   if(draw.indirectCall()){
@@ -6070,6 +6206,42 @@ struct PublicPass {
   run(false,{{draw.indexed?"index_count":"vertex_count",float(draw.count)},
              {draw.indexed?"first_index":"first_vertex",float(draw.first)},
              {"instance_count",float(draw.instances)},{"first_instance",float(draw.firstInstance)}});
+ }
+ void emitted() noexcept{
+  if(!resourceCall)return;
+  tintObserve([&](auto& state){
+   auto at=state.commands.find(command);if(at==state.commands.end())return;
+   auto& bind=at->second.second;
+   if(bind.conditionalRendering)return;
+   auto& device=state.devices.at(at->second.first);
+   if(const auto it=device.shaders.originals.find(bind.pipeline);it!=device.shaders.originals.end()){
+    const auto& pipeline=*it->second;
+    const auto dynamic=[&](VkDynamicState mode){
+     return std::find(pipeline.dynamicStates.begin(),pipeline.dynamicStates.end(),mode)!=pipeline.dynamicStates.end();
+    };
+    if(pipeline.raster.rasterizerDiscardEnable&&!dynamic(VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE))return;
+    if(!dynamic(VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT)&&pipeline.viewport.scissorCount==1){
+     const VkRect2D* clip=nullptr;
+     if(!dynamic(VK_DYNAMIC_STATE_SCISSOR)){
+      if(pipeline.scissors.size()==1)clip=&pipeline.scissors.front();
+     }else if(bind.deferred&&bind.deferred->scissor)clip=&*bind.deferred->scissor;
+     if(clip&&(!clip->extent.width||!clip->extent.height))return;
+    }
+   }
+   if(bind.targets.pass){
+    if(!bind.targets.area.extent.width||!bind.targets.area.extent.height)return;
+    const auto target=device.targets.target(bind.targets,0);
+    if(target)resourceCall->extent=std::array<uint32_t,2>{target->imageSize.width,target->imageSize.height};
+   }
+   auto& recording=bind.publicRecording;
+   if(!recording){
+    recording=std::make_shared<PublicRecording>();
+    recording->program=publicObservers;recording->version=T().publicEpoch;
+   }
+   if(recording->program!=publicObservers||recording->version!=T().publicEpoch){recording->overflow=true;return;}
+   recording->add(resourceCall);
+  });
+  resourceCall.reset();
  }
  void dispatch(uint32_t x,uint32_t y,uint32_t z) noexcept{
   if(!observed)return;
@@ -6446,7 +6618,8 @@ void resourceOnCmdDraw(VkCommandBuffer c,uint32_t n,uint32_t i,uint32_t first,ui
  if(T().inspectShaders&&T().evidenceActive()){captureNativeEvidence(c,draw);}
  DeferredNativeCall scene{c};
  PublicPass observation(c,false);observation.draw(draw);
- if(T().renderTextures&&renderTextureDraw(c,draw))return;
+ if(T().renderTextures&&renderTextureDraw(c,draw,observation))return;
+ observation.emitted();
  scene.native(draw);
  gpuCmdDraw.load()(c,n,i,first,instance);
 }
@@ -6706,6 +6879,7 @@ void deliverRenderKeys(migoto::Engine& engine,const TextureProgram::Original& or
    }
   }
   savePublicLogic(device);
+  device.observationSources.clear();
   if(report){device.nextLogicStatus=seconds+0.25;T().publishLogicStatus(std::move(status));}
   if(!skinAnimations.empty()){selectSkinFrames(&device,true);}
  });
@@ -11759,8 +11933,9 @@ bool executeTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& dra
  recordTexturePasses(command,plan.after,plan.attachments.after,plan.restoreCompute);
  return true;
 }
-bool renderTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw){
+bool renderTextureDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw,PublicPass& observation){
  const auto planned=planTextureDraw(command,draw);
+ if(planned&&(!planned->skip||planned->callerFallback))observation.emitted();
  return planned&&executeTextureDraw(command,draw,*planned);
 }
 void resourceBatchedDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& draw){
@@ -11770,7 +11945,8 @@ void resourceBatchedDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& dr
  if(T().inspectShaders&&T().evidenceActive()){captureNativeEvidence(command,draw);}
  if(T().inspectResources){T().observeResources(gpuHandle(command),false);}
  PublicPass observation(command,false);observation.draw(draw);
- if(T().renderTextures&&renderTextureDraw(command,draw))return;
+ if(T().renderTextures&&renderTextureDraw(command,draw,observation))return;
+ observation.emitted();
  recordRenderDraw(command,draw);
 }
 struct TintDraw {
@@ -12987,8 +13163,9 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
  if(T().inspectShaders&&T().evidenceActive()){captureNativeEvidence(command,render);}
  PublicPass observation(command,false);observation.draw(render);
  const auto texture=T().renderTextures?planTextureDraw(command,render):std::nullopt;
- if(texture&&texture->passthrough){scene.native(render);draw(c,count,instances,first,baseVertex,firstInstance);return;}
+ if(texture&&texture->passthrough){observation.emitted();scene.native(render);draw(c,count,instances,first,baseVertex,firstInstance);return;}
  if(texture&&(texture->skip||!texture->vertices.empty()||texture->index||texture->attachments.changesOutputs)){
+  if(!texture->skip||texture->callerFallback)observation.emitted();
   executeTextureDraw(command,render,*texture);return;
  }
  if(texture){recordTexturePasses(command,texture->before,texture->attachments.before,texture->restoreCompute);}
@@ -13142,6 +13319,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
    return;}
   if(shared){if(active)T().sharedMisses.fetch_add(1,std::memory_order_relaxed);}else T().tintMisses[part].fetch_add(1,std::memory_order_relaxed);
  }
+ observation.emitted();
  if(texture&&(texture->pipeline||!texture->bindings.empty())){recordTexturePass(command,render,*texture);return;}
  if(!texture){scene.native(render);}
 #endif
@@ -13883,6 +14061,7 @@ std::shared_ptr<const PublicIni> publicIniProgram(const std::string& shared,cons
   if(specialized||(mapped&&selector.empty()))continue;
   const auto* commands=program->prepared->listSection(key,"");
   PublicIni::Observer route{section.name,{}};
+  route.originalHash=hash;
   if(hash){
    const auto found=program->prepared->overrides.find(*hash);
    if(found==program->prepared->overrides.end())continue;

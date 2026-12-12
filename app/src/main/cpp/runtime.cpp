@@ -137,8 +137,12 @@ void vulkanSettings(const ControlState& ctl,bool openGuide,bool choicesChanged,b
     std::filesystem::create_directories(dir);
     writeAtomic(file,logicPersistText(state->main,state->values,state->appEdits));
     capture.logicWritten(file,state);
+    if(!state->trace.empty())vulkanLog(shared,"vulkan-public-persist","written=1 "+state->trace);
     vulkanLog(shared,"logic-persist-saved",label+"：已保存持久变量 "+std::to_string(state->values.size())+" 个");
-   }catch(const std::exception& ex){vulkanLog(shared,"logic-persist-error",label+"："+ex.what());}
+   }catch(const std::exception& ex){
+    if(!state->trace.empty())vulkanLog(shared,"vulkan-public-persist","written=0 "+state->trace);
+    vulkanLog(shared,"logic-persist-error",label+"："+ex.what());
+   }
   }
   return !saves.empty();
  }
@@ -555,7 +559,7 @@ struct Runtime::Impl {
  // Read-only, off unless control.json textureMods.ibHash was on when the game started. Each index upload the Vulkan
  // wrappers read is checked against every texture-only mod's rule hashes (as 3DMigoto would hash the same bytes on PC);
  // a mesh already confirmed by its submesh starts is shown next to the uploads of its index count with all their hashes,
- // equal or not, so the comparison can be read either way. Every upload also goes to ib-hashes.txt (20000 lines at most).
+ // equal or not, so the comparison can be read either way. The current and previous 20000-line upload windows are kept for complete diagnostics.
  // An upload whose hash a rule names, until it is tied to one mesh of the mod's character (or said why not).
  struct IbHit {uint64_t seq=0;uint32_t value=0,bytes=0,max16=0,max32=0;uint8_t variant=0;std::string via;bool done=false;};std::vector<IbHit> ibHits;
  std::vector<vkcap::Blob> ibBlobs;uint64_t ibAt=0,ibSince=0,ibReported=0,ibFileLines=0;std::string ibWantedKey;std::set<std::string> ibWanted;bool devMapRelevant=false;uint64_t ibReportAt=0;bool ibSaidNothing=false,ibFileStarted=false;std::set<std::string> ibSaid;
@@ -659,6 +663,7 @@ struct Runtime::Impl {
  }
  uint64_t drawProbeReportAt=0;
  void drawProbeTick(vkcap::Tracker& capture,uint64_t now){
+  for(const auto& sample:capture.takeImageSamples())log("vulkan-image-resource",sample);
   for(const auto& sample:capture.takeResourceSamples())
    log("vulkan-resource",std::string(sample.compute?"dispatch #":"draw #")+std::to_string(sample.pass)+" "+
     vkcap::resourceSlotName(sample.identity.slot)+":"+hex8(sample.identity.hash)+
@@ -801,11 +806,29 @@ struct Runtime::Impl {
   if(T.inspectShaders){shaderCaptureTick(T);}
   if(T.probing())drawProbeTick(T,now);
   if(T.probeOnly.load(std::memory_order_relaxed))return;
-  auto fresh=T.take();std::string dump;const bool full=ctl.tex.hash==vkcap::Mode::Full;
-  for(auto& b:fresh){if(!full||ibFileLines>=20000)break;ibFileLines++;dump+="#"+std::to_string(b.seq)+" "+std::to_string(b.bytes)+" bytes via "+b.via+" buffer "+hex(b.buffer)+"+"+std::to_string(b.offset)+" max16 "+std::to_string(b.max16)+" |";
-   for(auto& h:b.hashes){dump+=" "+std::to_string(h.variant)+"="+hex8(h.value);}dump+="\n";}
-  if(!dump.empty()){auto file=shared+"/ib-hashes.txt";bool start=!ibFileStarted;ibFileStarted=true;
-   worker.post([file,dump,start]{std::ofstream o(file,start?std::ios::trunc:std::ios::app);if(start)o<<"# Vulkan 包装函数读到的索引上传；variant = format*4+kind（见 vk_capture.hpp）\n";o<<dump;});}
+  auto fresh=T.take();const bool full=ctl.tex.hash==vkcap::Mode::Full;
+  for(size_t pos=0;full&&pos<fresh.size();){
+   constexpr size_t capacity=20000;
+   const bool start=!ibFileStarted,rotate=ibFileLines==capacity;
+   if(rotate)ibFileLines=0;
+   std::string dump;
+   while(pos<fresh.size()&&ibFileLines<capacity){
+    const auto& b=fresh[pos++];
+    dump+="#"+std::to_string(b.seq)+" "+std::to_string(b.bytes)+" bytes via "+b.via+" buffer "+hex(b.buffer)+"+"+std::to_string(b.offset)+" max16 "+std::to_string(b.max16)+" |";
+    for(const auto& h:b.hashes)dump+=" "+std::to_string(h.variant)+"="+hex8(h.value);
+    dump+="\n";
+    ++ibFileLines;
+   }
+   worker.post([file=shared+"/ib-hashes.txt",chunk=std::move(dump),start,rotate]{
+    std::error_code ec;
+    if(start)std::filesystem::remove(file+".1",ec);
+    if(rotate)std::filesystem::rename(file,file+".1",ec);
+    std::ofstream out(file,(start||rotate)?std::ios::trunc:std::ios::app);
+    if(start||rotate)out<<"# Vulkan 包装函数读到的索引上传；variant = format*4+kind（见 vk_capture.hpp）\n";
+    out<<chunk;
+   });
+   ibFileStarted=true;
+  }
   // Kept for rules switched on later and for uploads that come before their mesh: 50000 in full, 20000 otherwise.
   {size_t cap=full?50000:20000;for(auto& b:fresh){if(ibBlobs.size()>=cap)ibBlobs.erase(ibBlobs.begin(),ibBlobs.begin()+cap/5);ibBlobs.push_back(std::move(b));}}
   // What the mods ask for: rule hash -> the rules naming it.

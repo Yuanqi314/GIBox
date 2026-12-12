@@ -2349,11 +2349,38 @@ $ticks = $\Shared\ticks
  tracker.renderMods.pop_back();tracker.skinMods.pop_back();
  std::cout<<"Vulkan public INI: PASS (one Present, both backends, preserved scope on MOD removal, new library generation)\n";
 }
+// Solve the 32 linear CRC32C equations for a suffix. Synthetic, never
+// interpreted as actual game geometry. Only the hash is a test input.
+static std::array<uint16_t,9> observerFixture(uint32_t target){
+ std::array<uint16_t,9> words{};
+ const auto digest=[&](uint32_t x){
+  std::memcpy(words.data()+7,&x,sizeof x);
+  return ms::vkcap::crc32c(0,words.data(),sizeof words);
+ };
+ uint32_t basis[32]{},bits[32]{},base=digest(0);
+ for(unsigned i=0;i<32;++i){
+  auto mask=1u<<i,value=digest(mask)^base;
+  while(value){
+   auto pivot=__builtin_ctz(value);
+   if(!basis[pivot]){basis[pivot]=value;bits[pivot]=mask;break;}
+   value^=basis[pivot];mask^=bits[pivot];
+  }
+ }
+ uint32_t mask=0;
+ for(auto value=target^base;value;){
+  auto pivot=__builtin_ctz(value);assert(basis[pivot]);
+  value^=basis[pivot];mask^=bits[pivot];
+ }
+ assert(digest(mask)==target);
+ return words;
+}
 static void publicResourcesTrial(){
  using namespace ms::vkcap;
  auto& tracker=T();
  const auto device=fake<VkDevice>(9811);
  const auto command=fake<VkCommandBuffer>(9812);
+ const auto queue=fake<VkQueue>(9828);
+ tintState().queues[queue]={device,1};
  const auto id=gpuHandle(command);
  std::array<uint8_t,32> data{};
  for(unsigned i=0;i<data.size();i++)data[i]=uint8_t(i*3+1);
@@ -2363,8 +2390,13 @@ static void publicResourcesTrial(){
  auto hex=[](uint32_t value){char text[9];std::snprintf(text,sizeof text,"%08x",value);return std::string(text);};
  ms::vkhook::LibraryPacks libraries{};
  libraries[1].stamp="observer-v1";
+ const auto rgba=pcTextureHash(raw,2,2,1,28,0);
+ const auto prefix=pcTextureHash(crc32c(0,data.data(),4),2,2,1,28,1);
  libraries[1].files.push_back({"shared",{"Shared.ini",
   "namespace = Shared\n[Constants]\nglobal $pre = 0\nglobal $post = 0\nglobal $mapped = 0\nglobal $vb = 0\n"
+  "global $pc = 0\nglobal $prefix = 0\n"
+  "[TextureOverrideDesc]\nhash = "+hex(rgba)+"\n$pc = $pc + 1\n"
+  "[TextureOverrideLegacy]\nhash = "+hex(prefix)+"\n$prefix = $prefix + 1\n"
   "[CommandListAdd]\n$pre = $pre * 10 + 1\n"
   "[TextureOverrideZ]\nhash = "+hex(raw)+"\nmatch_priority = -2\nmatch_vertex_count = >= 3\n"
   "if first_vertex == 1\nrun = CommandListAdd\nendif\npost $post = $post * 10 + 1\n"
@@ -2377,8 +2409,8 @@ static void publicResourcesTrial(){
  const auto oldPublic=tracker.publicEnabled,oldRender=tracker.renderTextures,oldHot=tracker.hotReload;
  tracker.publicEnabled=true;tracker.renderTextures=false;tracker.hotReload=true;
  publicObservers=publicIniProgram("fixture/library-raw",libraries);
- assert(publicObservers->resourceObservers.size()==3&&publicObservers->resourceObservers.at(raw).size()==2);
- assert(publicObservers->observedSections.size()==4);
+ assert(publicObservers->resourceObservers.size()==5&&publicObservers->resourceObservers.at(raw).size()==2);
+ assert(publicObservers->observedSections.size()==6);
  ++tracker.registryVersion;
  auto& dev=tintState().devices[device];
  tintState().commands.emplace(command,std::make_pair(device,TintCmd{}));
@@ -2389,9 +2421,12 @@ static void publicResourcesTrial(){
  const Copy copy{0,32,16};
  tracker.copied(9813,9815,&copy,1,id);
  tracker.bindVertex(id,0,9815,32);
- tracker.imageCreated(9817,2,2,1,1,1,1,4,37);
+ tracker.imageCreated(9817,2,2,1,1,1,1,4,37,2,1,1,4,dxgiImageFormat(VK_FORMAT_R8G8B8A8_UNORM));
  tracker.imageView(9818,9817,0,0);
- tracker.copiedImage(id,9813,9817,{0,0,0,0,2,2,true});
+ VkBufferImageCopy splits[2]={
+  {8,0,0,{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{0,1,0},{2,1,1}},
+  {0,0,0,{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{0,0,0},{2,1,1}}};
+ resourceImageCopies(command,fake<VkBuffer>(9813),fake<VkImage>(9817),2,splits);
  tracker.pipelineCreated(9819,9820,{});tracker.bindPipeline(id,false,9819);
  tracker.descriptorLayout(9821,{},{{0,1},{1,1}});
  tracker.descriptorAllocated(9822,9823,9821);
@@ -2403,16 +2438,21 @@ static void publicResourcesTrial(){
  auto oldDraw=gpuCmdDraw.exchange(+[](VkCommandBuffer,uint32_t,uint32_t,uint32_t,uint32_t){
   auto& logic=*tintState().devices.at(fake<VkDevice>(9811)).publicLogic;
   if(!native){
-   assert(logic.global("$pre","Shared")->value==12);
+   assert(logic.global("$pre","Shared")->value==0);
    assert(logic.global("$post","Shared")->value==0);
   }
   ++native;
  });
- const auto draw=[&](unsigned count){resourceOnCmdDraw(command,count,1,1,0);};
+ const auto draw=[&](unsigned count){
+  resourceOnCmdDraw(command,count,1,1,0);
+  submittedCommand(queue,command);
+  tintBegin(command);
+ };
  // One VB and two image descriptors share a hash. Pre and post each run once.
  draw(3);
  assert(engine->global("$vb","Shared")->value==1&&engine->global("$mapped","Shared")->value==0);
  assert(a.publicScope->global("$post","Shared")->value==12&&b.publicScope==engine);
+ assert(engine->global("$pc","Shared")->value==1&&engine->global("$prefix","Shared")->value==1);
  tracker.bindVertex(id,0,0,0);
  draw(2); // first rule rejected by match_vertex_count, second still runs on texture
  assert(engine->global("$pre","Shared")->value==122&&engine->global("$post","Shared")->value==122);
@@ -2427,7 +2467,15 @@ static void publicResourcesTrial(){
  assert(engine->global("$mapped","Shared")->value==3);
  tracker.copiedImage(id,9813,9817,{16,0,0,0,1,1,false});draw(3);
  assert(engine->global("$mapped","Shared")->value==3&&native==8);
+ assert(engine->global("$pc","Shared")->value==2&&engine->global("$prefix","Shared")->value==2);
+ // Rebinding after recording invalidates the recorded observation.
+ tracker.copiedImage(id,9813,9817,{16,0,0,0,2,2,true});
+ resourceOnCmdDraw(command,3,1,1,0);
+ tracker.descriptorWrite(set,0,0,{ResourceKind::Texture,0});
+ submittedCommand(queue,command);
+ assert(engine->global("$mapped","Shared")->value==3);
  gpuCmdDraw=oldDraw;
+ tintState().queues.erase(queue);
  tracker.beginCommands(id);tracker.unmapped(9814);
  tracker.destroyed(9813);tracker.destroyed(9815);tracker.descriptorReleased(set);
  tracker.descriptorLayoutDestroyed(9821);tracker.pipelineDestroyed(9819);
@@ -2495,12 +2543,20 @@ static void publicRegionTrial(){
   std::copy(sample.suffix.begin(),sample.suffix.end(),indices.end()-sample.suffix.size());
   assert(ms::vkcap::crc32c(0,indices.data(),sample.bytes)==sample.data);
   assert(program->resourceObservers.count(sample.hash));
-  tracker.beginCommands(id);
+  tracker.beginCommands(id);tintBegin(command);
   tracker.created(9874,sample.bytes,0x40);tracker.bound(9874,9875,0);
   tracker.mapped(9875,0,sample.bytes,indices.data());
   tracker.indexBound(9874,0,id,0);
   tracker.unmapped(9875);
   onCmdDrawIndexed(command,indices.size(),1,0,0,0);
+  if(!frame){
+   assert(!dev.publicLogic);
+   VkCommandBufferSubmitInfo entry{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,nullptr,command,1};
+   VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2,nullptr,0,0,nullptr,1,&entry,0,nullptr};
+   resourceSubmitted2(queue,VK_ERROR_DEVICE_LOST,1,&submit,0);
+   assert(!dev.publicLogic);
+   resourceSubmitted2(queue,VK_SUCCESS,1,&submit,0);
+  }else submittedCommand(queue,command);
   assert(dev.publicLogic&&dev.publicLogic->globals.at(key).value!=sample.expected);
   assert(logicOnQueuePresent(queue,nullptr)==VK_SUCCESS);
   ++frame;
@@ -2516,8 +2572,10 @@ static void publicRegionTrial(){
    auto* flag=dev.publicLogic->global("$mondstadt","global\\region");
    assert(flag&&flag->value==1);flag->value=0;
    const uint32_t changed=1;
+   tintBegin(command);
    tracker.updated(id,9874,0,4,&changed);
    onCmdDrawIndexed(command,indices.size(),1,0,0,0);
+   submittedCommand(queue,command);
    assert(flag->value==0);
   }
   tracker.destroyed(9874);
@@ -2525,6 +2583,10 @@ static void publicRegionTrial(){
  assert(native==4);
  const auto messages=tracker.takeTextureEvents();
  assert(std::count_if(messages.begin(),messages.end(),[](const auto& m){return m.first=="vulkan-public-hit";})==3);
+ assert(std::count_if(messages.begin(),messages.end(),[](const auto& m){
+  return m.first=="vulkan-public-change"&&m.second.find("regioncheck old=")!=std::string::npos&&
+         m.second.find("submitted=1")!=std::string::npos&&m.second.find("android=")!=std::string::npos;
+ })==3);
  tracker.allForms=false;
  // Recreate the shared session and present a frame without any resource hit.
  dev.publicLogic.reset();dev.publicIni.reset();
@@ -2536,22 +2598,122 @@ static void publicRegionTrial(){
  std::vector<uint16_t> normal(first.bytes/2);
  normal.front()=first.maximum;
  std::copy(first.suffix.begin(),first.suffix.end(),normal.end()-first.suffix.size());
- tracker.beginCommands(id);
+ tracker.beginCommands(id);tintBegin(command);
  tracker.created(9874,first.bytes,0x40);tracker.bound(9874,9875,0);
  tracker.mapped(9875,0,first.bytes,normal.data());
  tracker.indexBound(9874,0,id,0);tracker.unmapped(9875);
  onCmdDrawIndexed(command,normal.size(),1,0,0,0);
+ submittedCommand(queue,command);
  assert(logicOnQueuePresent(queue,nullptr)==VK_SUCCESS);
  assert(dev.publicLogic->globals.at(key).value==1&&native==5);
  for(const auto& m:tracker.takeTextureEvents())assert(m.first!="vulkan-public-hit");
  tracker.destroyed(9874);
+ // Every shipped Region rule goes through actual upload classification
+ // and submitted calls. These are synthetic IB aliases, not device evidence
+ // about the unknown original resource types.
+ const std::vector<std::string> flags={"domain","mondstadt","liyue","dragonspine","inazuma","enkanomiya","chasm",
+  "sumeru_forest","sumeru_desert","fontaine","teapot","chenyu","natlan","natlan_resort","nodkrai","temple_of_space","frost_moon","snezhnaya"};
+ std::array<unsigned,18> covered{};
+ auto input=[&](uint32_t target){
+  tracker.beginCommands(id);tintBegin(command);
+  const auto data=observerFixture(target);
+  tracker.created(9874,sizeof data,0x40);tracker.bound(9874,9875,0);
+  tracker.mapped(9875,0,sizeof data,data.data());tracker.indexBound(9874,0,id,0);tracker.unmapped(9875);
+ };
+ for(const auto& [hash,routes]:program->resourceObservers)for(const auto& rule:routes){
+  if(!migoto::istarts(rule.section,"TextureOverride\\global\\region\\"))continue;
+  dev.publicLogic->start({{key,-1}});
+  input(hash);
+  onCmdDrawIndexed(command,9,1,0,0,0);
+  // A reset cancels an unsubmitted draw. Zero instances and unknown
+  // conditional predicates do not prove the original actually ran.
+  tintBegin(command);
+  onCmdDrawIndexed(command,9,0,0,0,0);
+  auto& bind=tintState().commands.at(command).second;
+  bind.conditionalRendering=true;onCmdDrawIndexed(command,9,1,0,0,0);bind.conditionalRendering=false;
+  submittedCommand(queue,command);
+  assert(!bind.publicRecording);
+  bind.pipeline=fake<VkPipeline>(9882);
+  auto& recipe=dev.shaders.originals[bind.pipeline];
+  if(!recipe)recipe=std::make_shared<customShader::Graphics>();
+  recipe->viewport.scissorCount=1;
+  recipe->scissors={VkRect2D{{0,0},{0,4}}};
+  onCmdDrawIndexed(command,9,1,0,0,0);
+  assert(!bind.publicRecording);
+  bind.pipeline={};
+  onCmdDrawIndexed(command,9,1,0,0,0);
+  assert(bind.publicRecording&&bind.publicRecording->calls.size()==1);
+  for(const auto& flag:flags)assert(dev.publicLogic->global("$"+flag,"global\\region")->value==0);
+  submittedCommand(queue,command);
+  assert(logicOnQueuePresent(queue,nullptr)==VK_SUCCESS);
+  auto current=dev.publicLogic->globals.at(key).value;
+  assert(current>=0&&current<flags.size()&&current==std::floor(current));
+  assert(dev.publicLogic->global("$"+flags.at(size_t(current)),"global\\region")->value==1);
+  ++covered[size_t(current)];
+  tracker.destroyed(9874);
+ }
+ assert((covered==std::array<unsigned,18>{2,9,15,6,12,1,3,11,7,15,2,6,10,2,7,5,3,7}));
+ // Exercise the shipped guards across consecutive frames, without resetting
+ // globals. Synthetic Texture2D payloads prove routing, not asset identity.
+ const auto rawDraw=gpuCmdDraw.exchange(+[](VkCommandBuffer,uint32_t,uint32_t,uint32_t,uint32_t){});
+ const auto teleport=[&](uint32_t hash,int expected){
+  tracker.beginCommands(id);tintBegin(command);
+  const auto data=observerFixture(hash);
+  tracker.created(9891,sizeof data,1);tracker.bound(9891,9892,0);
+  tracker.mapped(9892,0,sizeof data,data.data());
+  tracker.imageCreated(9893,3,3,1,1,1,1,2,VK_FORMAT_R8G8_UNORM);
+  tracker.imageView(9894,9893,0,0);
+  tracker.copiedImage(id,9891,9893,{0,0,0,0,3,3,true});
+  tracker.pipelineCreated(9895,9896,{});tracker.bindPipeline(id,false,9895);
+  tracker.descriptorLayout(9897,{},{{0,1}});
+  const uint64_t set=9898;
+  tracker.descriptorAllocated(set,9899,9897);
+  tracker.descriptorWrite(set,0,0,{ms::vkcap::ResourceKind::Texture,9894});
+  tracker.bindDescriptors(id,false,9896,0,&set,1,nullptr,0);
+  resourceOnCmdDraw(command,3,1,0,0);
+  submittedCommand(queue,command);
+  assert(logicOnQueuePresent(queue,nullptr)==VK_SUCCESS&&dev.publicLogic->globals.at(key).value==expected);
+  tracker.unmapped(9892);tracker.destroyed(9891);tracker.descriptorReleased(set);
+  tracker.descriptorLayoutDestroyed(9897);tracker.pipelineDestroyed(9895);
+  tracker.viewDestroyed(9894);tracker.imageDestroyed(9893);
+ };
+ const auto scene=[&](uint32_t hash,int expected,bool submit=true){
+  input(hash);onCmdDrawIndexed(command,9,1,0,0,0);
+  if(submit)submittedCommand(queue,command);
+  assert(logicOnQueuePresent(queue,nullptr)==VK_SUCCESS&&dev.publicLogic->globals.at(key).value==expected);
+  tracker.destroyed(9874);
+ };
+ dev.publicLogic->start({{key,-1}});
+ scene(0x58395a4c,17);scene(0x58eb1615,17);
+ scene(0xe8f1a750,17,false);scene(0xe8f1a750,4);
+ teleport(0x4869caec,5);scene(0xe8f1a750,5);
+ teleport(0x8686954c,13);scene(0xebee15d0,13);
+ scene(0x25a134c6,0);
+ gpuCmdDraw=rawDraw;
+ // Re-submit a secondary through a primary, then recycle the same IB
+ // handle. Neither the stale generation nor a disabled session can replay.
+ const auto parent=fake<VkCommandBuffer>(9876);
+ tintState().commands.emplace(parent,std::make_pair(device,TintCmd{}));
+ input(samples[0].hash);onCmdDrawIndexed(command,9,1,0,0,0);
+ trackExecutedResources(parent,1,&command);
+ for(int n=0;n<2;n++){
+  dev.publicLogic->start();submittedCommand(queue,parent);
+  assert(dev.publicLogic->global("$mondstadt","global\\region")->value==1);
+ }
+ tracker.destroyed(9874);input(samples[0].hash);dev.publicLogic->start();
+ submittedCommand(queue,parent);
+ assert(dev.publicLogic->global("$mondstadt","global\\region")->value==0);
+ onCmdDrawIndexed(command,9,1,0,0,0);
+ tracker.setRenderReplacement(false,{},"original");tracker.setRenderReplacement(true,{},"original");
+ submittedCommand(queue,command);assert(dev.publicLogic->global("$mondstadt","global\\region")->value==0);
+ tracker.destroyed(9874);tintState().commands.erase(parent);
  tracker.beginCommands(id);cmdDrawIndexed=oldDraw;logicQueuePresent=oldPresent;
  tintState().commands.erase(command);tintState().devices.erase(device);tintState().queues.erase(queue);
  std::filesystem::remove_all(temp);
  ms::vkhook::stageVulkanRegistry(temp,{},{});
  ms::vkhook::publishVulkanRegistry(false,{},{}, "original");
  assert(!publicObservers);
- std::cout<<"Vulkan public region: PASS (123 original rules, 3 CRC-equivalent IB uploads, DrawIndexed -> Present -> persist 1/9/7, no MOD)\n";
+ std::cout<<"Vulkan public region: PASS (123 submitted synthetic rules, 3 CRC-equivalent IB uploads, DrawIndexed -> Present -> persist 1/9/7, no MOD)\n";
 }
 
 static void publicObservationTrial(){
@@ -2615,9 +2777,19 @@ static void publicObservationTrial(){
  })==1);
  tracker.bindPipeline(gpuHandle(command),false,0);
  assert(!PublicPass(command,false).observed);
- {PublicPass pass(command,false);pass.draw({true,6,1,0,0,0,{{0x123456,0,9}}});}
+ const auto queue=fake<VkQueue>(9788);
+ tintState().queues[queue]={device,1};
+ const auto oldHot=tracker.hotReload;tracker.hotReload=true;
+ auto indices=observerFixture(0x123456);
+ tracker.created(9700,sizeof indices,0x40);tracker.bound(9700,9701,0);
+ tracker.mapped(9701,0,sizeof indices,indices.data());tracker.indexBound(9700,0,gpuHandle(command),0);
+ {PublicPass pass(command,false);pass.draw({true,6,1,0,0,0,{{0x123456,0,9}}});pass.emitted();}
+ submittedCommand(queue,command);
  assert(dev.publicLogic->global("$region","Observations")->value==0.f);
- {PublicPass pass(command,false);pass.draw({true,6,1,3,0,0,{{0x123456,3,9}}});}
+ {PublicPass pass(command,false);pass.draw({true,6,1,3,0,0,{{0x123456,3,9}}});pass.emitted();}
+ assert(dev.publicLogic->global("$region","Observations")->value==0.f);
+ submittedCommand(queue,command);
+ tracker.hotReload=oldHot;tracker.unmapped(9701);tracker.destroyed(9700);tintState().queues.erase(queue);
  assert(dev.publicLogic->global("$region","Observations")->value==2.f);
  publicObservers.reset();
  auto savedPrograms=std::move(texturePrograms);
