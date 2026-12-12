@@ -7342,19 +7342,23 @@ struct ParameterUpdate {
 struct ShaderViewports {
  std::vector<VkViewport> original,positive;
  PFN_vkCmdSetViewportWithCount countSetter=nullptr;
- const char* prepare(const customShader::Variant& shader,const RecordedViewports& command){
+ const char* prepare(const customShader::Variant& shader,const RecordedViewports& command,
+                     const std::optional<std::array<uint32_t,2>>& requested={}){
+  if(requested&&!(shader.viewportWithCount||shader.positiveViewports))return "set_viewport 需要可恢复的动态视口";
   const bool withCount=shader.viewportWithCount;
   countSetter=withCount?command.countSetter:nullptr;
   if(!withCount&&!shader.positiveViewports)return nullptr;
   const auto n=withCount?command.count:shader.positiveViewports;
   if(!n||n>32||(command.known&(UINT32_MAX>>(32-n)))!=(UINT32_MAX>>(32-n)))return "HLSL VS 的动态视口尚未完整记录";
   const auto end=command.values.begin()+n;
-  if(std::none_of(command.values.begin(),end,[](const auto& v){return v.height<0;}))return nullptr;
+  if(requested&&(n!=1||!(*requested)[0]||!(*requested)[1]))return "set_viewport 仅支持单个已知视口";
+  if(!requested&&std::none_of(command.values.begin(),end,[](const auto& v){return v.height<0;}))return nullptr;
   if(withCount?!countSetter:!tintCmdSetViewport.load()){
    return "缺少恢复 Vulkan 动态视口的命令";
   }
   original.assign(command.values.begin(),end);
   positive=original;
+  if(requested){positive[0]={0,0,float((*requested)[0]),float((*requested)[1]),0,1};return nullptr;}
   for(auto& v:positive){if(v.height<0){v.y+=v.height;v.height=-v.height;}}
   return nullptr;
  }
@@ -11139,8 +11143,9 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      }
     }
     if(!bindings->pipeline&&variant&&variant!=bind.pipeline){bindings->pipeline=variant;bindings->originalPipeline=bind.pipeline;}
+    if(issued.viewport&&!shader){reason="set_viewport 未确认动态图形管线";reject(issued.where);return;}
     if(shader){
-     if(const auto* error=bindings->viewports.prepare(shader->variant,bind.recordedViewports)){
+     if(const auto* error=bindings->viewports.prepare(shader->variant,bind.recordedViewports,issued.viewport)){
       reason=error;reject(issued.where+" "+issued.line);return;
      }
     }
@@ -12752,7 +12757,8 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
         state.attachmentPins.insert(scope.resume);
        }
       }
-      if(const auto* error=viewports.prepare(cached->variant,state.recordedViewports)){
+      if(const auto* error=viewports.prepare(cached->variant,state.recordedViewports,
+          snapshot==selection.shaderResources.end()?std::nullopt:snapshot->second.issued.viewport)){
        reportSkinIni(pendingLogic,shared.profile,error);return;
       }
       state.pinPipeline(shader.pipeline);
@@ -12761,6 +12767,9 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       for(const auto& slot:snapshot->second.deferredSlots)if(!consumed.count(slot)){
        reportSkinIni(pendingLogic,shared.profile,"CustomShader 未使用 INI 图形槽 "+slot);return;
       }
+     }
+     if(snapshot!=selection.shaderResources.end()&&snapshot->second.issued.viewport&&viewports.original.empty()){
+      reportSkinIni(pendingLogic,shared.profile,"set_viewport 缺少可恢复的动态视口");return;
      }
      plan.draws.push_back({row.range,set?set:originalMaterial,shader,instance,std::move(viewports),
                            std::move(resources.parameters),std::move(parameterScope)});

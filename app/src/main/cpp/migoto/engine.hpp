@@ -258,6 +258,7 @@ struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool auto
  std::optional<Indirect> indirect{};
  std::vector<std::string> shaderStack{};
  std::map<unsigned,Ref> outputs{};
+ std::optional<std::array<uint32_t,2>> viewport{};
  std::map<std::pair<int,char>,float> shaderParams{};
  ShaderRegexInputs shaderRegex{};
  bool autoVertices()const{return kind=="draw"&&automatic;}
@@ -524,6 +525,7 @@ struct RunState:Context {
  std::optional<std::array<uint32_t,2>> targetSize{};
  std::map<std::string,Ref> material;
  std::map<unsigned,Ref> outputs;
+ std::optional<std::array<uint32_t,2>> viewport;
  using BufferContents=std::variant<Ref,uint32_t,std::monostate>;
  std::map<std::pair<uint64_t,uint64_t>,BufferContents> bufferWrites;
  std::vector<std::string> shaderStack;
@@ -747,9 +749,10 @@ public:
    std::sort(out.begin(),out.end(),ordered);
    return out;
   }
-  if(prior==d->bindings.end()||prior->second!=ref)return out;
+  const bool temporary=ref.kind==Ref::Attachment&&ref.attachmentLease&&ref.liveOwner()&&d->describeAttachment;
+  if(!temporary&&(prior==d->bindings.end()||prior->second!=ref))return out;
   const auto aliases=d->vulkanSlotMatches.find(slot);
-  if(aliases!=d->vulkanSlotMatches.end())for(const auto& alias:aliases->second){
+  if(!temporary&&aliases!=d->vulkanSlotMatches.end())for(const auto& alias:aliases->second){
    const auto append=[&](const auto& source){
     if(auto rules=source.find(alias.first);rules!=source.end())for(const auto& rule:rules->second){
      // The Vulkan adapter already verified the selector and draw range for this slot.
@@ -761,7 +764,7 @@ public:
   }
   if(aliases!=d->vulkanSlotMatches.end()){std::sort(out.begin(),out.end(),ordered);}
   // At draw time XXMI runs hash matches first, followed by description matches.
-  if(ref.kind==Ref::Game){
+  if(ref.kind==Ref::Game||temporary){
    const auto first=out.size();
    const auto appendDescription=[&](const auto& source,uint32_t anchor,const DescriptionValues& desc,
                                     unsigned dimensions,uint32_t format,uint32_t flags,uint32_t known){
@@ -772,8 +775,10 @@ public:
     }
    };
    const auto desc=d->sampledShapes.find(slot);
-   if(desc!=d->sampledShapes.end()){
-    const auto& shape=desc->second;
+   const auto dynamic=temporary?d->describeAttachment(ref.attachment):std::nullopt;
+   if(temporary&&!dynamic)return out;
+   if(dynamic||desc!=d->sampledShapes.end()){
+    const auto& shape=dynamic?*dynamic:desc->second;
     const DescriptionValues values{shape.width,shape.dimensions>=2?shape.height:0,shape.dimensions==3?shape.depth:0,
                                    shape.dimensions<3?shape.layers:0,shape.mips,shape.dimensions==2?shape.samples:0,0,0};
     appendDescription(sampledOverrides,shape.width,values,shape.dimensions,shape.format,shape.bindFlags,shape.knownBindFlags);
@@ -1196,6 +1201,7 @@ inline void CustomShaderRun::run(RunState& s){
  s.shaderStack.push_back(id);
  s.e.note(Event::Run,where,target->name);
  auto savedOutputs=s.outputs;
+ const auto savedViewport=s.viewport;
  const bool savedPost=s.post;
  s.post=false;s.e.runList(target->pre,s);
  s.post=true;s.e.runList(target->post,s);
@@ -1210,7 +1216,7 @@ inline void CustomShaderRun::run(RunState& s){
   }
   bindOutput(s,slot,saved,where);
  }
- s.outputs=std::move(savedOutputs);
+ s.outputs=std::move(savedOutputs);s.viewport=savedViewport;
 }
 struct UnbindOutputs:Command {
  std::string where;
@@ -1622,7 +1628,17 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    const auto slot=outputIndex(to);
    const bool setViewport=has(CopySetViewport);
    const bool presentViewport=s.draw&&s.draw->presentGraphics&&to=="o0"&&backBufferSlot(from)&&setViewport;
-   if(!slot||(setViewport&&!presentViewport)||(copies()&&!presentViewport)||(r.kind!=Ref::Attachment&&r.kind!=Ref::Null)){
+   if(setViewport&&!presentViewport){
+    if(s.shaderStack.empty()||s.draw->presentGraphics||r.kind!=Ref::Attachment||!s.draw->describeAttachment){
+     resourceUnsupported(s,where,"set_viewport 需要可恢复的 CustomShader 和已跟踪附件");return;
+    }
+    const auto extent=s.draw->describeAttachment(r.attachment);
+    if(!extent||extent->dimensions!=2||!extent->width||!extent->height){
+     resourceUnsupported(s,where,"set_viewport 缺少目标二维图像尺寸");return;
+    }
+    s.viewport=std::array<uint32_t,2>{extent->width,extent->height};
+   }
+   if(!slot||(copies()&&!presentViewport)||(r.kind!=Ref::Attachment&&r.kind!=Ref::Null)){
     resourceUnsupported(s,where,"Vulkan 输出槽位需要有效的附件引用或 null");return;
    }
    bindOutput(s,*slot,r,where);
@@ -1785,6 +1801,7 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
      std::any_of(d.bindings.begin(),d.bindings.end(),[](const auto& binding){return binding.second.kind==Ref::Attachment;})){
    d.outputs=s.outputs;
   }
+  d.viewport=s.viewport;
   if(s.draw&&s.draw->shaderParams&&!s.shaderStack.empty()){d.shaderParams=s.e.params;}
   if(s.draw&&s.draw->shaderRegex){d.shaderRegex=s.e.regexInputs(d.bindings);}
   if(s.captureTexFxDraw){
@@ -1892,7 +1909,7 @@ inline float RunState::slotFilter(const std::string& slot){
   return -0.0f;
  }
  if((ref.kind==Ref::Attachment||ref.buffer||(named&&ref.kind!=Ref::Mod))&&!resourceVisible(*this,ref,slot))return -0.0f;
- if(ref.kind==Ref::Attachment)return 0;
+ if(ref.kind==Ref::Attachment&&!ref.attachmentLease)return 0;
  if(ref.kind==Ref::Mod){
   if(!named){e.limitation(slot,"对存放 MOD 资源的槽位使用贴图过滤：该资源没有可追踪的 hash，按 0 读取（不匹配）");}
   return 0;
@@ -1990,10 +2007,10 @@ inline float RunState::randomValue(float max){if(max==0)return 0;float sign=max<
  return float(int(u*16777216.0f)&0x00ffffff)/16777216.0f*std::fabs(max)*sign;}
 
 inline void Engine::checkSlot(RunState& s,const std::string& slot,bool together,const std::string& where){
- std::string checked=slot=="this"?s.thisSlot:slot;auto it=s.bindings->find(checked);if(it==s.bindings->end()||(it->second.kind!=Ref::Game&&it->second.kind!=Ref::Buffer)){
+ std::string checked=slot=="this"?s.thisSlot:slot;auto it=s.bindings->find(checked);if(it==s.bindings->end()||(it->second.kind!=Ref::Game&&it->second.kind!=Ref::Buffer&&it->second.kind!=Ref::Attachment)){
   if(it!=s.bindings->end()&&it->second.kind==Ref::Mod)diag.add(Diagnostic::Notice,where,"checktextureoverride = "+checked+"：该槽位存放的是 MOD 资源，没有可追踪的 hash，不会匹配");
   return;}
- if(it->second.kind==Ref::Buffer&&!resourceVisible(s,it->second,where))return;
+ if(it->second.kind!=Ref::Game&&!resourceVisible(s,it->second,where))return;
  auto found=boundMatches(it->second,s.draw,checked);std::string saved=s.thisSlot;s.thisSlot=checked;
  for(auto* t:found){if(trace)note(Event::Match,where,t->name+(together?" (pre+post)":s.post?" (post)":" (pre)"));if(!s.post&&s.result&&!together)s.result->matched.push_back(t->name);}
  if(together){bool p=s.post;s.post=false;for(auto* t:found)runList(t->list->pre,s);s.post=true;for(auto* t:found)runList(t->list->post,s);s.post=p;}

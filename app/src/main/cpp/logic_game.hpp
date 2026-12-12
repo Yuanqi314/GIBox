@@ -255,10 +255,10 @@ public:
     }
     if(!packedBindings(draw,defer))return {};
    }
-   if(customResources||draw.autoVertices()){
+   if(customResources||draw.autoVertices()||draw.viewport){
     migoto::IssuedDraw snapshot;
     snapshot.bindings=draw.bindings;snapshot.outputs=draw.outputs;snapshot.shaderParams=draw.shaderParams;
-    snapshot.automatic=draw.automatic;snapshot.kind=draw.kind;snapshot.where=draw.where;
+    snapshot.viewport=draw.viewport;snapshot.automatic=draw.automatic;snapshot.kind=draw.kind;snapshot.where=draw.where;
     plan.shaderResources.emplace(plan.total,ShaderDraw{std::move(snapshot),std::move(deferred)});
    }
    plan.instances.push_back(instance);

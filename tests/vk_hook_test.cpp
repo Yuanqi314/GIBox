@@ -788,6 +788,8 @@ static void shaderViewportTrial(){
  RecordedViewports command;
  customShader::Variant fixed;fixed.positiveViewports=2;
  ShaderViewports missing;
+ customShader::Variant single;single.positiveViewports=1;
+ assert(missing.prepare(single,command,std::array<uint32_t,2>{64,32}));
  assert(missing.prepare(fixed,command));
  command.set(1,1,&positive,nullptr);
  assert(missing.prepare(fixed,command));
@@ -3682,7 +3684,10 @@ static void ordinaryTextureTrial(){
  dev.shaders.cached.emplace(ShaderPipelines::Key{other,{effect->version,inner->version},{}},
                             ShaderPipelines::Cached{recipe,{stateOnly,""},0,true});
  calls.clear();resourceOnCmdDraw(command,12,1,0,0);
- assert((calls==std::vector<uintptr_t>{545,12,504})&&dev.shaders.pending.size()==2);
+ // Keep the unpatched custom PS while its distinct combined variant is queued.
+ assert((calls==std::vector<uintptr_t>{545,12,504})&&dev.shaders.pending.size()==4);
+ const auto& nextPatch=dev.shaders.pending.back().shaders;
+ assert(nextPatch.size()==3&&nextPatch[1]->fragment==module&&nextPatch.back()->regexEffect==customShader::regex::ScalarCutout);
  // Removing a color slot preserves the game's encoding at the other locations and needs a distinct pipeline.
  recipe->samples.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
  auto target=std::make_shared<customShader::RenderTarget>();

@@ -982,6 +982,54 @@ ResourceTemporary = resolve_msaa o0
  CHECK(unsafe.unsupported&&unsafe.copies.empty());
 }
 
+static void scopedViewport(){
+ Engine engine;
+ engine.load({{"",R"ini(
+[ResourceWork]
+[TextureOverrideParent]
+hash = ca
+ResourceWork = copy_desc o0
+run = CustomShaderOuter
+draw = from_caller
+[CustomShaderOuter]
+o0 = ref set_viewport ResourceWork
+ps-t7 = ref ResourceWork
+checktextureoverride = ps-t7
+run = CustomShaderInner
+draw = 3, 0
+[CustomShaderInner]
+o0 = ref set_viewport bb
+draw = 4, 0
+[TextureOverrideWork]
+match_type = Texture2D
+match_width = 64
+match_height = 32
+filter_index = 7
+)ini"}},true);
+ engine.start();
+ auto draw=drawOf({{"ib",Ref::game(0xca)}},{"ib"});
+ draw.live=draw.attachmentClears=true;
+ draw.attachmentAt=[](const auto&){return Ref::attached({1,1});};
+ draw.backBufferAt=[](){return Ref::attached({1,1});};
+ draw.describeAttachment=[](AttachmentRef view)->std::optional<ImageDimensions>{
+  return view.view==1?ImageDimensions{128,64,1,1}:ImageDimensions{64,32,1,1};
+ };
+ draw.allocateAttachment=[](uint64_t,const auto&,AttachmentRef,const auto&,bool){
+  auto ref=Ref::attached({2,2});ref.attachmentLease=std::make_shared<int>(1);return AttachmentAllocation{ref};
+ };
+ const auto plan=engine.draw(draw);
+ for(const auto& reason:plan.unsupportedCommands)std::cerr<<reason<<'\n';
+ CHECK(!plan.unsupported&&plan.draws.size()==3);
+ if(plan.draws.size()==3){
+  CHECK(plan.draws[0].viewport&&plan.draws[0].viewport->at(0)==128);
+  CHECK(plan.draws[1].viewport&&plan.draws[1].viewport->at(1)==32);
+  CHECK(!plan.draws[2].viewport&&plan.draws[2].fromCaller);
+  const auto& ref=plan.draws[1].bindings.at("ps-t7");
+  const auto rules=engine.boundMatches(ref,&draw,"ps-t7");
+  CHECK(rules.size()==1&&rules.front()->filterIndex==7);
+ }
+}
+
 static void attachmentBindings(){
  const std::string ini=R"ini(
 [ResourceMesh]
@@ -1961,7 +2009,7 @@ int main(){
  sampledDescriptionRules();
  explicitPointerRegions();
  publicTextOwnership();
- expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();sharedGpuRefs();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();sharedGpuRefs();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();scopedViewport();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "
