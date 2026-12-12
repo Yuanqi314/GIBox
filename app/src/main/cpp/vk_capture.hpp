@@ -138,7 +138,7 @@ struct ResourceSlot {
  bool operator<(const ResourceSlot& other)const{return std::tie(kind,set,binding,element)<std::tie(other.kind,other.set,other.binding,other.element);}
 };
 struct ResourceMatch {ResourceSlot slot;uint32_t hash;};
-struct IndexIdentity {uint32_t hash,first,total;};
+struct IndexIdentity {uint32_t hash,first,total;bool observable=true;};
 struct NativeIndirectDraw {
  enum Entry {None,Indirect,Count,CountKHR} entry=None;
  uint64_t arguments=0,offset=0,countBuffer=0,countOffset=0;
@@ -418,7 +418,7 @@ public:
  RenderPerf perf;
 private:
  struct UploadHash {uint32_t value=0;uint8_t widths=0;}; // bit 0: raw 16-bit input, bit 1: raw 32-bit input
- struct Upload {uint64_t seq,offset,bytes;std::array<UploadHash,12> hashes{};size_t count=0;};
+ struct Upload {uint64_t seq,offset,bytes;std::array<UploadHash,12> hashes{};size_t count=0;uint32_t dataHash=0;bool observable=true;};
  struct Probe {uint64_t uploads=0;size_t reported=0;std::vector<Draw> draws;};
  struct ResourceSpan {uint64_t offset,size;uint32_t hash;};
  struct Buffer {uint64_t size=0,memory=0,memoryOffset=0,generation=0,skinRevision=0,readVersion=0,writer=0,skinWriteEpoch=0;uint32_t usage=0,skinCrc=0;bool bound=false,captured=false;
@@ -440,7 +440,8 @@ private:
  struct Command {
   std::array<ResourceBinding,32> vertices{};Bindings graphics,compute;std::shared_ptr<const SkinFrameSelection> frames;
   uint64_t observedAt=0,checkedAt=0;
-  std::vector<ResourceMatch> observed;
+  std::vector<ResourceMatch> observed,vertexDescriptors,observerHits;
+  uint64_t observerVersion=~0ull;
   std::vector<Dependency> dependencies;
  };
  static constexpr uint32_t noWrite=~0u;
@@ -594,7 +595,16 @@ private:
  void saveWrite(uintptr_t command,PendingWrite w){
   if(!w.serial)w.serial=++writeSerial;
   if(!w.image){
-   if(auto found=buffers.find(w.handle);found!=buffers.end()&&found->second.generation==w.generation){++found->second.skinRevision;}
+   if(auto found=buffers.find(w.handle);found!=buffers.end()&&found->second.generation==w.generation){
+    auto& buffer=found->second;
+    ++buffer.skinRevision;
+    // An old IB match must not drive persistent public state after a fill,
+    // alias write or partial overwrite. A tracked re-upload installs a new match.
+    if(buffer.usage&indexUsage)for(auto& upload:buffer.matches){
+     if(overlaps(upload.offset,upload.bytes,w.offset,w.size)&&
+        (w.offset!=upload.offset||w.size!=upload.bytes||w.hash!=upload.dataHash))upload.observable=false;
+    }
+   }
   }
   if(!command){remember(w);return;}
   if(auto at=commands.find(command);at!=commands.end()&&at->second.observedAt){
@@ -647,14 +657,18 @@ private:
   }
   return nullptr;
  }
- std::optional<uint32_t> bufferResource(uintptr_t command,const ResourceBinding& ref,bool staging=false,bool useMapped=true){
+ std::optional<uint32_t> bufferResource(uintptr_t command,const ResourceBinding& ref,bool staging=false,bool useMapped=true,uint64_t* span=nullptr){
   if(pendingOverflow.count(command))return {};
   auto lookup=buffers.find(ref.handle);if(lookup==buffers.end()||ref.offset>=lookup->second.size)return {};
   auto& b=lookup->second;
   if(ref.generation&&ref.generation!=b.generation)return {};
   const auto n=ref.size==~0ull?b.size-ref.offset:ref.size;
   if(!n||n>b.size-ref.offset)return {};
-  const auto use=[&](uint64_t offset,uint64_t size){return offset==ref.offset&&(ref.size==~0ull||size==n);};
+  const auto use=[&](uint64_t offset,uint64_t size){
+   if(offset!=ref.offset||(ref.size!=~0ull&&size!=n))return false;
+   if(span)*span=size;
+   return true;
+  };
   if(const auto* w=latestWrite(command,false,ref.handle,[&](const auto& write){
    return write.generation==b.generation&&overlaps(ref.offset,n,write.offset,write.size);
   }))return use(w->offset,w->size)?w->hash:std::nullopt;
@@ -748,7 +762,7 @@ private:
   Blob b;b.seq=++seq;b.buffer=buffer;b.offset=offset;b.bytes=uint32_t(n);b.via=via;
   if(allForms||hotReload)b.hashes=ibHashes(p,size_t(n));else hashFormat(p,size_t(n),0,b.hashes);
   if(probing()){
-   Upload match{b.seq,offset,n};
+   Upload match{b.seq,offset,n};match.dataHash=b.hashes.front().value;
    const bool ready=routesReady.load(std::memory_order_acquire);
    auto keep=[&](const Hash& h){auto probe=probes.find(h.value);if(probe==probes.end())return;
     const auto format=h.variant>>2;auto route=skinRoutes.find(h.value);
@@ -936,19 +950,46 @@ public:
  void boundDrawResources(uintptr_t command,std::vector<ResourceMatch>& result){
   RenderPerf::Scope timing(perf,RenderPerf::Resources);
   std::lock_guard<std::mutex> lock(m);
-  result.clear();
-  const auto at=commands.find(command);if(at==commands.end())return;
+  const auto* state=drawResourcesLocked(command);
+  if(state)result=state->observed;else result.clear();
+ }
+ // The caller holds registryMutex. Cache misses as well as hits against this
+ // registry, without putting pointers to library objects into command state.
+ template<class Index>
+ void boundObservationResources(uintptr_t command,const Index& index,std::vector<ResourceMatch>& hits){
+  RenderPerf::Scope timing(perf,RenderPerf::Resources);
+  std::lock_guard<std::mutex> lock(m);
+  hits.clear();
+  auto* state=drawResourcesLocked(command);
+  if(!state)return;
+  if(state->observerVersion!=registryVersion){
+   state->observerHits.clear();
+   for(const auto* resources:{&state->observed,&state->vertexDescriptors}){
+    for(const auto& resource:*resources){
+     if((resource.slot.kind==ResourceKind::Vertex||resource.slot.kind==ResourceKind::Texture)&&index.count(resource.hash))
+      state->observerHits.push_back(resource);
+    }
+   }
+   state->observerVersion=registryVersion;
+  }
+  hits=state->observerHits;
+ }
+private:
+ Command* drawResourcesLocked(uintptr_t command){
+  const auto at=commands.find(command);if(at==commands.end())return nullptr;
   auto& state=at->second;
   if(state.observedAt==graphicsEpoch){
    if(state.checkedAt==resourceVersion||std::all_of(state.dependencies.begin(),state.dependencies.end(),[&](const auto& dependency){
     return dependency.version==dependencyVersion(dependency.kind,dependency.handle);
    })){
     state.checkedAt=resourceVersion;
-    perf.count(RenderPerf::DrawHit);result.assign(state.observed.begin(),state.observed.end());return;
+    perf.count(RenderPerf::DrawHit);return &state;
    }
    perf.count(RenderPerf::DrawContent);
   }else if(state.observedAt){perf.count(RenderPerf::DrawOverflow);}
   perf.count(RenderPerf::DrawMiss);
+  auto& result=state.observed;
+  result.clear();state.vertexDescriptors.clear();state.observerVersion=~0ull;
   state.checkedAt=resourceVersion;
   state.dependencies.clear();
   auto depend=[&](DependencyKind kind,uint64_t handle,uint64_t version){
@@ -958,7 +999,12 @@ public:
    const auto& vertex=at->second.vertices[i];
    if(vertex.generation){
     depend(DependencyKind::Buffer,vertex.handle,dependencyVersion(DependencyKind::Buffer,vertex.handle));
-    if(const auto hash=bufferResource(command,vertex,false,false)){result.push_back({{ResourceKind::Vertex,0,i},*hash});}
+    uint64_t bytes=0;
+    if(const auto hash=bufferResource(command,vertex,false,false,&bytes)){
+     const ResourceSlot slot{ResourceKind::Vertex,0,i};
+     result.push_back({slot,*hash});
+     if(bytes&&bytes<=UINT32_MAX)state.vertexDescriptors.push_back({slot,pcVertexHash(*hash,uint32_t(bytes))});
+    }
    }
   }
   const auto& graphics=at->second.graphics;
@@ -968,7 +1014,7 @@ public:
    for(const auto& [stage,hash]:pipeline->second.stages){result.push_back({{ResourceKind::Shader,0,stage},hash});}
   }
   if(pipeline==pipelines.end()||pipeline->second.layout!=graphics.layout||pendingOverflow.count(command)){
-   state.observed=result;state.observedAt=graphicsEpoch;return;
+   state.observedAt=graphicsEpoch;return &state;
   }
   const auto& sets=graphics.sets;
   for(unsigned i=0;i<sets.size();i++){
@@ -997,9 +1043,8 @@ public:
     if(hash){result.push_back({{resource.kind,i,key.first},*hash});}
    }
   }
-  state.observed=result;state.observedAt=graphicsEpoch;
+  state.observedAt=graphicsEpoch;return &state;
  }
-private:
  std::optional<uint32_t> recordedBufferWord(uintptr_t command,const ResourceBinding& ref,uint64_t relative){
   if(!ref.generation||pendingOverflow.count(command))return {};
   const auto found=buffers.find(ref.handle);
@@ -1115,14 +1160,14 @@ public:
   }
   shaderDrawSamples.push_back(std::move(sample));
  }
- bool renderMatches(uintptr_t command,const RenderDraw& draw,const std::vector<ResourceMatch>& terms){
+ bool renderMatches(uintptr_t command,const RenderDraw& draw,const std::vector<ResourceMatch>& terms,bool useMapped=true){
   std::lock_guard<std::mutex> lock(m);
   for(const auto& term:terms){
    if(term.slot.kind==ResourceKind::Index){
     if(!draw.indexed)return false;
-    if(std::any_of(draw.indices.begin(),draw.indices.end(),[&](const auto& index){return index.hash==term.hash;}))continue;
+    if(std::any_of(draw.indices.begin(),draw.indices.end(),[&](const auto& index){return index.hash==term.hash&&(useMapped||index.observable);}))continue;
    }
-   if(resourceHash(command,false,term.slot,!draw.opaque())!=term.hash)return false;
+   if(resourceHash(command,false,term.slot,useMapped&&!draw.opaque())!=term.hash)return false;
   }
   return true;
  }
@@ -1458,8 +1503,10 @@ public:
  }
  uint64_t registryVersion=0,skinVersion=0; // guarded by registryMutex, including readers of the associated arrays
  bool probing()const{return hotReload||allSkins||renderTextures||inspectResources||!probes.empty();}
+ bool publicEnabled=false; // published together with the active profiles under registryMutex
  void setRenderReplacement(bool master,const std::vector<std::string>& selected,const std::string& fit){
   if(!routesReady.load(std::memory_order_acquire))return;
+  publicEnabled=master&&enabled;
   resizeProfileStats();
   auto profiles=std::make_shared<Profiles>();
   if(master&&enabled){
@@ -1561,7 +1608,7 @@ public:
   dedicatedBuffers.erase(memory);
   if(auto aliases=bindingsByMemory.find(memory);aliases!=bindingsByMemory.end()){
    for(const auto& [offset,handle]:aliases->second.offsets){
-    (void)offset;auto& buffer=buffers.at(handle);buffer.bound=false;buffer.writer=0;
+    (void)offset;auto& buffer=buffers.at(handle);buffer.bound=false;buffer.writer=0;buffer.matches.clear();buffer.captured=false;
     buffer.signatures.clear();++buffer.skinRevision;buffer.readVersion=++resourceVersion;
    }
    bindingsByMemory.erase(aliases);
@@ -1575,6 +1622,7 @@ public:
  void bound(uint64_t buffer,uint64_t memory,uint64_t offset){
   std::lock_guard<std::mutex> l(m);auto b=buffers.find(buffer);if(b==buffers.end())return;
   unindexBinding(buffer,b->second);
+  if(b->second.bound){b->second.matches.clear();b->second.captured=false;}
   b->second.memory=memory;b->second.memoryOffset=offset;b->second.bound=true;b->second.skinCrc=0;b->second.writer=0;
   ++b->second.skinRevision;b->second.signatures.clear();b->second.readVersion=++resourceVersion;b->second.skinWriteEpoch=skinWriteEpoch;
   auto& aliases=bindingsByMemory[memory];aliases.offsets.emplace(offset,buffer);aliases.widest=std::max(aliases.widest,b->second.size);
@@ -1875,7 +1923,8 @@ public:
    for(size_t i=0;i<upload.count;i++){
     if(!(upload.hashes[i].widths&(state.width==2?1:2)))continue;
     const auto hash=upload.hashes[i].value;auto probe=probes.find(hash);if(probe==probes.end())continue;
-    if(identities){identities->push_back({hash,uint32_t((begin-upload.offset)/state.width),uint32_t(upload.bytes/state.width)});}
+    if(identities){identities->push_back({hash,uint32_t((begin-upload.offset)/state.width),uint32_t(upload.bytes/state.width),
+                                         upload.observable&&!pendingOverflow.count(command)&&upload.bytes%state.width==0});}
     auto& draws=probe->second.draws;
     if(skin&&allSkins){
      const auto relative=uint32_t((begin-upload.offset)/state.width);

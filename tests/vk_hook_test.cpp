@@ -2349,6 +2349,211 @@ $ticks = $\Shared\ticks
  tracker.renderMods.pop_back();tracker.skinMods.pop_back();
  std::cout<<"Vulkan public INI: PASS (one Present, both backends, preserved scope on MOD removal, new library generation)\n";
 }
+static void publicResourcesTrial(){
+ using namespace ms::vkcap;
+ auto& tracker=T();
+ const auto device=fake<VkDevice>(9811);
+ const auto command=fake<VkCommandBuffer>(9812);
+ const auto id=gpuHandle(command);
+ std::array<uint8_t,32> data{};
+ for(unsigned i=0;i<data.size();i++)data[i]=uint8_t(i*3+1);
+ const auto raw=crc32c(0,data.data(),16);
+ const auto pc=pcVertexHash(raw,16);
+ const auto android=crc32c(0,data.data()+16,16);
+ auto hex=[](uint32_t value){char text[9];std::snprintf(text,sizeof text,"%08x",value);return std::string(text);};
+ ms::vkhook::LibraryPacks libraries{};
+ libraries[1].stamp="observer-v1";
+ libraries[1].files.push_back({"shared",{"Shared.ini",
+  "namespace = Shared\n[Constants]\nglobal $pre = 0\nglobal $post = 0\nglobal $mapped = 0\nglobal $vb = 0\n"
+  "[CommandListAdd]\n$pre = $pre * 10 + 1\n"
+  "[TextureOverrideZ]\nhash = "+hex(raw)+"\nmatch_priority = -2\nmatch_vertex_count = >= 3\n"
+  "if first_vertex == 1\nrun = CommandListAdd\nendif\npost $post = $post * 10 + 1\n"
+  "[TextureOverrideA]\nhash = "+hex(raw)+"\nmatch_priority = 5\nmatch_first_vertex = 1\n"
+  "$pre = $pre * 10 + 2\npost $post = $post * 10 + 2\n"
+  "[TextureOverrideMapped]\nhash = "+hex(raw)+"\nmatch_vulkan = texture:"+hex(android)+"\n$mapped = $mapped + 1\n"
+  "[TextureOverrideInvalid]\nhash = "+hex(raw)+"\nmatch_vulkan = bad\n$mapped = 99\n"
+  "[TextureOverrideVertex]\nhash = "+hex(pc)+"\n$vb = $vb + 1\n",true}});
+ const auto old=publicObservers;
+ const auto oldPublic=tracker.publicEnabled,oldRender=tracker.renderTextures,oldHot=tracker.hotReload;
+ tracker.publicEnabled=true;tracker.renderTextures=false;tracker.hotReload=true;
+ publicObservers=publicIniProgram("fixture/library-raw",libraries);
+ assert(publicObservers->resourceObservers.size()==3&&publicObservers->resourceObservers.at(raw).size()==2);
+ assert(publicObservers->observedSections.size()==4);
+ ++tracker.registryVersion;
+ auto& dev=tintState().devices[device];
+ tintState().commands.emplace(command,std::make_pair(device,TintCmd{}));
+ auto engine=publicLogic(dev,publicObservers);
+ migoto::Engine a,b;a.linkPublic(engine);b.linkPublic(engine);
+ tracker.created(9813,32,1);tracker.bound(9813,9814,0);tracker.mapped(9814,0,data.size(),data.data());
+ tracker.created(9815,128,0x80);tracker.bound(9815,9816,0);
+ const Copy copy{0,32,16};
+ tracker.copied(9813,9815,&copy,1,id);
+ tracker.bindVertex(id,0,9815,32);
+ tracker.imageCreated(9817,2,2,1,1,1,1,4,37);
+ tracker.imageView(9818,9817,0,0);
+ tracker.copiedImage(id,9813,9817,{0,0,0,0,2,2,true});
+ tracker.pipelineCreated(9819,9820,{});tracker.bindPipeline(id,false,9819);
+ tracker.descriptorLayout(9821,{},{{0,1},{1,1}});
+ tracker.descriptorAllocated(9822,9823,9821);
+ const uint64_t set=9822;
+ for(unsigned i=0;i<2;++i)tracker.descriptorWrite(set,i,0,{ResourceKind::Texture,9818});
+ tracker.bindDescriptors(id,false,9820,0,&set,1,nullptr,0);
+ static unsigned native;
+ native=0;
+ auto oldDraw=gpuCmdDraw.exchange(+[](VkCommandBuffer,uint32_t,uint32_t,uint32_t,uint32_t){
+  auto& logic=*tintState().devices.at(fake<VkDevice>(9811)).publicLogic;
+  if(!native){
+   assert(logic.global("$pre","Shared")->value==12);
+   assert(logic.global("$post","Shared")->value==0);
+  }
+  ++native;
+ });
+ const auto draw=[&](unsigned count){resourceOnCmdDraw(command,count,1,1,0);};
+ // One VB and two image descriptors share a hash. Pre and post each run once.
+ draw(3);
+ assert(engine->global("$vb","Shared")->value==1&&engine->global("$mapped","Shared")->value==0);
+ assert(a.publicScope->global("$post","Shared")->value==12&&b.publicScope==engine);
+ tracker.bindVertex(id,0,0,0);
+ draw(2); // first rule rejected by match_vertex_count, second still runs on texture
+ assert(engine->global("$pre","Shared")->value==122&&engine->global("$post","Shared")->value==122);
+ tracker.copiedImage(id,9813,9817,{16,0,0,0,2,2,true});
+ draw(3);draw(3);
+ assert(engine->global("$pre","Shared")->value==122&&engine->global("$mapped","Shared")->value==2);
+ tracker.publicEnabled=false;draw(3);tracker.publicEnabled=true;
+ tracker.imageView(9818,9817,0,0);draw(3); // stale descriptor, recycled view
+ assert(engine->global("$mapped","Shared")->value==2);
+ tracker.descriptorWrite(set,0,0,{ResourceKind::Texture,9818});
+ draw(3);
+ assert(engine->global("$mapped","Shared")->value==3);
+ tracker.copiedImage(id,9813,9817,{16,0,0,0,1,1,false});draw(3);
+ assert(engine->global("$mapped","Shared")->value==3&&native==8);
+ gpuCmdDraw=oldDraw;
+ tracker.beginCommands(id);tracker.unmapped(9814);
+ tracker.destroyed(9813);tracker.destroyed(9815);tracker.descriptorReleased(set);
+ tracker.descriptorLayoutDestroyed(9821);tracker.pipelineDestroyed(9819);
+ tracker.viewDestroyed(9818);tracker.imageDestroyed(9817);
+ tintState().commands.erase(command);tintState().devices.erase(device);
+ publicObservers=old;tracker.publicEnabled=oldPublic;tracker.renderTextures=oldRender;tracker.hotReload=oldHot;
+ ++tracker.registryVersion;
+ std::cout<<"Vulkan public resources: PASS (VB and image aliases, explicit mapping, ranges, priority, pre/post, stale views)\n";
+}
+
+static void publicRegionTrial(){
+ const auto* pack=std::getenv("GIBOX_TEST_LIBRARY_PACK");
+ if(!pack)return;
+ auto temp=(std::filesystem::temp_directory_path()/"gibox-region-XXXXXX").string();
+ assert(mkdtemp(temp.data()));
+ std::filesystem::create_directory_symlink(std::filesystem::absolute(pack),temp+"/.vulkan-default-libraries");
+ auto& tracker=T();
+ tracker.enabled=true;tracker.hotReload=true;tracker.probeOnly=true;tracker.renderTextures=true;
+ tracker.allForms=true;tracker.takeTextureEvents();
+ ms::vkhook::configureVulkanProbes({});
+ ms::vkhook::stageVulkanRegistry(temp,{},{});
+ assert(!ms::vkhook::publishVulkanRegistry(true,{},{}, "original").empty());
+ assert(publicObservers&&texturePrograms.empty()&&sharedSkins.empty());
+ const auto program=publicObservers;
+ assert(program->observationScopes.count("global\\region"));
+ assert(program->observationScopes.count("global\\healthbar"));
+ assert(program->resourceObservers.count(0x7ac8df2d));
+ assert(!program->observationScopes.count("global\\tracking")); // filter_index is not a state transition
+ assert(program->filterSections.size()>=12);
+ assert(program->resourceObservers.count(0x46d6aa04)&&program->resourceObservers.count(0x8b5fc47d));
+ assert(!program->resourceObservers.count(0x4ec15721)); // also mutates a binding, not a CPU observer
+ size_t rules=0;
+ for(const auto& item:program->resourceObservers)for(const auto& route:item.second){
+  if(migoto::istarts(route.section,"TextureOverride\\global\\region\\"))++rules;
+ }
+ assert(rules==123);
+ const auto device=fake<VkDevice>(9871);
+ const auto queue=fake<VkQueue>(9872);
+ const auto command=fake<VkCommandBuffer>(9873);
+ const auto id=gpuHandle(command);
+ auto& dev=tintState().devices[device];
+ dev.upload.queued=true;dev.upload.usedFamily=1;dev.catalogVersion=tracker.registryVersion;
+ tintState().queues[queue]={device,1};
+ tintState().commands.emplace(command,std::make_pair(device,TintCmd{}));
+ const auto oldPresent=logicQueuePresent.exchange(+[](VkQueue,const VkPresentInfoKHR*){return VK_SUCCESS;});
+ static unsigned native;
+ native=0;
+ const auto oldDraw=cmdDrawIndexed.exchange(+[](void*,uint32_t,uint32_t,uint32_t,int32_t,uint32_t){++native;});
+ // ib-hashes.txt records sizes, max16, data CRC and D3D11 CRC, not original index bytes.
+ // Synthetic u16 payloads reproduce those four fields. The real tracker must
+ // compute the hash, associate the bound range and invoke the public engine.
+ struct Sample {unsigned bytes;uint16_t maximum;std::array<uint16_t,6> suffix;uint32_t data,hash;int expected;};
+ const Sample samples[]={
+  {3216,443,{34,236,254,6,0,0},0x8899e78f,0x96eef065,1},
+  {32688,3363,{65,65,206,27,0,0},0xca8d4a60,0x4c968944,9},
+  {10374,1620,{125,97,75,48,1,0},0xeb127d32,0xa7e5836c,7}
+ };
+ constexpr auto key="$\\global\\region\\regioncheck";
+ const auto persistDir=temp+"/logic-persist/";
+ std::filesystem::create_directory(persistDir);
+ unsigned frame=0;
+ for(const auto& sample:samples){
+  std::vector<uint16_t> indices(sample.bytes/2);
+  indices.front()=sample.maximum;
+  std::copy(sample.suffix.begin(),sample.suffix.end(),indices.end()-sample.suffix.size());
+  assert(ms::vkcap::crc32c(0,indices.data(),sample.bytes)==sample.data);
+  assert(program->resourceObservers.count(sample.hash));
+  tracker.beginCommands(id);
+  tracker.created(9874,sample.bytes,0x40);tracker.bound(9874,9875,0);
+  tracker.mapped(9875,0,sample.bytes,indices.data());
+  tracker.indexBound(9874,0,id,0);
+  tracker.unmapped(9875);
+  onCmdDrawIndexed(command,indices.size(),1,0,0,0);
+  assert(dev.publicLogic&&dev.publicLogic->globals.at(key).value!=sample.expected);
+  assert(logicOnQueuePresent(queue,nullptr)==VK_SUCCESS);
+  ++frame;
+  assert(dev.publicLogic->frameNumber==frame&&dev.publicLogic->globals.at(key).value==sample.expected);
+  const auto saved=tracker.savedLogic(program->persistFile,"",true);
+  assert(saved&&saved->at(key)==sample.expected);
+  const auto state=tracker.logicSaves(persistDir).at(program->persistFile);
+  ms::write(program->persistFile,ms::logicPersistText(state->main,state->values,state->appEdits));
+  tracker.logicWritten(program->persistFile,state);
+  assert(ms::readLogicPersist(program->persistFile,"").at(key)==sample.expected);
+  if(frame==1){
+   // The same bound handle after a partial write cannot fire the old rule.
+   auto* flag=dev.publicLogic->global("$mondstadt","global\\region");
+   assert(flag&&flag->value==1);flag->value=0;
+   const uint32_t changed=1;
+   tracker.updated(id,9874,0,4,&changed);
+   onCmdDrawIndexed(command,indices.size(),1,0,0,0);
+   assert(flag->value==0);
+  }
+  tracker.destroyed(9874);
+ }
+ assert(native==4);
+ const auto messages=tracker.takeTextureEvents();
+ assert(std::count_if(messages.begin(),messages.end(),[](const auto& m){return m.first=="vulkan-public-hit";})==3);
+ tracker.allForms=false;
+ // Recreate the shared session and present a frame without any resource hit.
+ dev.publicLogic.reset();dev.publicIni.reset();
+ logicOnQueuePresent(queue,nullptr);
+ assert(dev.publicLogic->globals.at(key).value==7);
+ assert(!program->prepared&&program->declarations.find("constants"));
+ // Full capture is for diagnostics only. Normal matching still updates Region.
+ const auto& first=samples[0];
+ std::vector<uint16_t> normal(first.bytes/2);
+ normal.front()=first.maximum;
+ std::copy(first.suffix.begin(),first.suffix.end(),normal.end()-first.suffix.size());
+ tracker.beginCommands(id);
+ tracker.created(9874,first.bytes,0x40);tracker.bound(9874,9875,0);
+ tracker.mapped(9875,0,first.bytes,normal.data());
+ tracker.indexBound(9874,0,id,0);tracker.unmapped(9875);
+ onCmdDrawIndexed(command,normal.size(),1,0,0,0);
+ assert(logicOnQueuePresent(queue,nullptr)==VK_SUCCESS);
+ assert(dev.publicLogic->globals.at(key).value==1&&native==5);
+ for(const auto& m:tracker.takeTextureEvents())assert(m.first!="vulkan-public-hit");
+ tracker.destroyed(9874);
+ tracker.beginCommands(id);cmdDrawIndexed=oldDraw;logicQueuePresent=oldPresent;
+ tintState().commands.erase(command);tintState().devices.erase(device);tintState().queues.erase(queue);
+ std::filesystem::remove_all(temp);
+ ms::vkhook::stageVulkanRegistry(temp,{},{});
+ ms::vkhook::publishVulkanRegistry(false,{},{}, "original");
+ assert(!publicObservers);
+ std::cout<<"Vulkan public region: PASS (123 original rules, 3 CRC-equivalent IB uploads, DrawIndexed -> Present -> persist 1/9/7, no MOD)\n";
+}
+
 static void publicObservationTrial(){
  using ms::vkcap::Profiles;
  auto& tracker=ms::vkcap::tracker();
@@ -2383,6 +2588,7 @@ static void publicObservationTrial(){
  tracker.bindPipeline(gpuHandle(command),false,gpuHandle(graphics));
  tracker.bindPipeline(gpuHandle(command),true,gpuHandle(compute));
  const auto old=publicObservers;
+ const bool oldPublic=tracker.publicEnabled;tracker.publicEnabled=true;
  const auto oldTextures=std::atomic_load(&tracker.activeRenderMods);
  const auto oldDraw=gpuCmdDraw.load();
  const auto oldDispatch=upCmdDispatch.load();
@@ -2437,7 +2643,7 @@ static void publicObservationTrial(){
  assert(nativeDispatches==2&&nativeBarriers==1);
  upCmdPipelineBarrier=originalBarrier;gpuCmdDispatchIndirect=originalIndirect;
  texturePrograms=std::move(savedPrograms);indexTextureHashes();
- publicObservers=old;
+ publicObservers=old;tracker.publicEnabled=oldPublic;
  gpuCmdDraw=oldDraw;upCmdDispatch=oldDispatch;
  tracker.renderTextures=oldRender;tracker.skinnedModel=oldSkin;
  std::atomic_store(&tracker.activeRenderMods,oldTextures);
@@ -4752,5 +4958,7 @@ int main(){
  animationFrameTrial();
  sharedBundleIniTrial();
  temporaryGroupBudgetTrial();
+ publicResourcesTrial();
+ publicRegionTrial();
 #endif
 }
