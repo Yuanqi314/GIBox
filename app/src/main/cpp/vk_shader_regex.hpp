@@ -315,7 +315,7 @@ struct Patch : Module {
 
  // Both native branches clamp bloom and square-root encode it into the same stored alpha.
  // Identify that alpha by the final store to location 1, then verify the native uniform branch.
- std::vector<std::pair<size_t,size_t>> deferredEmissionSites()const{
+ std::vector<std::pair<size_t,size_t>> deferredEmissionSites(uint32_t& normalization)const{
   if(!output)return {};
   uint32_t packed=0;size_t final=0;
   for(size_t i=sample+1;i+1<instructions.size();i++){
@@ -384,6 +384,7 @@ struct Patch : Module {
    if(!normalize.is(SpvOpFMul,5)||normalize[2]!=saveBase[2]||!constant(normalize[4],0x3d4ccccd,floatType))continue;
    if(i<split&&(previous!=scale+2||!instructions[scale+1].is(SpvOpLoad,4)||
       instructions[scale+1][3]!=instructions[scale][2]||normalize[3]!=instructions[scale+1][2]))continue;
+   normalization=normalize[4];
    sites.emplace_back(i,saveAt);
   }
   if(alphaPointers.size()!=2||sites.size()!=2||sites[0].first>=split||sites[1].first<=split)return {};
@@ -618,7 +619,7 @@ struct Patch : Module {
   emit(code,SpvOpLogicalAnd,{boolType,fractional,positive,belowOne});
   return fractional;
  }
- uint32_t materialCoverage(std::vector<uint32_t>& code,uint32_t opacity,uint32_t flags){
+ uint32_t materialCoverage(std::vector<uint32_t>& code,uint32_t opacity,uint32_t flags,uint32_t normalization){
   // DebugShaderOutput blends with SRC_ALPHA = 1 - rt6.w. Approximate
   // only the visible emission when the ordinary Component draw survives.
   // Committed compositions discard these pixels in patchCutout instead.
@@ -627,7 +628,15 @@ struct Patch : Module {
   emit(code,SpvOpCompositeExtract,{floatType,enabled,flags,0});
   emit(code,SpvOpFSub,{floatType,visible,oneFloat,opacity});
   emit(code,SpvOpFMul,{floatType,scale,enabled,visible});
-  emit(code,SpvOpSelect,{floatType,result,fractional,scale,oneFloat});
+  // The fallback approximates linear radiance on a retained opaque pixel.
+  // Use the same normalization as the native store before its sqrt encoding.
+  // Forward lighting and the dedicated layer shader have no such conversion.
+  auto encoded=scale;
+  if(normalization){
+   encoded=id();
+   emit(code,SpvOpFMul,{floatType,encoded,scale,normalization});
+  }
+  emit(code,SpvOpSelect,{floatType,result,fractional,encoded,oneFloat});
   return result;
  }
  uint32_t applyCoverage(std::vector<uint32_t>& code,uint32_t amount,uint32_t scale){
@@ -908,7 +917,8 @@ struct Patch : Module {
   if(guardedCoverage&&(hdr||!materialEffect(effect)))return {};
   if(fallback&&!guardedCoverage)return {};
   const bool materialMask=effect==Bloom||effect==BackLayer||effect==FrontLayer;
-  const auto deferred=materialEffect(effect)&&!hdr?deferredEmissionSites():std::vector<std::pair<size_t,size_t>>{};
+  uint32_t normalization=0;
+  const auto deferred=materialEffect(effect)&&!hdr?deferredEmissionSites(normalization):std::vector<std::pair<size_t,size_t>>{};
   const auto emission=materialEffect(effect)&&hdr?forwardEmissionSite():EmissionSite{};
   const bool hsv=materialMask&&(!deferred.empty()||emission.selected)&&boolType&&zeroFloat&&oneFloat&&
                  sample+1<instructions.size()&&instructions[sample+1].is(SpvOpStore,3)&&
@@ -1001,7 +1011,7 @@ struct Patch : Module {
     emit(sampling,SpvOpAccessChain,{vecPointer,hsvPtr,params,one});
     emit(sampling,SpvOpLoad,{vec4,hsvTune,hsvPtr});
     if(hsv){patchHsv(pixel,hsvTune);}
-    if(covered){coverageScale=materialCoverage(sampling,effectiveOpacity(sampling,pixel,tune),hsvTune);}
+    if(covered){coverageScale=materialCoverage(sampling,effectiveOpacity(sampling,pixel,tune),hsvTune,normalization);}
    }
    if(lighting&&emission.selected){patchForwardEmission(emission,pixel,tune,coverageScale);}
    uint32_t compositionReady=0;
