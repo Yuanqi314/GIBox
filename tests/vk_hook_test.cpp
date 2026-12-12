@@ -37,9 +37,10 @@ OpDecorate %position BuiltIn Position
 %position = OpVariable %type Output
 %main = OpFunction %void None %fn
 %entry = OpLabel
+%dest = OpCopyObject %type %position
 OpBranch %write
 %write = OpLabel
-OpStore %position %original
+OpStore %dest %original
 OpReturn
 OpFunctionEnd
 )spv",&code)&&tools.Validate(code));
@@ -155,6 +156,12 @@ OpFunctionEnd
   }
  };
  patch(fragment,Bloom,cutoutChannel);
+ auto forwarded=fragment;
+ const std::string load="%tex = OpLoad %sampled %texture";
+ forwarded.replace(forwarded.find(load),load.size(),
+    "%loaded = OpLoad %sampled %texture\n%tex = OpCopyObject %sampled %loaded");
+ patch(forwarded,Bloom,cutoutChannel);
+ patch(forwarded,BackLayer,cutoutChannel,3);
  patch(fragment,ScalarCutout,cutoutChannel);
  patch(fragment,Bloom,cutoutChannel,UINT32_MAX,true);
  patch(fragment,ScalarCutout,cutoutChannel,UINT32_MAX,true);

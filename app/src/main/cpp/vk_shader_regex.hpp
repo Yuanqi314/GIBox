@@ -105,7 +105,14 @@ struct Module {
    for(size_t i=first;i<instructions.size();++i){
     const auto& op=instructions[i];
     if(op.is(SpvOpLabel,2)||op.is(SpvOpFunctionEnd,1))break;
-    if((op[0]&0xffff)==SpvOpSwitch)return false;
+    if((op[0]&0xffff)==SpvOpSwitch){
+     // A 64-bit selector has two-word literals. Decline mixed-width
+     // modules unless the selector's width can be established.
+     if(op.length<3||op.length%2==0||std::any_of(instructions.begin()+types,instructions.begin()+function,
+        [](const auto& type){return type.is(SpvOpTypeInt,4)&&type[2]>32;}))return false;
+     for(unsigned label=2;label<op.length;label+=2)successors.push_back(op[label]);
+     break;
+    }
     if(op.is(SpvOpBranch,2)){successors.push_back(op[1]);break;}
     if((op[0]&0xffff)==SpvOpBranchConditional){successors.push_back(op[2]);successors.push_back(op[3]);break;}
    }
@@ -128,12 +135,15 @@ struct Module {
   std::vector<size_t> stores;
   for(auto it=std::next(entry);it!=instructions.end()&&!it->is(SpvOpFunctionEnd,1);++it){
    const auto& op=*it;
-   if(op.is(SpvOpAccessChain,5)){
+   if(op.is(SpvOpAccessChain,5)||op.is(SpvOpInBoundsAccessChain,5)){
     const auto base=variables.find(op[3]),index=constants.find(op[4]);
     if(base!=variables.end()&&index!=constants.end()){
      const auto pointer=outputPointers.find(base->second);
      if(pointer!=outputPointers.end()&&members.count({pointer->second,index->second})){direct.push_back(op[2]);}
     }
+   }
+   if(op.is(SpvOpCopyObject,4)&&std::find(direct.begin(),direct.end(),op[3])!=direct.end()){
+    direct.push_back(op[2]);
    }
    if(op.is(SpvOpStore,3)&&std::find(direct.begin(),direct.end(),op[1])!=direct.end()){
     stores.push_back(size_t(it-instructions.begin()));
@@ -195,7 +205,10 @@ struct Patch : Module {
    if(x.is(SpvOpTypeBool,2))boolType=x[1];
    if(x.is(SpvOpTypeInt,4)&&x[2]==32&&x[3]==1)integer=x[1];
    if((x[0]&0xffff)==SpvOpExtInstImport&&x.name(2)=="GLSL.std.450")glsl=x[1];
-   if((x[0]&0xffff)==SpvOpName&&x.name(2)=="_MainTex")mainTex=x[1];
+   if((x[0]&0xffff)==SpvOpName&&x.name(2)=="_MainTex"){
+    if(mainTex&&mainTex!=x[1])throw std::runtime_error("ShaderRegex 主纹理标识不唯一");
+    mainTex=x[1];
+   }
    if((x[0]&0xffff)==SpvOpMemberName)members.emplace(std::make_pair(x[1],x[2]),x.name(3));
    if(x.is(SpvOpDecorate,4))decorations[x[1]].emplace(x[2],x[3]);
    if(x.is(SpvOpTypePointer,4))pointers.emplace(x[1],x);
@@ -224,15 +237,14 @@ struct Patch : Module {
   const auto texType=valueType(mainTex,SpvStorageClassUniformConstant);
   if(!texType||!vec2||!vec3||!vec4||!zero||!one||!colorOutput||decorated(mainTex,SpvDecorationDescriptorSet)!=0)
    throw std::runtime_error("ShaderRegex 原始材质资源或输出接口不符");
+  std::set<uint32_t> loaded;
   for(size_t i=function+1;i<instructions.size();i++){
    const auto& x=instructions[i];
-   if(x.is(SpvOpLoad,4)&&x[3]==mainTex&&x[1]==texType){
-    for(size_t j=i+1;j<instructions.size();j++){
-     const auto& y=instructions[j];
-     if(y.is(SpvOpLabel,2)||y.is(SpvOpFunctionEnd,1))break;
-     if((y[0]&0xffff)==SpvOpImageSampleImplicitLod&&y[1]==vec4&&y[3]==x[2]){sample=j;break;}
-    }
-    if(sample)break;
+   if(x.is(SpvOpFunctionEnd,1))break;
+   if(x.is(SpvOpLoad,4)&&x[3]==mainTex&&x[1]==texType)loaded.insert(x[2]);
+   if(x.is(SpvOpCopyObject,4)&&x[1]==texType&&loaded.count(x[3]))loaded.insert(x[2]);
+   if((x[0]&0xffff)==SpvOpImageSampleImplicitLod&&x[1]==vec4&&loaded.count(x[3])){
+    sample=i;break;
    }
   }
   if(!sample||instructions[function][2]!=main)
