@@ -4066,6 +4066,21 @@ static void skinGateArgumentsTrial(){
  assert((*slots)[1]==(SkinGateSlot{3,1,7,0,0})&&(*slots)[2]==(*slots)[0]&&(*slots)[3][0]==0);
  plan.draws[1].dispatch=std::make_unique<TextureExecution::Dispatch>();
  assert(!skinGateArguments(plan,caller,false,true)&&skinGateEffects(plan)==skinBranchBit(SkinBranch::Compute));
+ const auto prior=gpuCmdDispatchIndirect.exchange(+[](VkCommandBuffer,VkBuffer,VkDeviceSize){});
+ plan.restoreCompute.emplace();
+ auto& compute=*plan.draws[1].dispatch;
+ compute.groups={9,7,3};
+ slots=skinGateArguments(plan,caller,false,true);
+ assert(slots&&slots->size()==4&&slots->back()==(SkinGateSlot{9,7,3,0,0}));
+ gate.instances={2,1,2,7};
+ page.mapped=slots->data();
+ applySkinGate(page,gate,false);
+ assert(slots->front()[1]==2&&slots->back()[1]==0);
+ applySkinGate(page,gate,true);
+ assert(slots->front()[1]==0&&slots->back()==(SkinGateSlot{9,7,3,0,0}));
+ compute.indirect.emplace();
+ assert(!skinGateArguments(plan,caller,false,true));
+ gpuCmdDispatchIndirect=prior;
 }
 static void immutableIniParamsTrial(){
  TintDevice dev;

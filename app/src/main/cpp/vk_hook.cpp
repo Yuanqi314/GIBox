@@ -9361,7 +9361,7 @@ template<class Image>
 bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,const ShaderResourceAssets& assets,Image image,
                            ShaderPipelines::Cached& pipe,std::map<std::string,migoto::Ref>& remaining,
                            TextureDraw& extra,const migoto::IssuedDraw& draw,std::set<std::string>& injectedDescriptorSlots,
-                           std::string& reason,bool immutableParams=false,bool* checkedParams=nullptr);
+                           std::string& reason,bool preferSnapshot=false);
 void recordTexturePasses(VkCommandBuffer command,const std::vector<TextureExecution::Pass>& passes,
                          const std::vector<TimedAttachmentOperation>& operations,
                          const std::optional<TextureExecution::ComputeRestore>& native,bool standalone=false);
@@ -10054,7 +10054,7 @@ template<class Image>
 bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,const ShaderResourceAssets& assets,Image image,
                            ShaderPipelines::Cached& pipe,std::map<std::string,migoto::Ref>& remaining,
                            TextureDraw& extra,const migoto::IssuedDraw& draw,std::set<std::string>& injectedDescriptorSlots,
-                           std::string& reason,bool immutableParams,bool* checkedParams){
+                           std::string& reason,bool preferSnapshot){
  const auto& variant=pipe.variant;
  if(bind.graphicsSetsUsed>variant.set){
   reason="新增描述符槽已被原版命令使用";return false;
@@ -10094,8 +10094,8 @@ bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,con
    if(conflict)return false;
    if(customShader::iniParamsBinding(row.binding,row.resource)&&
       (ref.kind==migoto::Ref::None||(ref.kind==migoto::Ref::Mod&&assets.parameterBuffers.count(ref.resource)))){
-    const auto ready=bindIniParams(device,bind,draw,view,extra.parameters,reason,immutableParams);
-    if(!ready){if(checkedParams){*checkedParams=true;}return false;}
+    if(preferSnapshot&&bindIniParams(device,bind,draw,view,extra.parameters,reason,true))continue;
+    if(!bindIniParams(device,bind,draw,view,extra.parameters,reason))return false;
     continue;
    }
    if(ref.kind==migoto::Ref::Attachment){
@@ -11305,6 +11305,7 @@ SkinUse packedSkinUse(const TintDraw& plan){
 using SkinGateSlot=std::array<uint32_t,5>;
 static_assert(sizeof(SkinGateSlot)==sizeof(VkDrawIndexedIndirectCommand));
 static_assert(offsetof(VkDrawIndirectCommand,instanceCount)==offsetof(VkDrawIndexedIndirectCommand,instanceCount));
+static_assert(offsetof(VkDispatchIndirectCommand,y)==offsetof(VkDrawIndexedIndirectCommand,instanceCount));
 using ms::vkcap::SkinBranch;
 using ms::vkcap::skinBranchBit;
 unsigned skinAttachmentEffects(const AttachmentOperations& attachments){
@@ -11323,8 +11324,12 @@ unsigned skinGateEffects(const TintDraw& plan){
  auto effects=skinAttachmentEffects(plan.attachments);
  if(plan.callerShader.transparency){effects|=skinBranchBit(SkinBranch::TexFx);}
  for(const auto& pass:plan.draws){
-  if(pass.dispatch){effects|=skinBranchBit(SkinBranch::Compute);}
-  if(pass.parameters||pass.parameterScope){effects|=skinBranchBit(SkinBranch::IniParams);}
+  if(pass.dispatch&&(pass.dispatch->indirect||!gpuCmdDispatchIndirect.load()||!plan.restoreCompute)){
+   effects|=skinBranchBit(SkinBranch::Compute);
+  }
+  // A complete private IniParams upload is scratch preparation. Every consumer
+  // overwrites the entire image and restores its sampled layout before use.
+  if(bool(pass.parameters)!=bool(pass.parameterScope)){effects|=skinBranchBit(SkinBranch::IniParams);}
   if(pass.layerCall||pass.shader.transparency){effects|=skinBranchBit(SkinBranch::TexFx);}
  }
  return effects;
@@ -11344,6 +11349,11 @@ std::optional<std::vector<SkinGateSlot>> skinGateArguments(const TintDraw& plan,
    if(plan.originalAfter==i){args.push_back(args.front());}
    if(i==plan.draws.size())break;
    const auto& pass=plan.draws[i];
+   if(pass.dispatch){
+    const auto& groups=pass.dispatch->groups;
+    args.push_back({groups[0],groups[1],groups[2],0,0});
+    continue;
+   }
    if(const auto& proc=pass.instances.procedural){
     if(!proc->count)continue;
     if(!nonIndexed||(!firstInstance&&proc->firstInstance))return {};
@@ -11557,7 +11567,9 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
   for(const auto& copy:result.copies){
    effects|=skinBranchBit(copy.source.buffer||copy.destination.buffer?SkinBranch::BufferCopy:SkinBranch::ImageCopy);
   }
-  if(!result.dispatches.empty()){effects|=skinBranchBit(SkinBranch::Compute);}
+  for(const auto& entry:result.dispatches){
+   if(entry.second.indirect||!gpuCmdDispatchIndirect.load()){effects|=skinBranchBit(SkinBranch::Compute);}
+  }
   if(effects){T().noteSkinBranch(effects);return {};}
  }
  for(const auto& name:result.shaderCalls){
@@ -11843,7 +11855,6 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     if(selection.signature.empty())return;
     if(!plan.deferredSkin.empty()){
      auto effects=skinAttachmentEffects(plan.attachments);
-     if(!selection.dispatches.empty()){effects|=skinBranchBit(SkinBranch::Compute);}
      const bool texFx=wantsTexFxLayers(selection.callerEffect)||
       std::any_of(selection.effects.begin(),selection.effects.end(),wantsTexFxLayers)||
       std::any_of(selection.texFxRequests.begin(),selection.texFxRequests.end(),[](const auto& request){
@@ -12125,11 +12136,8 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
         reportSkinIni(pendingLogic,shared.profile,"蒙皮 CustomShader 的独立图形资源缺少 INI 快照");return;
        }
        auto& issued=snapshot->second.issued;
-       const bool immutableParams=!plan.deferredSkin.empty();
-       bool parameterBlocked=false;
        if(!bindGraphicsResources(i->second.first,d,state,*profile.shaderAssets,image,*cached,issued.bindings,resources,issued,consumed,reason,
-                                 immutableParams,&parameterBlocked)){
-        if(immutableParams&&parameterBlocked){T().noteSkinBranch(skinBranchBit(SkinBranch::IniParams));}
+                                 !plan.deferredSkin.empty())){
         reportSkinIni(pendingLogic,shared.profile,reason);return;
        }
        shader.descriptor=resources.bindings.front();
@@ -12355,6 +12363,10 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
       if(i>=plan.preDraws){recordAttachmentOperations(command,plan.attachments.after,afterClear,i-plan.preDraws);}
       const auto& pass=plan.draws[i];
       if(pass.dispatch){
+       if(plan.gateBuffer){
+        pass.dispatch->indirect=IndirectCommand{plan.gateBuffer,indirectOffset};
+        indirectOffset+=sizeof(SkinGateSlot);
+       }
        recordComputeDispatch(command,*pass.dispatch,plan.restoreCompute.value());
        continue;
       }
