@@ -2468,6 +2468,11 @@ static void vertexLayoutTrial(){
  tintState().devices.erase(device);T().allSkins=false;
 }
 static void descriptorSets2Trial(){
+ const auto indexDesc=bufferDescription({1024,VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT});
+ assert(indexDesc.bindFlags==2&&indexDesc.knownBindFlags==0x8f);
+ const auto opaque=bufferDescription({1024,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT});
+ assert(opaque.bindFlags==2&&opaque.knownBindFlags==7);
+ assert(bufferDescription({1024,0}).knownBindFlags==0);
 #ifdef VK_KHR_maintenance6
  static unsigned coreCalls,khrCalls;
  const auto core=tintCmdBindDescriptorSets2.exchange(+[](VkCommandBuffer,const VkBindDescriptorSetsInfo*){++coreCalls;});

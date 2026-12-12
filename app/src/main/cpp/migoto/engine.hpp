@@ -546,7 +546,7 @@ public:
  std::shared_ptr<const CpuBuffers> cpuBuffers;
  std::map<uint32_t,std::vector<TextureOverride>> overrides;    // sorted by (match_priority, section name)
  std::map<uint32_t,std::vector<TextureOverride>> sampledOverrides;
- std::map<uint32_t,std::vector<TextureOverride>> formatOverrides,heightOverrides,bufferOverrides,strideOverrides;
+ std::map<uint32_t,std::vector<TextureOverride>> formatOverrides,heightOverrides,bufferOverrides,strideOverrides,bufferBindOverrides;
  std::vector<KeySection> keys;
  std::map<std::string,FramePreset> framePresets;
  Buttons lastPhysical;
@@ -765,6 +765,7 @@ public:
     if(shape.bytes<=UINT32_MAX){
      const DescriptionValues values{0,0,0,0,0,0,shape.bytes,shape.stride};
      appendDescription(bufferOverrides,uint32_t(shape.bytes),values,0,0,shape.bindFlags,shape.knownBindFlags);
+     if(!bufferBindOverrides.empty())appendDescription(bufferBindOverrides,shape.bindFlags,values,0,0,shape.bindFlags,shape.knownBindFlags);
      if(shape.stride)appendDescription(strideOverrides,shape.stride,values,0,0,shape.bindFlags,shape.knownBindFlags);
     }
    }
@@ -2352,25 +2353,33 @@ inline void Engine::parseTextureOverride(const Section& s,ListSection& ls){
  auto type=kv["match_type"];
  if(startsWith(type,"d3d11_resource_dimension_")){type.erase(0,25);}
  auto& desc=t.description;
- if(type=="buffer"||(type.empty()&&(kv.count("match_byte_width")||kv.count("match_stride")))){desc.dimensions=0;}
+ const auto bind=kv.count("match_bind_flags")?kv.at("match_bind_flags"):std::string{};
+ const bool bufferOnly=bind.find("index_buffer")!=bind.npos||bind.find("vertex_buffer")!=bind.npos||
+                       bind.find("constant_buffer")!=bind.npos;
+ if(type=="buffer"||(type.empty()&&(kv.count("match_byte_width")||kv.count("match_stride")||bufferOnly))){desc.dimensions=0;}
  else if(type=="texture1d"){desc.dimensions=1;}
  else if(type=="texture2d"){desc.dimensions=2;}
  else if(type=="texture3d"){desc.dimensions=3;}
  else if(type.empty()){desc.dimensions=4;}
  else{limitation(s.name,"无法验证 Vulkan 资源类型 "+type);return;}
  const auto flags=[&](std::string_view value,bool misc=false){
-  // Masked binding capabilities map to Vulkan create flags. D3D lifetime and unqualified exact masks do not.
+  // Unsigned names require an exact match, including the absence of
+  // additional bind capabilities. Unknown storage usage never proves that.
   constexpr std::pair<std::string_view,uint32_t> named[]={
    {"vertex_buffer",0x01},{"index_buffer",0x02},{"constant_buffer",0x04},
    {"shader_resource",0x08},{"render_target",0x20},{"depth_stencil",0x40},
    {"buffer_structured",0x40},{"buffer_allow_raw_views",0x20}
   };
-  const uint32_t known=misc?0x60:desc.dimensions?0x68:0x07;
+  const uint32_t known=misc?0x60:desc.dimensions?0xe8:0x8f;
   auto& want=misc?desc.miscFlags:desc.bindFlags;
   auto& maskBits=misc?desc.miscMask:desc.bindMask;
   if(value.substr(0,2)=="0x"){
    const auto slash=value.find('/');
-   if(slash==value.npos)return false;
+   if(slash==value.npos){
+    const auto bits=descriptorNumber(value.substr(2),16);
+    if(misc||!bits||(*bits&~known))return false;
+    want=*bits;maskBits=known;return true;
+   }
    auto mask=trim(std::string(value.substr(slash+1)));
    const auto bits=descriptorNumber(trim(std::string(value.substr(2,slash-2))),16);
    const auto masked=startsWith(mask,"0x")?descriptorNumber(mask.substr(2),16):std::nullopt;
@@ -2391,6 +2400,7 @@ inline void Engine::parseTextureOverride(const Section& s,ListSection& ls){
    maskBits|=flag->second;
    if(!clear){want|=flag->second;}
   }
+  if(!masked&&!misc&&maskBits){maskBits=known;return true;}
   return masked&&maskBits;
  };
  const std::map<std::string_view,DescriptionField> fields={{"match_width",DescWidth},{"match_height",DescHeight},
@@ -2425,7 +2435,10 @@ inline void Engine::parseTextureOverride(const Section& s,ListSection& ls){
   auto& index=desc.dimensions?heightOverrides:strideOverrides;
   index[secondary->cmp.value].push_back(std::move(t));return;
  }
- limitation(s.name,"无 hash 规则需要可索引的宽度、高度、格式、Buffer 字节数或已知结构步长");
+ if(!desc.dimensions&&desc.bindMask==0x8f&&desc.bindFlags){
+  bufferBindOverrides[desc.bindFlags].push_back(std::move(t));return;
+ }
+ limitation(s.name,"无 hash 规则需要可索引的宽度、高度、格式、Buffer 字节数、已知结构步长或精确绑定用途");
 }
 
 inline void Engine::parsePool(const Section& s){
@@ -2661,7 +2674,7 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
    }
   }
  }
- for(auto* rules:{&overrides,&sampledOverrides,&heightOverrides,&formatOverrides,&bufferOverrides,&strideOverrides})for(auto& kv:*rules){
+ for(auto* rules:{&overrides,&sampledOverrides,&heightOverrides,&formatOverrides,&bufferOverrides,&strideOverrides,&bufferBindOverrides})for(auto& kv:*rules){
   std::stable_sort(kv.second.begin(),kv.second.end(),[](const TextureOverride& a,const TextureOverride& b){return std::tie(a.priority,a.name)<std::tie(b.priority,b.name);});
  }
  if(!libraryPaths.empty())if(const auto* present=ini.find("present")){

@@ -1842,6 +1842,31 @@ $hit = $hit + 10
  indexed.validBuffer=[](const Ref&){return false;};
  CHECK(shape.draw(indexed).unsupported);
  CHECK_EQ(var(shape,"$hit"),11.f);
+ Engine flags;
+ flags.load({{"",R"ini(
+[Constants]
+global $seen = 0
+[TextureOverrideIndex]
+match_bind_flags = index_buffer
+match_index_count = > 6
+$seen = $seen + 1
+[TextureOverrideView]
+match_type = texture2d
+match_height = 64
+match_bind_flags = shader_resource render_target
+$seen = $seen + 10
+)ini"}},true);
+ flags.start();
+ auto ib=drawOf({{"ib",Ref::game(0)}},{"ib"});ib.live=true;
+ ib.bufferShapes["ib"]={64,0,2,7};ib.call["index_count"]=7;
+ flags.draw(ib);CHECK_EQ(var(flags,"$seen"),0.f);
+ ib.bufferShapes["ib"].knownBindFlags=0x8f;
+ flags.draw(ib);CHECK_EQ(var(flags,"$seen"),1.f);
+ ib.bufferShapes["ib"].bindFlags=3;
+ flags.draw(ib);CHECK_EQ(var(flags,"$seen"),1.f);
+ flags.draw(draw);CHECK_EQ(var(flags,"$seen"),1.f);
+ draw.sampledShapes.at("ps-t0").knownBindFlags=0xe8;
+ flags.draw(draw);CHECK_EQ(var(flags,"$seen"),11.f);
 }
 
 static void explicitPointerRegions(){
