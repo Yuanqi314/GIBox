@@ -4148,6 +4148,20 @@ static void skinDescriptorRangesTrial(){
 }
 static void skinGateArgumentsTrial(){
  TintDraw plan;
+ ms::LogicDriver::LiveDraw selection;
+ auto& component=selection.effects.emplace_back();
+ component.textures[0]=migoto::Ref::mod("mask");
+ component.transparency=true;
+ assert(wantsTexFxLayers(component)&&canPlanSkinLayers(plan,selection));
+ plan.deferredSkin.emplace_back();
+ assert(!canPlanSkinLayers(plan,selection)&&!needsIndependentLayer(selection));
+ auto& request=selection.texFxRequests.emplace_back();
+ request.issued.shaderRegex=component;
+ assert(needsIndependentLayer(selection));
+ request.pairedDraws=1;
+ assert(!needsIndependentLayer(selection)&&!canPlanSkinLayers(plan,selection));
+ plan.deferredSkin.clear();
+ assert(canPlanSkinLayers(plan,selection));
  const migoto::DrawArguments caller{true,48,2,6,0,-3};
  plan.skip=true;
  auto slots=skinGateArguments(plan,caller,false,false);
@@ -4177,6 +4191,9 @@ static void skinGateArgumentsTrial(){
  slots=skinGateArguments(plan,caller,false,true);
  assert(slots&&slots->size()==4);
  assert((*slots)[1]==(SkinGateSlot{3,1,7,0,0})&&(*slots)[2]==(*slots)[0]&&(*slots)[3][0]==0);
+ plan.draws[1].layerCall.emplace();
+ assert(!skinGateArguments(plan,caller,false,true)&&skinGateEffects(plan)==skinBranchBit(SkinBranch::TexFx));
+ plan.draws[1].layerCall.reset();
  plan.draws[1].dispatch=std::make_unique<TextureExecution::Dispatch>();
  assert(!skinGateArguments(plan,caller,false,true)&&skinGateEffects(plan)==skinBranchBit(SkinBranch::Compute));
  const auto prior=gpuCmdDispatchIndirect.exchange(+[](VkCommandBuffer,VkBuffer,VkDeviceSize){});

@@ -11547,6 +11547,17 @@ unsigned skinAttachmentEffects(const AttachmentOperations& attachments){
  }
  return effects;
 }
+// Component has a regular material draw even when detached composition is
+// unavailable. A standalone T request has no such fallback. Never record
+// its attachment work behind a draw-only indirect gate.
+bool needsIndependentLayer(const ms::LogicDriver::LiveDraw& selection){
+ return std::any_of(selection.texFxRequests.begin(),selection.texFxRequests.end(),[](const auto& request){
+  return !request.pairedDraws&&wantsTexFxLayers(request.issued.shaderRegex);
+ });
+}
+bool canPlanSkinLayers(const TintDraw& plan,const ms::LogicDriver::LiveDraw& selection){
+ return plan.deferredSkin.empty()&&plan.attachments.empty()&&selection.dispatches.empty();
+}
 unsigned skinGateEffects(const TintDraw& plan){
  auto effects=skinAttachmentEffects(plan.attachments);
  if(plan.callerShader.transparency){effects|=skinBranchBit(SkinBranch::TexFx);}
@@ -12070,7 +12081,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
                             candidate.allows(match.confirmMaterial,set,packed,flipped)};
     };
     return planTexFxDraw(i->second.first,d,state,inputs,T().skinMods[shared.profile],effectImage(flipped),flipped,
-                         states,target,plan.attachments.empty()&&selection.dispatches.empty(),drawCount,resolve);
+                         states,target,canPlanSkinLayers(plan,selection),drawCount,resolve);
    };
    const uint32_t callerCount=callerGeometry?callerGeometry->count:shared.count;
    std::vector<const SharedSkinDraw*> layerRows;
@@ -12084,19 +12095,14 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     if(selection.signature.empty())return;
     if(!plan.deferredSkin.empty()){
      auto effects=skinAttachmentEffects(plan.attachments);
-     const bool texFx=wantsTexFxLayers(selection.callerEffect)||
-      std::any_of(selection.effects.begin(),selection.effects.end(),wantsTexFxLayers)||
-      std::any_of(selection.texFxRequests.begin(),selection.texFxRequests.end(),[](const auto& request){
-       return wantsTexFxLayers(request.issued.shaderRegex);
-      });
-     if(texFx&&!texFxOutline(d,state.pipeline)){effects|=skinBranchBit(SkinBranch::TexFx);}
+     if(needsIndependentLayer(selection)&&!texFxOutline(d,state.pipeline)){effects|=skinBranchBit(SkinBranch::TexFx);}
      if(effects){T().noteSkinBranch(effects);return;}
     }
     if(!selection.original&&!selection.total){
      standaloneLayers=std::count_if(selection.texFxRequests.begin(),selection.texFxRequests.end(),
          [](const auto& request){return wantsTexFxLayers(request.issued.shaderRegex);});
     }
-    if(!selection.texFxRequests.empty()&&plan.attachments.empty()&&selection.dispatches.empty()&&callerGeometry&&
+    if(!selection.texFxRequests.empty()&&canPlanSkinLayers(plan,selection)&&callerGeometry&&
        !texFxOutline(d,state.pipeline)){
      const auto& route=profile.logicPasses[shared.slot];
      layerRows.resize(selection.texFxRequests.size());
