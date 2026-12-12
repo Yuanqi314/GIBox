@@ -7254,7 +7254,7 @@ VkDescriptorSet extraShaderSet(VkDevice device,TintDevice& dev,ShaderPipelines::
   const auto& [view,sampler,buffer,range,layout,texels]=values[i];
   clone.views[i]=view;clone.samplers[i]=sampler;clone.buffers[i]=buffer;
   images[i]={sampler,view,layout==VK_IMAGE_LAYOUT_UNDEFINED?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:layout};buffers[i]={buffer,0,range};
-  writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,desc.binding,0,1,desc.resource.type,
+  writes[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,desc.binding,desc.element,1,desc.resource.type,
              view||sampler?&images[i]:nullptr,buffer&&!texels?&buffers[i]:nullptr,texels?&texels:nullptr};
  }
  tintUpdateDescriptorSets.load()(device,uint32_t(shader.extra.size()),writes.data(),0,nullptr);
@@ -8957,7 +8957,7 @@ bool bindComputeResources(VkDevice logical,TintDevice& device,TintCmd& command,c
    if(row.binding>=256&&(row.binding<base||row.binding>=base+256)){
     reason="Compute 描述符不在对应的 HLSL 寄存器范围";return migoto::Ref{};
    }
-   const auto slot=std::string("cs-")+prefix+std::to_string(row.binding%256);
+   const auto slot=std::string("cs-")+prefix+std::to_string(row.binding%256+row.element);
    reason=slot+" 缺少兼容的 INI 资源绑定";
    const auto at=issued.bindings.find(slot);
    return at==issued.bindings.end()?migoto::Ref{}:at->second;
@@ -10116,7 +10116,7 @@ bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,con
  for(unsigned i=0;i<variant.extra.size();i++){
   const auto& row=variant.extra[i];
   const auto type=row.resource.type;
-  const auto number=std::to_string(row.binding);
+  const auto number=std::to_string(row.binding+row.element);
   bool conflict=false;
   auto resource=[&](const char* suffix){
    migoto::Ref selected;

@@ -737,6 +737,18 @@ static void shaderViewportTrial(){
  menu.capabilities={SpvCapabilityShader,SpvCapabilitySampled1D,SpvCapabilityImageQuery};
  std::map<unsigned,customShader::ExtraBinding> extra;
  customShader::checkBindings(menu,standalone,VK_SHADER_STAGE_FRAGMENT_BIT,0,extra);
+ menu.extensions.insert("SPV_KHR_storage_buffer_storage_class");
+ menu.resources[{0,3}]={VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,3,0,SpvDim2D,0,0,0,0};
+ customShader::checkBindings(menu,standalone,VK_SHADER_STAGE_FRAGMENT_BIT,0,extra);
+ std::vector<VkDescriptorSetLayoutBinding> layout;
+ std::vector<customShader::ExtraBinding> slots;
+ customShader::appendDescriptors(extra.at(3),layout,slots);
+ assert(layout.size()==1&&layout[0].descriptorCount==3&&slots.size()==3);
+ assert(slots[2].binding==3&&slots[2].element==2);
+ try{
+  customShader::appendDescriptors({4,VK_SHADER_STAGE_FRAGMENT_BIT,menu.resources.at({0,3})},layout,slots);
+  assert(false);
+ }catch(const std::runtime_error&){}
  menu.capabilities.insert(SpvCapabilityFloat64);
  try{
   customShader::checkBindings(menu,standalone,VK_SHADER_STAGE_FRAGMENT_BIT,0,extra);

@@ -148,10 +148,31 @@ struct ExtraBinding {
  unsigned binding;
  VkShaderStageFlags stages;
  Resource resource;
+ uint32_t element=0;
 };
+// One Vulkan binding maps to consecutive D3D registers. Keep the Vulkan
+// array index separate from the register used by the INI interpreter.
+inline void appendDescriptors(const ExtraBinding& row,std::vector<VkDescriptorSetLayoutBinding>& bindings,
+                              std::vector<ExtraBinding>& slots){
+ const auto count=row.resource.count;
+ require(count&&count<=12&&slots.size()+count<=12,"描述符数组超出独立资源槽上限");
+ require(row.binding<1024&&row.binding%256+count<=256,"描述符数组跨越 HLSL 寄存器空间");
+ bindings.push_back({row.binding,row.resource.type,count,row.stages,nullptr});
+ for(uint32_t i=0;i<count;++i){
+  for(const auto& prior:slots){
+   require(prior.binding+prior.element!=row.binding+i||!(prior.stages&row.stages),
+           "描述符数组与其他寄存器重叠");
+  }
+  slots.push_back({row.binding,row.stages,row.resource,i});
+ }
+}
+inline bool supportedExtension(const std::string& extension){
+ // Promoted to Vulkan 1.1, the minimum target of our offline compiler.
+ return extension=="SPV_KHR_storage_buffer_storage_class";
+}
 inline bool iniParamsBinding(unsigned binding,const Resource& res){
  // The default XXMI Rendering.ini_params SRV at t120 is a Texture1D<float4>.
- return binding==120&&res.type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE&&res.dimension==SpvDim1D&&
+ return binding==120&&res.count==1&&res.type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE&&res.dimension==SpvDim1D&&
         res.sampledScalar==VK_FORMAT_R32_SFLOAT&&!res.depth&&!res.arrayed&&!res.multisampled;
 }
 inline void checkBindings(const Interface& shader,const Interface& game,VkShaderStageFlagBits stage,
@@ -160,12 +181,14 @@ inline void checkBindings(const Interface& shader,const Interface& game,VkShader
           return cap==SpvCapabilitySampledBuffer||cap==SpvCapabilitySampled1D||
                  cap==SpvCapabilityImageQuery||game.capabilities.count(cap);
          })&&
-         std::includes(game.extensions.begin(),game.extensions.end(),shader.extensions.begin(),shader.extensions.end()),
+         std::all_of(shader.extensions.begin(),shader.extensions.end(),[&](const auto& ext){
+          return supportedExtension(ext)||game.extensions.count(ext);
+         }),
          "Shader 需要原阶段未验证的 SPIR-V 能力或扩展");
  for(const auto& [slot,res]:shader.resources){
   const auto old=game.resources.find(slot);
   if(old==game.resources.end()&&slot.first==appendSet){
-   require(res.count==1&&slot.second<1024,"新增描述符只支持独立绑定");
+   require(res.count&&slot.second<1024,"新增描述符缺少固定长度或寄存器编号无效");
    require(res.type!=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER||res.readOnly,"新增 StorageBuffer 需要只读访问");
    const bool image=res.type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE||res.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
    require(!image||iniParamsBinding(slot.second,res)||(res.dimension==SpvDim2D&&!res.depth&&!res.arrayed&&!res.multisampled),
@@ -629,7 +652,10 @@ inline Variant createCompute(VkDevice device,VkPhysicalDevice physical,const Sta
   require(physical&&api.properties&&api.createCompute&&api.createModule&&api.destroyModule&&
           api.createLayout&&api.destroyLayout&&api.destroyPipeline,"缺少 Vulkan Compute 管线入口");
   const auto& reflection=stage.bindings;
-  require(reflection.constants.empty()&&reflection.extensions.empty(),"Compute push constant 或 SPIR-V 扩展尚未支持");
+  require(reflection.constants.empty(),"Compute push constant 缺少可验证的参数来源");
+  for(const auto& extension:reflection.extensions){
+   require(supportedExtension(extension),"Compute 未验证的 SPIR-V 扩展 "+extension);
+  }
   for(const auto cap:reflection.capabilities){
    require(cap==SpvCapabilityShader||cap==SpvCapabilityImageQuery||cap==SpvCapabilitySampledBuffer||
            cap==SpvCapabilitySampled1D,"Compute SPIR-V 能力未验证 "+std::to_string(cap));
@@ -645,9 +671,8 @@ inline Variant createCompute(VkDevice device,VkPhysicalDevice physical,const Sta
   require(reflection.resources.size()<=12,"Compute 描述符数量超过支持范围");
   std::vector<VkDescriptorSetLayoutBinding> bindings;
   for(const auto& [slot,resource]:reflection.resources){
-   require(!slot.first&&slot.second<1024&&resource.count==1,"Compute 需要 set 0 中的独立描述符");
-   bindings.push_back({slot.second,resource.type,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
-   out.extra.push_back({slot.second,VK_SHADER_STAGE_COMPUTE_BIT,resource});
+   require(!slot.first,"Compute 需要 set 0 中的描述符");
+   appendDescriptors({slot.second,VK_SHADER_STAGE_COMPUTE_BIT,resource},bindings,out.extra);
   }
   if(!bindings.empty()){
    require(!api.descriptorGuard,api.descriptorGuard?api.descriptorGuard:"");
@@ -1026,8 +1051,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
     layouts.push_back(set->handle);
    }
    for(const auto& [binding,desc]:extra){
-    bindings.push_back({binding,desc.resource.type,1,desc.stages,nullptr});
-    added.setup.extra.push_back(desc);
+    appendDescriptors(desc,bindings,added.setup.extra);
    }
    if(!bindings.empty()){
     validateDescriptorLimits(*game.layout,bindings,properties.limits);
