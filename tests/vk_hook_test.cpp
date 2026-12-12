@@ -1909,6 +1909,8 @@ drawindexed = 3, 0, 0
   assert(component.signature.find("count=3;start=0;base=0;")!=std::string::npos);
   assert(component.effects[0].transparency&&component.effects[0].backFace&&component.effects[0].params[3]==0.625f);
   assert(component.effects[0].textures[0]==migoto::Ref::mod("resourcemask"));
+  assert(coveredMaterial(component.effects[0])&&!needsIndependentLayer(component));
+  assert(!coveredMaterial(component.effects[1]));
   assert(!component.effects[1].transparency&&!component.effects[1].backFace&&component.effects[1].params[3]==0.f);
   assert(!component.effects[2].transparency&&component.effects[2].params[3]==0.f);
   const auto legacy=draw(0x1122334b,outline);
@@ -1917,6 +1919,7 @@ drawindexed = 3, 0, 0
   assert(range.total==3&&range.effects[0].transparency&&range.effects[0].backFace);
   using Match=migoto::ShaderRegexInputs::TransparencyMatch;
   assert((range.effects[0].transparencyMatches==std::vector<Match>{{{3,6},0,false,true}}));
+  assert(!coveredMaterial(range.effects[0]));
   assert(!range.effects[1].transparency&&!range.effects[2].transparency);
   const auto shader=draw(0x1122334d,false);
   assert(shader.total==1&&shader.effects[0].transparency&&shader.effects[0].params[3]==0.375f);

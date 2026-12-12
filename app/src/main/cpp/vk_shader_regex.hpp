@@ -510,14 +510,14 @@ struct Patch : Module {
   return {};
  }
 
- void patchForwardEmission(const EmissionSite& site,uint32_t pixel,uint32_t params,uint32_t fractional){
+ void patchForwardEmission(const EmissionSite& site,uint32_t pixel,uint32_t params,uint32_t coverageScale){
   auto& code=after[site.selected];
   const auto mask=id(),strength=id(),scaled=id(),original=id(),sum=id(),clamped=id(),active=id(),adjusted=id();
   auto& sampling=after[sample];
   emit(sampling,SpvOpCompositeExtract,{floatType,mask,pixel,1});
   emit(sampling,SpvOpCompositeExtract,{floatType,strength,params,1});
   emit(sampling,SpvOpFMul,{floatType,scaled,mask,strength});
-  const auto amount=withoutFractionalEmission(sampling,scaled,fractional);
+  const auto amount=applyCoverage(sampling,scaled,coverageScale);
   emit(sampling,SpvOpFOrdNotEqual,{boolType,active,amount,zeroFloat});
   emit(code,SpvOpSelect,{floatType,original,site.guard,site.factor,zeroFloat});
   emit(code,SpvOpFAdd,{floatType,sum,original,amount});
@@ -618,10 +618,22 @@ struct Patch : Module {
   emit(code,SpvOpLogicalAnd,{boolType,fractional,positive,belowOne});
   return fractional;
  }
- uint32_t withoutFractionalEmission(std::vector<uint32_t>& code,uint32_t amount,uint32_t fractional){
-  if(!fractional)return amount;
+ uint32_t materialCoverage(std::vector<uint32_t>& code,uint32_t opacity,uint32_t flags){
+  // DebugShaderOutput blends with SRC_ALPHA = 1 - rt6.w. Approximate
+  // only the visible emission when the ordinary Component draw survives.
+  // Committed compositions discard these pixels in patchCutout instead.
+  const auto fractional=fractionalOpacity(code,opacity);
+  const auto enabled=id(),visible=id(),scale=id(),result=id();
+  emit(code,SpvOpCompositeExtract,{floatType,enabled,flags,0});
+  emit(code,SpvOpFSub,{floatType,visible,oneFloat,opacity});
+  emit(code,SpvOpFMul,{floatType,scale,enabled,visible});
+  emit(code,SpvOpSelect,{floatType,result,fractional,scale,oneFloat});
+  return result;
+ }
+ uint32_t applyCoverage(std::vector<uint32_t>& code,uint32_t amount,uint32_t scale){
+  if(!scale)return amount;
   const auto value=id();
-  emit(code,SpvOpSelect,{floatType,value,fractional,zeroFloat,amount});
+  emit(code,SpvOpFMul,{floatType,value,scale,amount});
   return value;
  }
  // An outline follows TexFx's bit 3 independently of the material coverage.
@@ -982,16 +994,16 @@ struct Patch : Module {
     emit(sampling,SpvOpAccessChain,{vecPointer,ptr,params,zero});
     emit(sampling,SpvOpLoad,{vec4,tune,ptr});
    }
-   if(hsv){
+   uint32_t coverageScale=0;
+   const bool covered=lighting&&!layer&&cutout;
+   if(hsv||covered){
     const auto hsvPtr=id(),hsvTune=id();
     emit(sampling,SpvOpAccessChain,{vecPointer,hsvPtr,params,one});
     emit(sampling,SpvOpLoad,{vec4,hsvTune,hsvPtr});
-    patchHsv(pixel,hsvTune);
+    if(hsv){patchHsv(pixel,hsvTune);}
+    if(covered){coverageScale=materialCoverage(sampling,effectiveOpacity(sampling,pixel,tune),hsvTune);}
    }
-   // Fractional pixels receive their TexFx emission in the detached layers.
-   // If the compositor is unavailable, the retained opaque pixels keep native lighting.
-   const auto fractional=lighting&&!layer&&cutout?fractionalOpacity(sampling,effectiveOpacity(sampling,pixel,tune)):0;
-   if(lighting&&emission.selected){patchForwardEmission(emission,pixel,tune,fractional);}
+   if(lighting&&emission.selected){patchForwardEmission(emission,pixel,tune,coverageScale);}
    uint32_t compositionReady=0;
    if(guardedCoverage){
     const auto flags=block(compositionBinding),flagPtr=id(),flagVec=id();
@@ -1016,7 +1028,7 @@ struct Patch : Module {
     emit(sampling,SpvOpCompositeExtract,{floatType,bloomScale,tune,2});
     emit(sampling,SpvOpFMul,{floatType,bloomDelta,bloomMask,bloomScale});
     emit(sampling,SpvOpFAdd,{floatType,combined,glowDelta,bloomDelta});
-    delta=withoutFractionalEmission(sampling,combined,fractional);
+    delta=applyCoverage(sampling,combined,coverageScale);
    }
    for(const auto& [clamp,store]:deferred)if(lighting){
     const auto sum=id(),clamped=id();

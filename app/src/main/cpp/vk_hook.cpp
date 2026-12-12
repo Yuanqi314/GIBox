@@ -7446,6 +7446,12 @@ const customShader::ShaderPtr& regexShader(unsigned effect,bool guarded=false){
  static const auto guardedDefinitions=definitions(true);
  return guardedDefinitions.at(effect-1);
 }
+// Only a full ordinary Component draw owns the mask across its entire range.
+// A paired T may describe just a subrange, or still require material confirmation.
+bool coveredMaterial(const migoto::ShaderRegexInputs& input){
+ return input.transparency&&!input.transparentLayer()&&input.transparencyMatches.empty()&&
+        input.textures[0].kind==migoto::Ref::Mod;
+}
 template<class Image>
 RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const migoto::ShaderRegexInputs& input,
                          const std::string& mod,Image image,bool flippedUv=false,
@@ -7557,6 +7563,9 @@ RegexDraw planShaderRegex(VkDevice device,TintDevice& dev,TintCmd& bind,const mi
    }
    if(binding!=paramsBinding){pending="无法绑定 ShaderRegex 参数";break;}
    auto snapshot=input.params;
+   // Private material uniform only. x70 selected the layer on the CPU and
+   // is unused by the ordinary material shader. Keep the author's INI intact.
+   if(effect==Bloom)snapshot[4]=coveredMaterial(input)?1.f:0.f;
    snapshot[0]=std::fmod(std::trunc(std::max(0.f,snapshot[0])),16.f);
    if(!hsv)std::fill(snapshot.begin()+5,snapshot.end(),0.f);
    ms::Bytes bytes(sizeof(snapshot));
