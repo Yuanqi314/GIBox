@@ -4149,6 +4149,40 @@ static void skinDescriptorRangesTrial(){
  tracker.destroyed(9414);tracker.descriptorLayoutDestroyed(9415);tracker.descriptorReleased(9416);
  for(uint64_t i=9402;i<=9406;i++){tracker.unmapped(i+40);tracker.destroyed(i);}
 }
+static void skinBranchTrial(){
+#ifdef GIBOX_VK_SPIRV_VALIDATION
+ spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+ for(bool image:{false,true}){
+  const auto& stage=*branchShader(image)->compute;
+  assert(tools.Validate(stage.code)&&stage.bindings.resources.size()==3);
+ }
+ #endif
+ BranchRange range{{},fake<VkBuffer>(2),0,4,16,BranchOperation::Fill};
+ assert(range.valid(20)&&!range.valid(19));
+ range.operation=BranchOperation::Copy;
+ assert(!range.valid(20));range.source=fake<VkBuffer>(1);
+ assert(range.valid(20));range.first=~VkDeviceSize(3);assert(!range.valid(20));
+ SkinGatePage page;SkinGate a,b;
+ std::array<SkinGateSlot,4> slots{};
+ page.mapped=slots.data();
+ auto votes=std::make_shared<LayerVotes>();
+ for(auto& vote:*votes)vote=std::make_shared<LayerVote>();
+ *votes->at(0)={2,0,true};*votes->at(1)={3,0,true};
+ a.layers=votes;b.layers=std::make_shared<LayerVotes>();
+ b.layers->at(0)=votes->at(0);
+ applySkinGate(page,a,true);applySkinGate(page,b,true);applySkinGate(page,b,true);
+ assert(slots[2][1]==1&&slots[3][1]==1);
+ applySkinGate(page,a,false);assert(slots[2][1]==1&&!slots[3][1]);
+ applySkinGate(page,b,false);assert(!slots[2][1]&&!slots[3][1]);
+ AttachmentOperations ops;RecordedBufferClear clear;clear.storage=true;
+ ops.before.push_back({0,1,clear});
+ assert(!skinAttachmentEffects(ops,true)&&skinAttachmentEffects(ops));
+ ops.before.front().kernel=std::make_shared<BranchKernel>();
+ assert(!skinAttachmentEffects(ops));
+ ops.changesOutputs=true;assert(skinAttachmentEffects(ops));
+ ops.preservesOutputs=true;assert(!skinAttachmentEffects(ops));
+ std::cout<<"Vulkan gated branches: PASS (validated kernels, range checks, shared two-sided composition, fallback)\n";
+}
 static void skinGateArgumentsTrial(){
  TintDraw plan;
  ms::LogicDriver::LiveDraw selection;
@@ -4633,6 +4667,7 @@ int main(){
  renderKeyTrial();
  skinWorkTrial();
  skinDescriptorRangesTrial();
+ skinBranchTrial();
  skinGateArgumentsTrial();
  immutableIniParamsTrial();
  selectedSkinVerticesTrial();

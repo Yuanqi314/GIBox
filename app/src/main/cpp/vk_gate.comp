@@ -1,0 +1,27 @@
+#version 450
+// Submitted only via the pose gate's indirect arguments. All offsets are words.
+// The argument path writes to a private slot outside the CPU-owned gate table.
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Input { uint src[]; };
+layout(set=0,binding=1,std430) writeonly buffer Output { uint dst[]; };
+layout(set=0,binding=2,std140) uniform Operation {
+    uint first;
+    uint target;
+    uint words;
+    uint mode;
+    uvec4 limits;
+};
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(mode==2u) {
+        if(i!=0u)return;
+        uvec3 groups=uvec3(src[first],src[first+1],src[first+2]);
+        if(any(greaterThan(groups,limits.xyz)))return;
+        for(uint k=0;k<3;k++)dst[target+k]=groups[k];
+        return;
+    }
+    for(;i<words;i+=gl_NumWorkGroups.x*64u) {
+        if(mode==1u)dst[target+i]=first;
+        else dst[target+i]=src[first+i];
+    }
+}
