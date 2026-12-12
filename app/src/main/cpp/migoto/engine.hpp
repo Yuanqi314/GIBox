@@ -71,6 +71,15 @@ struct Ref {
  BufferRef buffer{};
  std::shared_ptr<const void> bufferLease{};
  uint64_t bindingVersion=0;
+ // Namespace lifetime and GPU retirement are independent. Recording retains
+ // the strong lease even if the defining program has since been replaced.
+ std::weak_ptr<const uint64_t> session{};
+ bool managed()const{return (kind==Buffer&&buffer&&bufferLease)||(kind==Attachment&&attachmentLease);}
+ bool liveOwner()const{
+  if(!owner||!managed())return true;
+  const auto token=session.lock();
+  return token&&*token==owner;
+ }
  static Ref game(uint32_t h){Ref r;r.kind=Game;r.hash=h;return r;}
  static Ref mod(const std::string& k){Ref r;r.kind=Mod;r.resource=k;return r;}
  static Ref attached(AttachmentRef view){Ref r;r.kind=Attachment;r.hashKnown=false;r.attachment=view;return r;}
@@ -208,7 +217,7 @@ struct DrawInfo {
  std::function<ResourceAllocation(uint64_t,const std::string&,const BufferDeclaration&)> declaredBuffer{};
  std::function<const char*(const Ref&)> checkBufferCopy{};
  std::function<bool(const Ref&)> validBuffer{};
- std::function<bool(const Ref&)> foreignBuffer{};
+ std::function<bool(const Ref&)> foreignBuffer{},validAttachment{};
  std::function<bool(const Ref&)> hasModAsset{};
  std::function<std::optional<std::array<uint32_t,2>>()> renderTargetSize{};
  std::function<Ref(const std::string&)> attachmentAt{};
@@ -557,6 +566,12 @@ public:
  uint64_t resourceBindingVersion=0;
  std::shared_ptr<Engine> publicScope;
  uint64_t resourceOwner=0;
+ std::shared_ptr<const uint64_t> resourceSession;
+ void ownAllocation(Ref& ref){
+  if(resourceOwner&&ref.managed()){
+   ref.owner=resourceOwner;ref.session=resourceSession;
+  }
+ }
  uint64_t attachmentScope=0;
  std::set<std::string> publicOverrides;                       // enabled public rules already routed by the adapter
  std::map<std::string,float> host;                            // host keyword values the adapter provides
@@ -595,9 +610,12 @@ public:
  }
  void linkPublic(std::shared_ptr<Engine> shared){
   static std::atomic<uint64_t> nextOwner{1};
+  if(publicScope)releasePublicReferences();
   publicScope=std::move(shared);
+  resourceOwner=0;
   if(publicScope){
    resourceOwner=nextOwner.fetch_add(1,std::memory_order_relaxed);
+   resourceSession=std::make_shared<const uint64_t>(resourceOwner);
    nowSeconds=publicScope->nowSeconds;frameTime=publicScope->frameTime;
    fps=publicScope->fps;frameNumber=publicScope->frameNumber;
   }
@@ -605,6 +623,7 @@ public:
  void releasePublicReferences(){
   if(!publicScope)return;
   releasePublicOverrides();
+  resourceSession.reset();
   auto& refs=publicScope->customResources;
   for(auto it=refs.begin();it!=refs.end();){
    if(it->second.owner==resourceOwner){it=refs.erase(it);}
@@ -1046,7 +1065,12 @@ inline void resourceUnsupported(RunState& s,const std::string& line,const char* 
  else{s.e.diag.add(Diagnostic::Notice,line,reason);}
 }
 inline bool resourceVisible(RunState& s,const Ref& ref,const std::string& line){
- if(ref.kind==Ref::Attachment&&(!s.draw||!s.draw->describeAttachment||!s.draw->describeAttachment(ref.attachment))){
+ if(!ref.liveOwner()){
+  resourceUnsupported(s,line,"动态资源所属 MOD 已停用或更新");
+  return false;
+ }
+ if(ref.kind==Ref::Attachment&&(!s.draw||!s.draw->describeAttachment||!s.draw->describeAttachment(ref.attachment)||
+    (ref.attachmentLease&&s.draw->validAttachment&&!s.draw->validAttachment(ref)))){
   resourceUnsupported(s,line,"无法确认 Vulkan 附件引用仍有效");
   return false;
  }
@@ -1055,6 +1079,8 @@ inline bool resourceVisible(RunState& s,const Ref& ref,const std::string& line){
   return false;
  }
  if(!ref.owner||ref.owner==s.e.resourceOwner)return true;
+ if(ref.managed()&&s.draw&&((ref.kind==Ref::Buffer&&s.draw->validBuffer)||
+    (ref.kind==Ref::Attachment&&s.draw->describeAttachment)))return true;
  if(ref.kind==Ref::Mod&&s.draw&&s.draw->foreignBuffer&&s.draw->foreignBuffer(ref))return true;
  resourceUnsupported(s,line,"公共资源引用来自另一个 MOD 或旧转换版本，当前 Vulkan 无法跨包绑定");
  return false;
@@ -1362,7 +1388,13 @@ inline Ref resolveResource(RunState& s,const std::string& source){
  }
  auto& refs=s.e.resourceBindings(source);
  const auto bound=refs.find(source);
- if(bound!=refs.end())return bound->second;
+ if(bound!=refs.end()){
+  if(!bound->second.liveOwner()){
+   resourceUnsupported(s,source,"动态资源所属 MOD 已停用或更新");
+   bound->second=Ref{Ref::Null,0,{}};
+  }
+  return bound->second;
+ }
  if(s.e.preparedCopies.count(source)||s.e.materialResources.count(source))return Ref{Ref::Null,0,{}};
  const auto* definition=s.e.resourceDefinition(source);
  if(definition&&(!definition->attachmentFormat.empty()||(&refs!=&s.e.customResources&&definition->values.empty()))){
@@ -1375,6 +1407,7 @@ inline Ref resolveResource(RunState& s,const std::string& source){
   auto allocation=s.draw->declaredBuffer(scope.runtimeResourceScope(),source,buffer);
   if(allocation.error){resourceUnsupported(s,source,allocation.error);return {};}
   if(s.undo){s.undo->remember(refs,source);}
+  scope.ownAllocation(allocation.ref);
   return refs.emplace(source,std::move(allocation.ref)).first->second;
  }
  return startsWith(source,"pool")?Ref{Ref::Null,0,{}}:Ref::mod(source);
@@ -1632,6 +1665,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
      s.result->copies.push_back({std::move(found.ref),allocation.ref,s.afterCaller,s.result->draws.size(),
                                  s.result->nextAttachmentOrder(),where});
     }
+    scope.ownAllocation(allocation.ref);
     r=std::move(allocation.ref);
     bufferOperation=true;
    }
@@ -1653,6 +1687,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    auto& scope=&s.e.resourceBindings(to)==&s.e.customResources?s.e:*s.e.publicScope;
    auto allocation=s.draw->allocateAttachment(scope.runtimeResourceScope(),to,r.attachment,definition->attachmentFormat,resolve);
    if(allocation.error){resourceUnsupported(s,where+" "+line,allocation.error);return;}
+   scope.ownAllocation(allocation.ref);
    if(attachmentCopy){
     if(r.attachment==allocation.ref.attachment){resourceUnsupported(s,where,"附件不能复制到自身");return;}
     s.result->copies.push_back({r,allocation.ref,s.afterCaller,s.result->draws.size(),
@@ -1904,6 +1939,7 @@ inline float RunState::resourceProperty(const std::string& slot,ResourceProperty
   return -4.f;
  }
  if(ref.kind==Ref::Attachment&&draw&&draw->describeAttachment){
+  if(!resourceVisible(*this,ref,slot))return -1.f;
   if(const auto dimensions=draw->describeAttachment(ref.attachment)){
    if(const auto value=image(*dimensions)){return *value;}
   }

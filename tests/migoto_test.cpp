@@ -533,6 +533,65 @@ Resource\common\Help = ref ResourceGuide
  CHECK_EQ(var(*library,"$\\common\\shown"),1.f);
 }
 
+static void sharedGpuRefs(){
+ auto lib=std::make_shared<Engine>();
+ lib->load({{"lib.ini",R"ini(
+namespace = Common
+[ResourceData]
+[ResourceSurface]
+)ini"}},true);
+ lib->start();
+ Engine producer,consumer;
+ producer.linkPublic(lib);consumer.linkPublic(lib);
+ producer.load({{"",R"ini(
+[ResourceData]
+type = StructuredBuffer
+stride = 16
+array = 4
+[ResourceSurface]
+[TextureOverrideSend]
+hash = ab
+Resource\Common\Data = ref ResourceData
+ResourceSurface = copy_desc o0
+Resource\Common\Surface = ref ResourceSurface
+)ini"}},true);
+ consumer.load({{"",R"ini(
+[ResourceAlias]
+[TextureOverrideReceive]
+hash = cd
+ResourceAlias = ref Resource\Common\Data
+cs-u0 = ref ResourceAlias
+ps-t0 = ref Resource\Common\Surface
+[TextureOverrideRecall]
+hash = ef
+cs-u0 = ref ResourceAlias
+)ini"}},true);
+ producer.start();consumer.start();
+ auto draw=drawOf({{"ib",Ref::game(0xab)}},{"ib"});draw.live=true;
+ auto lease=std::make_shared<int>(1);
+ draw.declaredBuffer=[&](uint64_t,const auto&,const auto&){
+  Ref r;r.kind=Ref::Buffer;r.buffer={1,7,0,64,16};r.bufferLease=lease;return ResourceAllocation{r};
+ };
+ draw.attachmentAt=[](const auto&){return Ref::attached({8,2});};
+ draw.describeAttachment=[](auto)->std::optional<ImageDimensions>{return ImageDimensions{64,64,1,1};};
+ draw.allocateAttachment=[&](uint64_t,const auto&,AttachmentRef,const auto&,bool){
+  auto r=Ref::attached({9,3});r.attachmentLease=lease;return AttachmentAllocation{r};
+ };
+ draw.validBuffer=[&](const Ref& r){return r.bufferLease==lease&&r.buffer.generation==7;};
+ draw.validAttachment=[&](const Ref& r){return r.attachmentLease==lease;};
+ CHECK(!producer.draw(draw).unsupported);
+ draw.bindings["ib"]=Ref::game(0xcd);
+ const auto result=consumer.draw(draw);
+ CHECK(!result.unsupported&&result.bindings.count("cs-u0")&&result.bindings.count("ps-t0"));
+ if(!result.bindings.count("cs-u0"))return;
+ const auto& held=result.bindings.at("cs-u0");
+ CHECK(held.owner==producer.resourceOwner&&held.liveOwner());
+ producer.releasePublicReferences();
+ CHECK(!held.liveOwner()&&held.bufferLease==lease&&lib->customResources.empty());
+ draw.bindings["ib"]=Ref::game(0xef);
+ CHECK(consumer.draw(draw).unsupported);
+}
+
 static void storeBuffers(){
  Engine e;
  e.load({{"",R"ini(
@@ -1902,7 +1961,7 @@ int main(){
  sampledDescriptionRules();
  explicitPointerRegions();
  publicTextOwnership();
- expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();sharedGpuRefs();storeBuffers();attachmentClearCommands();bufferOperations();declaredBuffers();attachmentDescriptions();attachmentBindings();officialResourceCommands();presentResources();timing();keys();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

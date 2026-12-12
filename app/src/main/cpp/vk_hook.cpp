@@ -1592,6 +1592,7 @@ struct TintDevice {
  std::map<OutputFramebufferKey,std::shared_ptr<ResumedPass>> outputFramebuffers;
  std::map<OutputFramebufferKey,OutputFramebufferRequest> outputFramebufferRequests;
  std::map<TemporaryImageKey,TemporaryImage> temporaryImages;
+ std::unordered_map<VkImageView,std::weak_ptr<const void>> temporaryImageLeases;
  std::set<TemporaryImageKey> temporaryRequests;
  std::map<TemporaryImageGroupKey,TemporaryImageGroup> temporaryGroups;
  std::map<attachments::ImageSpec,VkDeviceSize> temporaryRequirements;
@@ -2702,6 +2703,7 @@ void collectTemporaryImages(VkDevice device,TintDevice& dev,bool pressure,const 
      (!pressure&&dev.upload.clock-image.lastUse<120)){
    ++it;continue;
   }
+  dev.temporaryImageLeases.erase(image.gpu.view);
   releaseTemporaryImage(device,dev,image.gpu);
   it=dev.temporaryImages.erase(it);
  }
@@ -2927,6 +2929,7 @@ void publishTemporaryImage(VkDevice device,TintDevice& dev,const TemporaryImageK
  target.gpu=image;
  target.reference=migoto::Ref::attached({gpuHandle(image.view),captured.generation});
  target.reference.attachmentLease=lease;
+ dev.temporaryImageLeases[image.view]=lease;
  target.lastUse=dev.upload.clock;
  if(group){target.retainUntil=dev.upload.clock+120;}
  if(spec.samples==VK_SAMPLE_COUNT_1_BIT){
@@ -5771,7 +5774,15 @@ const char* checkAttachmentCopy(TintDevice& device,const TintCmd& command,const 
  }
  return requestResumePass(device,command);
 }
+bool managedAttachment(const TintDevice& device,const migoto::Ref& ref){
+ if(!ref.liveOwner()||!ref.attachmentLease)return false;
+ const auto view=attachmentView(ref.attachment);
+ const auto found=device.temporaryImageLeases.find(view);
+ return found!=device.temporaryImageLeases.end()&&found->second.lock()==ref.attachmentLease&&
+        device.targets.describe(view,ref.attachment.generation);
+}
 void describeRenderTarget(migoto::DrawInfo& draw,TintDevice& device,const TintCmd& command,bool computeImages=false){
+ draw.validAttachment=[&device](const migoto::Ref& r){return managedAttachment(device,r);};
  draw.attachmentClears=bool(command.targets.pass);
  if(draw.attachmentClears){
   draw.attachmentAt=[&catalog=device.targets,&recording=command.targets](const std::string& slot){
@@ -7703,7 +7714,7 @@ std::optional<VkBufferUsageFlags> iniBufferView(const TintDevice& device,const m
  if(ref.kind==migoto::Ref::Game)return T().bufferUsage(capturedBuffer(ref.buffer));
  if(ref.kind==migoto::Ref::Buffer){
   const auto found=device.temporaryBuffersByHandle.find(bufferHandle(ref.buffer));
-  if(found==device.temporaryBuffersByHandle.end()||found->second->reference!=ref||
+  if(!ref.liveOwner()||found==device.temporaryBuffersByHandle.end()||!(found->second->reference.buffer==ref.buffer)||
      found->second->reference.bufferLease!=ref.bufferLease)return {};
   return found->second->usage;
  }
@@ -9973,6 +9984,7 @@ PresentFrame runPresentPre(VkQueue queue,const VkPresentInfoKHR* info){
    };
    migoto::DrawInfo input;
    input.live=true;input.presentGraphics=true;input.shaderParams=true;
+   input.validAttachment=[&dev](const migoto::Ref& r){return managedAttachment(dev,r);};
    input.foreignBuffer=[&](const auto& ref){return bool(foreignBuffer(ref));};
    if(assets.resources&&assets.image){
     input.hasModAsset=[&](const auto& ref){
