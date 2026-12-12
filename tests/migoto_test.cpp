@@ -178,6 +178,37 @@ pre clear = o0 0
  ++e.frameNumber;
  CHECK(e.draw(info).draws.size()==1);
  CHECK(e.customResources.count(key)&&e.customResources.at(key).hash==42);
+
+ auto shared=std::make_shared<Engine>();
+ shared->load({{"common.ini",R"ini(
+namespace = Shared
+[CustomShaderLimited]
+max_executions_per_frame = 1
+draw = 3, 0
+)ini",true}},true);
+ shared->start();
+ Engine left,right;
+ for(auto* mod:{&left,&right}){
+  mod->linkPublic(shared);
+  mod->load({{"",R"ini(
+[TextureOverrideLibrary]
+hash = 11112222
+run = CustomShader\Shared\Limited
+[TextureOverrideLibraryReset]
+hash = 11113333
+reset_per_frame_limits = CustomShader\Shared\Limited
+)ini"}},true);
+  mod->start();
+ }
+ CHECK(left.draw(info).draws.size()==1);
+ CHECK(right.draw(info).draws.empty());
+ info.bindings["ib"]=Ref::game(0x11113333);
+ CHECK(!right.draw(info).unsupported);
+ info.bindings["ib"]=Ref::game(0x11112222);
+ CHECK(left.draw(info).draws.size()==1);
+ ++shared->frameNumber;
+ CHECK(right.draw(info).draws.size()==1);
+ CHECK(left.draw(info).draws.empty());
 }
 static void customShaderOutputs(){
  Engine e;
