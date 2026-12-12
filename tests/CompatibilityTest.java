@@ -499,6 +499,17 @@ public final class CompatibilityTest {
         boolean back=false;for(ModelManifest.Key k:read.keys)back|=k.section.equals("KeySel")&&k.back;ok(back,"the cycle key with back = is listed with back");
         ok(log.toString().contains("Present 程序跟随游戏")&&log.toString().contains("读取了 time"),"the conversion log says why and what the core does: "+log);
         Process check=new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start();ok(check.waitFor()==0,"the native driver picks every converted outfit of a driven model");
+        // Old metadata cannot distinguish a single guard from run=. Only the saved INI can.
+        String guarded=text.replace("$sel = 0,1","condition = $press == 1\n$sel = 0,1");
+        List<Object> oldKeys=ModelConverter.logicKeys(Arrays.asList(guarded));
+        Json.obj(oldKeys.get(0),"key").remove("guarded");
+        logic.put("keys",oldKeys);
+        GimiPatternsTest.put(out,"model.json",Json.write(manifest));
+        GimiPatternsTest.put(out,"logic/0.ini",guarded);
+        ok(!ModelManifest.read(out).keys.get(0).selectable()&&ModelManifest.readForControls(out).keys.get(0).selectable(),
+            "recover old guarded numeric choices without writing the package");
+        GimiPatternsTest.put(out,"logic/0.ini",guarded.replace("condition = $press == 1","run = CommandListA"));
+        ok(!ModelManifest.readForControls(out).keys.get(0).selectable(),"old command list stays step-only");
         // Switched-off scheme.
         File off=new File(src,"disabled");off.mkdirs();GimiPatternsTest.put(off,"Q.ini",text.replace("global $start = -100\n","global $start = -100\nglobal $only_q = 1\n"));
         GimiPatternsTest.put(off,"Q copy.ini",text);   // an exact copy of the enabled one: not a scheme
@@ -695,6 +706,10 @@ public final class CompatibilityTest {
             Json.of("file",1,"section","keyC","type","toggle","bind",Arrays.asList("8"),"presets",Arrays.asList(Json.of("values",empty,"special",false))))),"logic keys: "+keys);
         List<Object> back=ModelConverter.logicKeys(Arrays.asList("[KeySwap]\nkey = ]\nback = [\ntype = cycle\n$x = 0,1\n"));
         ok(back.size()==1&&Json.obj(back.get(0),"key").get("back").equals(true),"a cycle with back = is listed with back: "+back);
+        String guarded="[KeyPalette]\nkey = J\ntype = cycle\ncondition = $active == 1\n$a = 0,1,2\n$b = 3,4,5\n";
+        ok(Boolean.TRUE.equals(Json.obj(ModelConverter.logicKeys(Arrays.asList(guarded)).get(0),"key").get("guarded")),"single independent cycle guard");
+        for(String unsafe:Arrays.asList(guarded+"run = CommandListA\n",guarded.replace("$active","$a"),guarded.replace("== 1","== 1, $ready")))
+            ok(!Json.obj(ModelConverter.logicKeys(Arrays.asList(unsafe)).get(0),"key").containsKey("guarded"),"complex cycles must step");
         List<Object> special=ModelConverter.logicKeys(Arrays.asList("[KeyLook]\nkey = 1\ntype = cycle\n$a = 0,1,,2\n$b = 1,x,1\ncondition = ,,$on == 1\nrun = ,CommandListB\n[KeyExpr]\nkey = 2\n$a = $b + 1\n"));
         ok(special.equals(Arrays.asList(
             Json.of("file",0,"section","KeyLook","type","cycle","bind",Arrays.asList("1"),"presets",Arrays.asList(

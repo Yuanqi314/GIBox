@@ -36,7 +36,7 @@ public final class ModelManifest {
     /** A [Key] of the model's INI logic the App can press (model.json "logic.keys", 0.7.37): with the logic core on, a
      *  press goes to the core as a key event. */
     public static final class Key {
-        public int file; public String section = "", type = ""; public boolean back;
+        public int file; public String section = "", type = ""; public boolean back, guarded;
         /** Its key= values as the INI writes them (labels only: the App never reads the keyboard). */
         public final List<String> binds = new ArrayList<>();
         /** What each preset assigns (a cycle: one per position; the other types: one); empty for models before 0.7.73. */
@@ -45,7 +45,7 @@ public final class ModelManifest {
         public boolean selectable() {
             if (!type.equals("cycle") || presets.size() < 2 || presets.get(0).values.isEmpty()) return false;
             for (Preset p : presets)
-                if (p.special || !p.values.keySet().equals(presets.get(0).values.keySet())) return false;
+                if ((p.special && !(guarded && p == presets.get(0))) || !p.values.keySet().equals(presets.get(0).values.keySet())) return false;
             return true;
         }
     }
@@ -174,10 +174,45 @@ public final class ModelManifest {
         return r;
     }
 
+    // Older packages marked a single guard and an arbitrary run identically.
+    // Consult their saved INI once when opening the controls, never on status polls.
+    static ModelManifest readForControls(File dir) throws Exception {
+        ModelManifest result = read(dir);
+        if (result.textureMod || result.keys.isEmpty() || new File(dir, BUNDLE).exists()) return result;
+        java.util.Set<Integer> checked = new java.util.HashSet<>();
+        long remaining = 4L << 20;
+        for (Key key : result.keys) {
+            if (key.guarded || !key.type.equals("cycle") || key.presets.isEmpty() || !key.presets.get(0).special
+                    || !checked.add(key.file)) continue;
+            try {
+                File file = new File(dir, "logic/" + key.file + ".ini");
+                if (!file.isFile() || !file.getCanonicalFile().equals(new File(dir.getCanonicalFile(), "logic/" + key.file + ".ini"))) continue;
+                long size = file.length();
+                if (size > remaining) continue;
+                remaining -= size;
+                ModelManifest parsed = new ModelManifest();
+                readKeys(parsed, ModelConverter.logicKeys(java.util.Collections.singletonList(ModConfig.source(file))));
+                for (Key source : parsed.keys) {
+                    if (!source.guarded || !source.selectable()) continue;
+                    for (Key old : result.keys) {
+                        if (old.file != key.file || !old.section.equalsIgnoreCase(source.section)
+                                || old.presets.size() != source.presets.size()) continue;
+                        boolean same = true;
+                        for (int i = 0; i < old.presets.size(); i++)
+                            same &= old.presets.get(i).values.equals(source.presets.get(i).values);
+                        if (same) old.guarded = true;
+                    }
+                }
+            } catch (Exception ignored) { /* Keep step controls for unreadable or incomplete older INIs. */ }
+        }
+        return result;
+    }
+
     private static void readKeys(ModelManifest r, List<Object> keys) {
         for (Object x : keys) {
             Map<String, Object> e = Json.obj(x, "logic.keys"); Key k = new Key();
             Object file = e.get("file");
+            k.guarded = Json.bool(e.get("guarded"), "logic.keys.guarded", false);
             k.file = (int) Json.integer(file instanceof Integer ? ((Integer) file).doubleValue() : file, "logic.keys.file", 0, 63);
             k.section = Json.str(e.get("section"), "logic.keys.section", 256);
             k.type = Json.str(e.get("type"), "logic.keys.type", 16);

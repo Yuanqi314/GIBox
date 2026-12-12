@@ -58,7 +58,21 @@ internal fun KeyPanel(state: AppState, mod: Importer.Mod, manifest: ModelManifes
     fun keyState(index: Int, key: ModelManifest.Key) =
         states?.firstOrNull { it.file == key.file && it.section.equals(key.section, ignoreCase = true) }
             ?: states?.getOrNull(index)?.takeIf { it.file < 0 && it.section == key.section }
-    val rows = remember(keys) { keyRows(keys) }
+    // Polls change the highlighted preset only. The set and order of controls
+    // come from the package, including when a status file expires or is replaced.
+    val cycles = remember(keys) { keys.withIndex().filter { it.value.selectable() } }
+    if (cycles.isNotEmpty()) Group(title = "数字款式") {
+        cycles.forEachIndexed { row, (index, key) ->
+            if (row != 0) Divider()
+            NumberedChips(
+                keyName(key), key.presets.indices.toList(), keyState(index, key)?.current,
+                summary = keyLine(key, if (key.guarded) "受原 INI 条件控制" else "").ifEmpty { null },
+            ) { state.selectKey(mod, key, it) }
+        }
+    }
+    val rows = remember(keys, steps) {
+        keyRows(keys).filterNot { it is Single && it.key.selectable() && !steps }
+    }
     Group(title = "按键切换") {
         ActionRow(when {
             states == null -> "等待游戏读取 MOD 按键"
@@ -90,10 +104,7 @@ internal fun KeyPanel(state: AppState, mod: Importer.Mod, manifest: ModelManifes
                                 })
                         }
                         "cycle" -> {
-                            if (key.selectable()) NumberedChips(
-                                keyName(key), key.presets.indices.toList(), snapshot?.current,
-                                summary = keyLine(key, "").ifEmpty { null },
-                            ) { state.selectKey(mod, key, it) }
+                            if (key.selectable()) ActionRow(keyName(key), keyLine(key, "逐个切换"))
                             else ActionRow(keyName(key), keyLine(key, "只能逐个切" +
                                 if (snapshot != null && snapshot.current >= 0) "，当前 ${snapshot.current}" else ""))
                             if (steps || !key.selectable()) {

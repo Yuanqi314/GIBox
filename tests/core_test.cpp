@@ -317,6 +317,15 @@ int main(int argc,char**argv){
    assert(!back.input(k.keys[0],In::Select,3)&&!back.input(k.keys[1],In::Select,0)&&!back.input(k.keys[0],In::Back)&&!back.input(k.keys[0],In::HoldDown));
    assert(back.set("$armed",0));assert(back.press(k.keys[0]));back.tick(3,3/60.0);assert(back.frame()==0);
    assert(back.set("$armed",1));assert(back.press(k.keys[0]));assert(back.press(k.keys[0]));back.tick(4,4/60.0);assert(back.frame()==2&&back.keyStates()[0].current==2&&!back.keyStates()[1].active);}
+  {LogicSpec k;k.mainNs="Mods\\Guard\\main.ini";
+   k.files={{k.mainNs,"logic/0.ini","[Constants]\nglobal $enabled = 0\nglobal $a = 0\nglobal $b = 3\n"
+     "[KeyColors]\nkey = J\ntype = cycle\ncondition = $enabled == 1\n$a = 0,1,2\n$b = 3,4,5\n"}};
+   k.keys={{0,"KeyColors","cycle"}};
+   LogicDriver d(k);d.tick(0,0);using In=LogicDriver::KeyInput;
+   assert(d.input(k.keys[0],In::Select,2));d.tick(1,1/60.0);assert(d.keyStates()[0].current==0);
+   assert(d.set("$enabled",1)&&d.input(k.keys[0],In::Select,2));d.tick(2,2/60.0);assert(d.keyStates()[0].current==2);
+   assert(d.set("$enabled",0)&&d.input(k.keys[0],In::Select,0));d.tick(3,3/60.0);assert(d.keyStates()[0].current==2);
+  }
   {LogicSpec k;k.mainNs="Mods\\K\\main.ini";
    k.files={{"", "logic/0.ini","[Constants]\nglobal $other = 0\n[KeyLook]\nkey = O\ntype = cycle\n$other = 0,1\n"},
     {k.mainNs,"logic/1.ini","[Constants]\nglobal persist $look = 0\nglobal persist $trim = 2\nglobal $mode = 0\n"

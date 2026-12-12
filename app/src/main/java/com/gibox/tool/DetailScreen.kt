@@ -32,7 +32,7 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
     val source = mod?.source
     val details by produceState<ModDetails?>(null, mod, pkg) {
         value = withContext(Dispatchers.IO) {
-            val manifest = model?.let { runCatching { ModelManifest.read(it) }.getOrNull() }
+            val manifest = model?.let { runCatching { ModelManifest.readForControls(it) }.getOrNull() }
             val variants = manifest?.let(Variants::fromManifest)
             val schemes = state.schemes(source)
             ModDetails(
@@ -98,7 +98,7 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
         val variants = modelDetails?.variants
         if (variants != null && manifest?.driven != true) {
             val choices = state.variantChoices(variants, name)
-            val keyVariables = if (showKeyPanel && state.status.keys.containsKey(name)) {
+            val keyVariables = if (showKeyPanel) {
                 keys.filter { it.file == manifest?.mainKeyFile }.flatMap { key -> key.presets.flatMap { it.values.keys } }.toSet()
             } else emptySet()
             val names = variants.values.keys.filterNot { variants.hidden(it) || it in keyVariables }

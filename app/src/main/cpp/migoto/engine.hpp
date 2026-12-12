@@ -502,7 +502,7 @@ struct KeySection {
  std::vector<std::string> keys,backs;
  std::vector<Preset> presets;
  Physical forward,back;
- int current=-1;bool wrap=true,smart=true;int delay=0,releaseDelay=0;
+ int current=-1;bool wrap=true,smart=true,singleGuard=false;int delay=0,releaseDelay=0;
  std::string section()const{return ns.empty()?name:name.substr(0,3)+name.substr(ns.size()+5);}
 };
 
@@ -844,7 +844,7 @@ public:
     };
     if(first.vars.empty()&&first.params.empty())return false;
     if(std::any_of(key.presets.begin(),key.presets.end(),[&](const auto& preset){
-        return preset.conditional||preset.run||!sameTargets(first.vars,preset.vars)||!sameTargets(first.params,preset.params);
+        return (preset.conditional&&!key.singleGuard)||preset.run||!sameTargets(first.vars,preset.vars)||!sameTargets(first.params,preset.params);
        }))return false;
     keySelect(key.name,index);break;}
    case KeyInput::HoldDown:if(key.type!="hold")return false;keyDown(key.name);break;
@@ -2573,6 +2573,7 @@ inline void Engine::parseKey(const Section& s){
   auto split=[](const std::string& t){std::vector<std::string> out;if(t.empty())return out;size_t start=0;for(;;){size_t c=t.find(',',start);out.push_back(trim(t.substr(start,c==std::string::npos?std::string::npos:c-start)," "));if(c==std::string::npos)break;start=c+1;}return out;};
   std::vector<std::pair<std::string,std::vector<std::string>>> columns;for(auto& v:vars)columns.push_back({v.first,split(v.second)});
   auto tr=split(get("transition")),rtr=split(get("release_transition")),tt=split(get("transition_type")),rtt=split(get("release_transition_type")),cond=split(get("condition")),run=split(get("run"));
+  k.singleGuard=cond.size()==1&&!cond.front().empty()&&run.empty();
   size_t n=0;for(auto& c:columns)n=std::max(n,c.second.size());for(auto* c:{&tr,&rtr,&tt,&rtt,&cond,&run})n=std::max(n,c->size());
   auto at=[](const std::vector<std::string>& c,size_t i){return i<c.size()?c[i]:std::string();};
   for(size_t i=0;i<n;i++){Preset p;
@@ -2808,7 +2809,15 @@ inline void Engine::advanceFrame(){
   if(k.type=="cycle"){
    auto matchesCurrent=[&](Preset& p){for(auto& v:p.vars)if(v.second!=currentOrTarget(v.first))return false;for(auto& v:p.params)if(v.second!=currentOrTarget(v.first))return false;return true;};
    if(in.kind==Input::Up)continue;
-   if(in.kind==Input::Select){if(in.index<0||size_t(in.index)>=k.presets.size())continue;k.current=in.index;
+   if(in.kind==Input::Select){if(in.index<0||size_t(in.index)>=k.presets.size())continue;
+    // The first preset checks its own guard in activate(). A direct jump
+    // to any later entry must not bypass the single key-wide guard.
+    if(k.singleGuard&&in.index!=0){
+     auto& guard=k.presets.front();
+     RunState s(*this);s.bindings=&contextBindings;
+     if(!guard.conditional||guard.condition(s)==0){note(Event::Key,k.name,"condition not met");continue;}
+    }
+    k.current=in.index;
     note(Event::Key,k.name,"select -> "+std::to_string(k.current));activate(k.name,k.presets[size_t(k.current)],false);continue;}
    if(k.smart&&!(k.current>=0&&size_t(k.current)<k.presets.size()&&matchesCurrent(k.presets[size_t(k.current)])))
     for(size_t i=0;i<k.presets.size();i++)if(int(i)!=k.current&&matchesCurrent(k.presets[i])){k.current=int(i);break;}
