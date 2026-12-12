@@ -468,12 +468,37 @@ struct SkinSource {
 };
 struct SkinVertices {
  uint32_t first=0,end=0;
+ // At most two windows. Closing smaller holes may do extra work but cannot
+ // exclude an input that a later draw or another material actually uses.
+ uint32_t gapBegin=0,gapEnd=0;
  uint32_t count()const{return end-first;}
- bool covers(SkinVertices needed)const{return !needed.count()||(first<=needed.first&&needed.end<=end);}
+ uint32_t processed()const{return count()-(gapEnd-gapBegin);}
+ bool covers(SkinVertices needed)const{
+  if(!needed.count())return true;
+  if(first>needed.first||end<needed.end)return false;
+  return gapBegin==gapEnd||needed.end<=gapBegin||needed.first>=gapEnd||
+         (needed.gapBegin<=gapBegin&&needed.gapEnd>=gapEnd);
+ }
  void include(SkinVertices other){
   if(!other.count())return;
   if(!count()){*this=other;return;}
-  first=std::min(first,other.first);end=std::max(end,other.end);
+  if(covers(other))return;
+  if(other.covers(*this)){*this=other;return;}
+  std::array<std::pair<uint32_t,uint32_t>,4> spans{};
+  size_t n=0;
+  for(const auto range:{*this,other}){
+   if(range.gapEnd>range.gapBegin){
+    spans[n++]={range.first,range.gapBegin};spans[n++]={range.gapEnd,range.end};
+   }else spans[n++]={range.first,range.end};
+  }
+  std::sort(spans.begin(),spans.begin()+n);
+  first=spans[0].first;end=spans[0].second;gapBegin=gapEnd=0;
+  for(size_t i=1;i<n;++i){
+   if(spans[i].first>end&&spans[i].first-end>gapEnd-gapBegin){
+    gapBegin=end;gapEnd=spans[i].first;
+   }
+   end=std::max(end,spans[i].second);
+  }
  }
 };
 struct SkinProduction {
@@ -5328,7 +5353,8 @@ VkDescriptorSet skinSetFor(VkDevice device,SkinDevice& s,VkBuffer original,const
  if(!skinLayouts(device,s))return {};
  auto set=writeSkinSet(device,s,s.input,palette,output);if(set)s.remaps.emplace(key,set);return set;
 }
-void issueSkin(VkCommandBuffer cmd,TintCmd& cstate,VkDescriptorSet set,VkDescriptorSet uniform,const SkinBuffer& out,uint32_t vertices){
+struct SkinTail {VkDescriptorSet set{},count{};uint32_t vertices=0;};
+void issueSkin(VkCommandBuffer cmd,TintCmd& cstate,VkDescriptorSet set,VkDescriptorSet uniform,const SkinBuffer& out,uint32_t vertices,SkinTail tail={}){
  if(T().hotReload){cstate.pinBuffer(out.buffer);cstate.pin(set);}
  auto barrier=upCmdPipelineBarrier.load();VkBufferMemoryBarrier memory{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,nullptr,VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,
   VK_ACCESS_SHADER_WRITE_BIT,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,out.buffer,0,out.size};
@@ -5336,11 +5362,17 @@ void issueSkin(VkCommandBuffer cmd,TintCmd& cstate,VkDescriptorSet set,VkDescrip
  auto bind=tintCmdBindDescriptorSets.load();const VkDescriptorSet own[]={set,uniform};
  bind(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,cstate.computeLayout,0,2,own,0,nullptr);
  upCmdDispatch.load()(cmd,(vertices+63)/64,1,1);
+ if(tail.vertices){
+  cstate.pin(tail.set);cstate.pin(tail.count);
+  const VkDescriptorSet second[]={tail.set,tail.count};
+  bind(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,cstate.computeLayout,0,2,second,0,nullptr);
+  upCmdDispatch.load()(cmd,(tail.vertices+63)/64,1,1);
+ }
  bind(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,cstate.computeLayout,0,2,cstate.computeSets.data(),0,nullptr);
  memory.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;memory.dstAccessMask=VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
  barrier(cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,0,0,nullptr,1,&memory,0,nullptr);
- T().skinDispatches.fetch_add(1,std::memory_order_relaxed);
- T().skinModVertices.fetch_add(vertices,std::memory_order_relaxed);
+ T().skinDispatches.fetch_add(tail.vertices?2:1,std::memory_order_relaxed);
+ T().skinModVertices.fetch_add(vertices+tail.vertices,std::memory_order_relaxed);
 }
 bool skinFits(const SharedSkin& skin,const SkinSource& source,unsigned profile){
  if(skin.mesh->pcMatrixView&&skin.mesh->pcMatrixView!=source.bones){
@@ -6455,6 +6487,7 @@ struct PreparedSkinJob {
  VkDescriptorSet set{},count{};
  bool reuseNative=false;
  SkinVertices coverage{};
+ SkinTail tail{};
 };
 SkinVertices packedRowVertices(const ms::VulkanSkinPayload& mesh,ms::Submesh row){
  if(!row.count)return {};
@@ -6512,6 +6545,16 @@ SkinVertices skinStorageWindow(SkinVertices wanted,uint32_t total,VkDeviceSize a
   const auto step=std::max<VkDeviceSize>(1,alignment/8);
   wanted.first=uint32_t(wanted.first/step*step);
  }else{wanted.first=0;}
+ if(wanted.gapEnd>wanted.gapBegin&&alignment&&!(alignment&(alignment-1))){
+  const auto step=std::max<VkDeviceSize>(1,alignment/8);
+  const auto right=uint32_t(wanted.gapEnd/step*step);
+  // Only pay for a second dispatch when a large majority of work disappears.
+  if(right>wanted.gapBegin&&right-wanted.gapBegin>=std::max(4096u,wanted.count()/2)){
+   wanted.gapEnd=right;
+   return wanted;
+  }
+ }
+ wanted.gapBegin=wanted.gapEnd=0;
  return (wanted.count()+63)/64<(total+63)/64?wanted:full;
 }
 VkDescriptorSet skinCountFor(VkDevice device,TintDevice& dev,uint32_t vertices){
@@ -6577,7 +6620,16 @@ std::optional<PreparedSkinJob> prepareSharedSkin(VkDevice device,TintDevice& d,
  };
  if(T().hotReload){
   const auto choice=std::atomic_load(&T().skinChoices);
-  const auto vertices=skinStorageWindow(skinVertexDemand(p,skin,profile,choice),mesh.vertices,s.storageAlignment);
+  auto vertices=skinStorageWindow(skinVertexDemand(p,skin,profile,choice),mesh.vertices,s.storageAlignment);
+  if(vertices.gapEnd>vertices.gapBegin){
+   const SkinVertices left{vertices.first,vertices.gapBegin},right{vertices.gapEnd,vertices.end};
+   const auto a=skinCountFor(device,d,left.count()),b=skinCountFor(device,d,right.count());
+   if(a&&b&&s.allocated+2<=maxSkinSets){
+    const auto first=bind(left),second=bind(right);
+    if(first&&second)return PreparedSkinJob{profile,output,first,a,false,vertices,{second,b,right.count()}};
+   }
+   vertices.gapBegin=vertices.gapEnd=0;
+  }
   if(vertices.count()<mesh.vertices){
    if(const auto uniform=skinCountFor(device,d,vertices.count())){
     if(const auto set=bind(vertices)){return PreparedSkinJob{profile,output,set,uniform,false,vertices};}
@@ -6610,11 +6662,12 @@ void recordSharedSkin(VkCommandBuffer cmd,TintCmd& state,TintDevice& d,const Pre
   }
   T().nativeSkinReused.fetch_add(1,std::memory_order_relaxed);return;
  }
- if(job.coverage.count()<packed){
+ const auto processed=job.coverage.processed();
+ if(processed<packed){
   T().skinTrimmedDispatches.fetch_add(1,std::memory_order_relaxed);
-  T().skinSavedVertices.fetch_add(packed-job.coverage.count(),std::memory_order_relaxed);
+  T().skinSavedVertices.fetch_add(packed-processed,std::memory_order_relaxed);
  }
- issueSkin(cmd,state,job.set,job.count,output.buffer,job.coverage.count());
+ issueSkin(cmd,state,job.set,job.count,output.buffer,processed-job.tail.vertices,job.tail);
 }
 Profiles identifySkinInputs(uintptr_t command,const SkinSource& source,const Profiles& active,
                             const std::shared_ptr<const ms::vkcap::SkinFrameSelection>& frames){

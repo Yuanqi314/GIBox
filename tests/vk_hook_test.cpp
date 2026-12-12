@@ -3963,6 +3963,17 @@ static void selectedSkinVerticesTrial(){
  const auto live=skinVertexDemand(gpu,skin,0,leftChoice);
  assert(live.first==rightRange.first&&live.end==rightRange.end);
  assert(skinStorageWindow(live,512,0).end==512);
+ SkinVertices disjoint{0,64};
+ disjoint.include({8300,8397});
+ auto split=skinStorageWindow(disjoint,8397,256);
+ assert(split.gapBegin==64&&split.gapEnd==8288&&split.processed()==173);
+ assert(split.covers(disjoint)&&split.covers({8300,8397})&&!split.covers({64,65}));
+ assert(!split.covers({0,8397})&&skinStorageWindow(disjoint,8397,0).processed()==8397);
+ disjoint.include({200,270});
+ assert(disjoint.covers({0,64})&&disjoint.covers({200,270})&&disjoint.covers({8300,8397}));
+ assert(!split.covers(disjoint));
+ disjoint.include({50,8390});
+ assert(disjoint.processed()==8397);
  capture.skinMods=names;
  std::cout<<"Vulkan skin coverage: PASS (leading and trailing trim, unrelated MOD, material-only choice, bounded live INI)\n";
 }
