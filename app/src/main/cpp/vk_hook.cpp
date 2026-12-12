@@ -2920,7 +2920,7 @@ void publishTemporaryImage(VkDevice device,TintDevice& dev,const TemporaryImageK
                            const std::shared_ptr<const void>& lease,bool group){
  const auto& spec=std::get<2>(key);
  const auto ci=spec.create();
- const VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,image.image,VK_IMAGE_VIEW_TYPE_2D,
+ const VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,image.image,spec.type,
                                  spec.format,{},spec.range};
  dev.targets.image(image.image,ci);
  dev.targets.view(image.view,view);
@@ -3035,7 +3035,7 @@ TemporaryResult prepareTemporaryImages(VkDevice device,VkQueue queue,uint32_t fa
   const auto& req=job.requirement;
   if(!uploadMemory(device,dev.upload,req,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,image.memory)||
      upBindImageMemory.load()(device,image.image,image.memory,0)!=VK_SUCCESS)return TemporaryResult::Unavailable;
-  const VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,image.image,VK_IMAGE_VIEW_TYPE_2D,
+  const VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,nullptr,0,image.image,spec.type,
                                    spec.format,{},spec.range};
   if(tintCreateImageView.load()(device,&view,nullptr,&image.view)!=VK_SUCCESS){
    image.view={};return TemporaryResult::Unavailable;
@@ -5768,9 +5768,10 @@ const char* checkAttachmentCopy(TintDevice& device,const TintCmd& command,const 
  if(range.aspectMask!=attachments::imageAspects(image->format))return "copy 需要完整的图像平面";
  const auto extent=attachments::mipExtent(image->size,range.baseMipLevel);
  const auto& area=command.targets.area;
- if(range.levelCount!=1||range.layerCount!=1||
+ if(!range.levelCount||range.levelCount>32||!range.layerCount||
+    (!source.attachmentLease&&(range.levelCount!=1||range.layerCount!=1))||
     (!source.attachmentLease&&(area.offset.x||area.offset.y||area.extent.width!=extent.width||area.extent.height!=extent.height))){
-  return "copy 需要完整覆盖附件的单层、单 mip 视图";
+  return "copy 需要受管子资源范围或完整覆盖的活动附件";
  }
  return requestResumePass(device,command);
 }
@@ -7685,18 +7686,25 @@ struct RecordedAttachmentCopy {
   }};
   const auto barrier=upCmdPipelineBarrier.load();
   barrier(command,all,transfer,0,0,nullptr,0,nullptr,uint32_t(before.size()),before.data());
-  std::array<VkImageCopy,3> regions{};
-  uint32_t count=0;
-  for(const auto aspect:{VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_ASPECT_STENCIL_BIT}){
-   if(!(range.aspectMask&aspect))continue;
-   const VkImageSubresourceLayers plane{VkImageAspectFlags(aspect),range.baseMipLevel,range.baseArrayLayer,1};
-   regions[count++]={plane,{},plane,{},extent};
-  }
+  // Preserve subresource indices. Depth and stencil use separate copy
+  // regions but share one layout transition for the complete view.
   if(resolve){
-   const auto& first=regions.front();
-   const VkImageResolve region{first.srcSubresource,{},first.dstSubresource,{},extent};
+   const VkImageSubresourceLayers plane{VK_IMAGE_ASPECT_COLOR_BIT,range.baseMipLevel,range.baseArrayLayer,range.layerCount};
+   const VkImageResolve region{plane,{},plane,{},extent};
    gpuCmdResolveImage.load()(command,source,read,destination,write,1,&region);
-  }else gpuCmdCopyImage.load()(command,source,read,destination,write,count,regions.data());
+  }else{
+   std::array<VkImageCopy,64> regions;
+   unsigned count=0;
+   for(uint32_t mip=0;mip<range.levelCount;++mip){
+    const auto size=attachments::mipExtent({extent.width,extent.height},mip);
+    for(const auto aspect:{VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_ASPECT_STENCIL_BIT}){
+     if(!(range.aspectMask&aspect))continue;
+     const VkImageSubresourceLayers plane{VkImageAspectFlags(aspect),range.baseMipLevel+mip,range.baseArrayLayer,range.layerCount};
+     regions[count++]={plane,{},plane,{},{size.width,size.height,1}};
+    }
+   }
+   gpuCmdCopyImage.load()(command,source,read,destination,write,count,regions.data());
+  }
   auto after=before;
   after[0].srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;after[0].dstAccessMask=allAccess;
   after[0].oldLayout=read;after[0].newLayout=sourceLayout;
@@ -8463,7 +8471,7 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
     if(const char* error=prepareTransfer())return error;
     phase.push_back({draw,op.order,RecordedTemporaryClear{target.image,target.range,aspects,clear,scope(),op.imageLease}});
     if(image->format==VK_FORMAT_R8G8B8A8_UNORM&&(image->usage&VK_IMAGE_USAGE_STORAGE_BIT)&&
-       target.range.levelCount==1&&target.range.layerCount==1){
+       target.type==VK_IMAGE_VIEW_TYPE_2D&&target.range.levelCount==1&&target.range.layerCount==1){
      std::get<RecordedTemporaryClear>(phase.back().action).storage={{},view,
       attachments::mipExtent(image->size,target.range.baseMipLevel),clear.color};
     }
@@ -8518,7 +8526,10 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
   };
   const auto extent=attachments::mipExtent(source->size,read.range.baseMipLevel);
   const auto destinationExtent=attachments::mipExtent(destination->size,target.range.baseMipLevel);
+  if(!read.range.levelCount||read.range.levelCount>32||read.range.aspectMask!=attachments::imageAspects(source->format)||
+     read.type!=target.type)return "图像复制子资源类型或平面不一致";
   if(op.resolve){
+   if(read.range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT)return "深度或模板 resolve 需要已确认的子通道 resolve 模式";
    if(!gpuCmdResolveImage.load()||source->format!=destination->format||source->samples==VK_SAMPLE_COUNT_1_BIT||
       destination->samples!=VK_SAMPLE_COUNT_1_BIT||read.range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT)
     return "resolve_msaa 源和目标必须为同格式的多采样和单采样颜色图像";
@@ -8533,7 +8544,7 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
                                                         op.source.attachmentLease,op.resolve}});
   if(op.source.attachmentLease&&!op.resolve&&source->format==VK_FORMAT_R8G8B8A8_UNORM&&source->format==destination->format&&
      source->samples==VK_SAMPLE_COUNT_1_BIT&&(source->usage&destination->usage&VK_IMAGE_USAGE_STORAGE_BIT)&&
-     read.range.levelCount==1&&read.range.layerCount==1){
+     read.type==VK_IMAGE_VIEW_TYPE_2D&&read.range.levelCount==1&&read.range.layerCount==1){
    std::get<RecordedAttachmentCopy>(phase.back().action).storage={readView,view,extent,{}};
   }
   return {};
@@ -9023,8 +9034,10 @@ const char* sampleTemporaryAttachment(const TintDevice& device,TintCmd& command,
  }
  const auto& sampled=device.targets.views.at(handle);
  VkImageView selected=handle;
- if(shader.dimension!=SpvDim2D||shader.depth||shader.multisampled||shader.arrayed){
-  return "临时附件需要普通二维采样接口";
+ const bool cube=sampled.type==VK_IMAGE_VIEW_TYPE_CUBE;
+ if(shader.dimension!=(cube?SpvDimCube:SpvDim2D)||shader.depth||shader.multisampled||
+    shader.arrayed!=(sampled.type==VK_IMAGE_VIEW_TYPE_2D_ARRAY)){
+  return "临时附件与 Shader 的维度或数组类型不一致";
  }
  if(sampled.range.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT){
   if(shader.sampledScalar!=VK_FORMAT_R32_SFLOAT)return "临时深度附件需要浮点采样接口";
@@ -9061,6 +9074,7 @@ std::optional<VkImageView> nativeTemporaryView(const TintDevice& device,TintCmd&
     image->samples!=VK_SAMPLE_COUNT_1_BIT||!(image->usage&VK_IMAGE_USAGE_SAMPLED_BIT))return {};
  const auto& view=catalog.views.at(handle);
  const auto& old=originalView->second;
+ if(view.type!=old.type||view.range.levelCount!=old.range.levelCount||view.range.layerCount!=old.range.layerCount)return {};
  const auto area=attachments::mipExtent(image->size,view.range.baseMipLevel);
  const auto oldArea=attachments::mipExtent(originalImage->size,old.range.baseMipLevel);
  if(area.width!=oldArea.width||area.height!=oldArea.height)return {};

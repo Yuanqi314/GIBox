@@ -21,13 +21,14 @@ struct Image {
  VkSampleCountFlagBits samples;
  uint32_t mips,layers;
  uint64_t generation;
- bool exclusive=false;
+ bool exclusive=false,cube=false;
 };
 struct View {
  VkImage image;
  VkFormat format;
  VkImageSubresourceRange range;
  uint64_t generation,imageGeneration;
+ VkImageViewType type=VK_IMAGE_VIEW_TYPE_2D;
 };
 struct ImageSpec {
  VkFormat format;
@@ -36,13 +37,15 @@ struct ImageSpec {
  VkImageUsageFlags usage;
  uint32_t mips,layers;
  VkImageSubresourceRange range;
+ VkImageViewType type=VK_IMAGE_VIEW_TYPE_2D;
  auto key()const{
   return std::tie(format,size.width,size.height,samples,usage,mips,layers,range.aspectMask,
-                  range.baseMipLevel,range.levelCount,range.baseArrayLayer,range.layerCount);
+                  range.baseMipLevel,range.levelCount,range.baseArrayLayer,range.layerCount,type);
  }
  bool operator<(const ImageSpec& other)const{return key()<other.key();}
  VkImageCreateInfo create()const{
-  return {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,nullptr,0,VK_IMAGE_TYPE_2D,format,{size.width,size.height,1},mips,layers,
+  const VkImageCreateFlags flags=type==VK_IMAGE_VIEW_TYPE_CUBE?VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT:0;
+  return {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,nullptr,flags,VK_IMAGE_TYPE_2D,format,{size.width,size.height,1},mips,layers,
           samples,VK_IMAGE_TILING_OPTIMAL,usage,VK_SHARING_MODE_EXCLUSIVE,0,nullptr,VK_IMAGE_LAYOUT_UNDEFINED};
  }
 };
@@ -169,10 +172,11 @@ struct Catalog {
 
  void image(VkImage handle,const VkImageCreateInfo& info){
   images.erase(handle);
-  if(info.imageType!=VK_IMAGE_TYPE_2D||info.flags||info.pNext||
+  if(info.imageType!=VK_IMAGE_TYPE_2D||(info.flags&~VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)||info.pNext||
      !(info.usage&(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))return;
   images.insert_or_assign(handle,Image{info.format,{info.extent.width,info.extent.height},info.usage,info.samples,
-                                       info.mipLevels,info.arrayLayers,++generation,info.sharingMode==VK_SHARING_MODE_EXCLUSIVE});
+                                       info.mipLevels,info.arrayLayers,++generation,info.sharingMode==VK_SHARING_MODE_EXCLUSIVE,
+                                       bool(info.flags&VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)});
  }
  void swapchain(VkSwapchainKHR handle,const VkSwapchainCreateInfoKHR& info){
   if(info.flags||info.pNext||info.imageArrayLayers!=1||!(info.imageUsage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))return;
@@ -198,13 +202,18 @@ struct Catalog {
  void view(VkImageView handle,const VkImageViewCreateInfo& info){
   views.erase(handle);
   const auto image=images.find(info.image);
-  if(image==images.end()||info.viewType!=VK_IMAGE_VIEW_TYPE_2D||info.flags||info.pNext||info.format!=image->second.format)return;
+  if(image==images.end()||info.flags||info.pNext||info.format!=image->second.format)return;
+  if(info.viewType!=VK_IMAGE_VIEW_TYPE_2D&&info.viewType!=VK_IMAGE_VIEW_TYPE_2D_ARRAY&&
+     !(info.viewType==VK_IMAGE_VIEW_TYPE_CUBE&&image->second.cube))return;
   auto range=info.subresourceRange;
   if(range.baseMipLevel>=image->second.mips||range.baseArrayLayer>=image->second.layers)return;
   if(range.levelCount==VK_REMAINING_MIP_LEVELS){range.levelCount=image->second.mips-range.baseMipLevel;}
   if(range.layerCount==VK_REMAINING_ARRAY_LAYERS){range.layerCount=image->second.layers-range.baseArrayLayer;}
-  if(range.levelCount!=1||range.layerCount!=1)return;
-  views.insert_or_assign(handle,View{info.image,info.format,range,++generation,image->second.generation});
+  if(!range.levelCount||!range.layerCount||range.levelCount>image->second.mips-range.baseMipLevel||
+     range.layerCount>image->second.layers-range.baseArrayLayer||
+     (info.viewType==VK_IMAGE_VIEW_TYPE_2D&&range.layerCount!=1)||
+     (info.viewType==VK_IMAGE_VIEW_TYPE_CUBE&&range.layerCount!=6))return;
+  views.insert_or_assign(handle,View{info.image,info.format,range,++generation,image->second.generation,info.viewType});
  }
  void framebuffer(VkFramebuffer handle,const VkFramebufferCreateInfo& info){
   framebuffers.erase(handle);
@@ -287,7 +296,7 @@ struct Catalog {
   const auto attach=image->usage&(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
   if(!attach||!view.range.aspectMask)return {};
   const auto usage=attach|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
-  return ImageSpec{image->format,image->size,image->samples,usage,image->mips,image->layers,view.range};
+  return ImageSpec{image->format,image->size,image->samples,usage,image->mips,image->layers,view.range,view.type};
  }
  std::optional<Target> target(const Recording& recording,std::optional<unsigned> color,bool* empty=nullptr,
                               const Framebuffer* replacement=nullptr)const{
@@ -305,7 +314,8 @@ struct Catalog {
   if(ref.attachment>=attachments.size()||ref.attachment>=pass->second.attachments.size())return {};
   const auto [handle,generation]=attachments[ref.attachment];
   const auto view=views.find(handle);
-  if(view==views.end()||view->second.generation!=generation)return {};
+  if(view==views.end()||view->second.generation!=generation||view->second.range.levelCount!=1||
+     view->second.range.layerCount!=1||view->second.type==VK_IMAGE_VIEW_TYPE_CUBE)return {};
   const auto image=images.find(view->second.image);
   if(image==images.end()||image->second.generation!=view->second.imageGeneration)return {};
   const auto& source=image->second;

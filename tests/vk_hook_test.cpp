@@ -1041,6 +1041,23 @@ static void temporaryAttachmentFormatTrial(){
  copy.sourceLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;copy.resolve=true;
  copy.record(fake<VkCommandBuffer>(9815));
  assert(barriers==2&&calls==1);
+ barriers=0;
+ const auto copier=gpuCmdCopyImage.exchange(+[](VkCommandBuffer,VkImage,VkImageLayout,VkImage,VkImageLayout,
+                                              uint32_t n,const VkImageCopy* rows){
+  assert(n==6&&barriers==1);
+  for(unsigned i=0;i<n;++i){
+   const auto& r=rows[i];
+   assert(r.srcSubresource.mipLevel==1+i/2&&r.dstSubresource.mipLevel==1+i/2);
+   assert(r.srcSubresource.baseArrayLayer==2&&r.dstSubresource.layerCount==3);
+   assert(r.extent.width==(16u>>(i/2))&&r.extent.height==(8u>>(i/2)));
+   assert(r.srcSubresource.aspectMask==(i%2?VK_IMAGE_ASPECT_STENCIL_BIT:VK_IMAGE_ASPECT_DEPTH_BIT));
+  }
+  ++calls;
+ });
+ copy.resolve=false;copy.range={VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT,1,3,2,3};
+ copy.record(fake<VkCommandBuffer>(9815));
+ assert(calls==2&&barriers==2);
+ gpuCmdCopyImage=copier;
  upCmdPipelineBarrier=barrier;gpuCmdResolveImage=resolve;
 }
 static void temporaryGroupBudgetTrial(){
