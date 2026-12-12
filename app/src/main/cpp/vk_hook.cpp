@@ -1413,7 +1413,9 @@ struct SkinAllocations {
  std::vector<SharedGpuSkin> profiles;
  std::map<std::pair<VkBuffer,uint64_t>,SkinOutput> sharedOutput;
  std::map<std::tuple<VkBuffer,VkBuffer,uint64_t,VkDeviceSize,VkDeviceSize,uint64_t,uint32_t,uint32_t>,VkDescriptorSet> sharedRemaps;
- std::map<uint32_t,std::pair<SkinBuffer,VkDescriptorSet>> vertexCounts;
+ struct CountBinding {SkinBuffer buffer;VkDescriptorSet set;uint64_t used;};
+ std::map<uint32_t,CountBinding> vertexCounts;
+ bool countPressure=false;
  VkDescriptorPool pool{};VkDescriptorSetLayout storage{},uniform{};VkDescriptorSet count{};size_t allocated=0;
 };
 struct SkinDevice : SkinAllocations {
@@ -2104,7 +2106,7 @@ void releaseSkin(VkDevice d,SkinAllocations& s){
  for(auto& kv:s.output)releaseSkinBuffer(d,kv.second.buffer);
  for(auto& p:s.profiles){for(auto& b:p.input)releaseSkinBuffer(d,b);for(auto& entry:p.attributeBuffers)releaseSkinBuffer(d,entry.second);}
  for(auto& kv:s.sharedOutput)releaseSkinBuffer(d,kv.second.buffer);
- for(auto& entry:s.vertexCounts)releaseSkinBuffer(d,entry.second.first);
+ for(auto& entry:s.vertexCounts)releaseSkinBuffer(d,entry.second.buffer);
  for(auto& b:s.retired)releaseSkinBuffer(d,b);
  s.pool={};s.storage={};s.uniform={};s.ready=false;
 }
@@ -2113,7 +2115,7 @@ uint64_t skinBytes(const SkinAllocations& allocated){
  for(const auto& b:allocated.input){bytes+=b.allocation;}
  for(const auto& output:allocated.output){bytes+=output.second.buffer.allocation;}
  for(const auto& output:allocated.sharedOutput){bytes+=output.second.buffer.allocation;}
- for(const auto& entry:allocated.vertexCounts){bytes+=entry.second.first.allocation;}
+ for(const auto& entry:allocated.vertexCounts){bytes+=entry.second.buffer.allocation;}
  for(const auto& b:allocated.retired){bytes+=b.allocation;}
  for(const auto& profile:allocated.profiles){
   for(const auto& b:profile.input){bytes+=b.allocation;}
@@ -3333,6 +3335,23 @@ void collectGpuResources(VkDevice device,TintDevice& dev,const CommandPins& pins
     skin.retiredSets.push_back(it->second);skin.sharedRemaps.erase(it);break;
    }
   }
+ }
+ // A split skin may require two distinct counts. Make room off the
+ // dispatch path, only after a miss and never at the expense of a recorded CB.
+ if(skin.countPressure||dev.upload.meshDemand){
+  auto& counts=skin.vertexCounts;
+  for(unsigned n=0;n<2&&!counts.empty();++n){
+   auto oldest=counts.end();
+   for(auto it=counts.begin();it!=counts.end();++it){
+    const auto& row=it->second;
+    if(dev.upload.clock-row.used<8||pins.sets.count(row.set)||pins.buffers.count(row.buffer.buffer))continue;
+    if(oldest==counts.end()||row.used<oldest->second.used)oldest=it;
+   }
+   if(oldest==counts.end()||tintFreeDescriptorSets.load()(device,skin.pool,1,&oldest->second.set)!=VK_SUCCESS)break;
+   releaseSkinBuffer(device,oldest->second.buffer);
+   counts.erase(oldest);
+  }
+  skin.countPressure=false;
  }
  for(auto it=skin.retiredSets.begin();it!=skin.retiredSets.end();){
   if(pins.sets.count(*it)){++it;continue;}
@@ -6657,8 +6676,12 @@ SkinVertices skinStorageWindow(SkinVertices wanted,uint32_t total,VkDeviceSize a
 }
 VkDescriptorSet skinCountFor(VkDevice device,TintDevice& dev,uint32_t vertices){
  auto& counts=dev.skin.vertexCounts;
- if(const auto found=counts.find(vertices);found!=counts.end())return found->second.second;
- if(counts.size()>=maxSkinCountVariants||!geometryRoom(dev,65536))return {};
+ if(const auto found=counts.find(vertices);found!=counts.end()){
+  found->second.used=dev.upload.clock;
+  return found->second.set;
+ }
+ if(counts.size()>=maxSkinCountVariants){dev.skin.countPressure=true;return {};}
+ if(!geometryRoom(dev,65536,false)){dev.skin.countPressure=true;return {};}
  SkinBuffer count;
  if(!makeSkinBuffer(device,dev.upload,count,sizeof(vertices),VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,&vertices))return {};
  const VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,nullptr,dev.skin.pool,1,&dev.skin.uniform};
@@ -6669,7 +6692,7 @@ VkDescriptorSet skinCountFor(VkDevice device,TintDevice& dev,uint32_t vertices){
  const VkDescriptorBufferInfo data{count.buffer,0,sizeof(vertices)};
  const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,nullptr,set,0,0,1,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,nullptr,&data,nullptr};
  tintUpdateDescriptorSets.load()(device,1,&write,0,nullptr);
- counts.emplace(vertices,std::make_pair(count,set));
+ counts.emplace(vertices,SkinAllocations::CountBinding{count,set,dev.upload.clock});
  return set;
 }
 SkinOutput* ensureSharedSkinOutput(VkDevice device,TintDevice& dev,const SkinOutputKey& key,VkDeviceSize size){

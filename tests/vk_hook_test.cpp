@@ -3908,6 +3908,18 @@ static void gpuLifetimeTrial(){
  assert(dev.textLayouts.empty()&&dev.iniBuffers.size()==1&&destroyedBuffers==1);
  collectGpuResources(device,dev,{});
  assert(dev.iniBuffers.empty()&&destroyedBuffers==2);
+ auto& counts=dev.skin.vertexCounts;
+ for(unsigned i=1;i<=maxSkinCountVariants;++i){
+  counts.emplace(i,SkinAllocations::CountBinding{{fake<VkBuffer>(8100+i),{},4,256},fake<VkDescriptorSet>(8200+i),i});
+ }
+ assert(skinCountFor(device,dev,2)==fake<VkDescriptorSet>(8202));
+ assert(!skinCountFor(device,dev,128)&&dev.skin.countPressure);
+ CommandPins countPins;countPins.catalogs.insert(dev.skinVersion);countPins.sets.insert(fake<VkDescriptorSet>(8201));
+ collectGpuResources(device,dev,countPins);
+ assert(counts.size()==maxSkinCountVariants-2&&counts.count(1)&&counts.count(2)&&!counts.count(3)&&!counts.count(4));
+ assert(destroyedBuffers==4&&freed==3&&!dev.skin.countPressure);
+ collectGpuResources(device,dev,countPins);
+ assert(counts.size()==maxSkinCountVariants-2);
  state.commands.erase(parent);state.commands.erase(child);state.devices.erase(device);
  std::cout<<"Vulkan lifetimes: PASS (upload fence, secondary command pins, LRU, clone and geometry retirement)\n";
 }
