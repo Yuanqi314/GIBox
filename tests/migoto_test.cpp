@@ -1725,6 +1725,40 @@ $order = $order * 10 + 4
  e.draw(indexed);CHECK_EQ(var(e,"$order"),3224.f);
  indexed.call.erase("first_index");
  e.draw(indexed);CHECK_EQ(var(e,"$order"),3224.f);
+ Engine shape;
+ shape.load({{"",R"ini(
+[Constants]
+global $hit = 0
+[TextureOverrideStride]
+match_type = buffer
+match_usage = default
+match_cpu_access_flags = 0
+match_misc_flags = +buffer_structured -buffer_allow_raw_views
+match_stride = 16
+match_byte_width = >= 64
+filter_index = 7
+$hit = $hit + 1
+[TextureOverrideHeight]
+match_type = texture2d
+match_height = 64
+match_msaa_quality = 0
+$hit = $hit + 10
+)ini"}},true);
+ shape.start();
+ shape.draw(draw);CHECK_EQ(var(shape,"$hit"),0.f);
+ draw.sampledShapes["ps-t0"].samples=1;
+ shape.draw(draw);CHECK_EQ(var(shape,"$hit"),10.f);
+ indexed.bufferShapes["ib"].stride=16;
+ shape.draw(indexed);CHECK_EQ(var(shape,"$hit"),10.f);
+ auto& temp=indexed.bindings["ib"];
+ temp.kind=Ref::Buffer;temp.buffer={8,9,0,64,16,0x40};temp.bufferLease=std::make_shared<int>(4);
+ shape.draw(indexed);CHECK_EQ(var(shape,"$hit"),11.f);
+ temp.buffer.misc=0x20;
+ shape.draw(indexed);CHECK_EQ(var(shape,"$hit"),11.f);
+ temp.buffer.misc=0x40;
+ indexed.validBuffer=[](const Ref&){return false;};
+ CHECK(shape.draw(indexed).unsupported);
+ CHECK_EQ(var(shape,"$hit"),11.f);
 }
 
 static void explicitPointerRegions(){

@@ -850,8 +850,8 @@ struct TextureProgram {
   std::shared_ptr<const PublicIni> publicIni;
   std::set<std::string> publicOverrides;
   std::set<uint32_t> hashes;
-  std::set<uint32_t> sampledWidths,sampledFormats,bufferSizes;
-  bool descriptorMatches()const{return !sampledWidths.empty()||!sampledFormats.empty()||!bufferSizes.empty();}
+  std::set<uint32_t> sampledWidths,sampledHeights,sampledFormats,bufferSizes;
+  bool descriptorMatches()const{return !sampledWidths.empty()||!sampledHeights.empty()||!sampledFormats.empty()||!bufferSizes.empty();}
   std::vector<Override> overrides;
   std::vector<std::pair<std::string,TextureRoute>> shaders;
   std::map<std::string,float> shaderFilters;
@@ -1089,7 +1089,8 @@ struct TemporaryBufferKey {
  VkBufferUsageFlags usage;
  uint32_t stride=0;
  bool initialize=false;
- auto key()const{return std::tie(scope,name,size,usage,stride,initialize);}
+ uint32_t misc=0;
+ auto key()const{return std::tie(scope,name,size,usage,stride,initialize,misc);}
  bool operator<(const TemporaryBufferKey& other)const{return key()<other.key();}
 };
 struct TemporaryBuffer {
@@ -1649,11 +1650,11 @@ using ms::vkcap::Profiles;
 using ms::vkcap::RenderPerf;
 std::map<uint32_t,Profiles> textureIBPrograms;
 std::unordered_map<uint32_t,Profiles> textureHashPrograms;
-std::unordered_map<uint32_t,Profiles> textureWidthPrograms,textureFormatPrograms,textureBufferPrograms;
+std::unordered_map<uint32_t,Profiles> textureWidthPrograms,textureHeightPrograms,textureFormatPrograms,textureBufferPrograms;
 std::unordered_map<uint32_t,std::vector<std::pair<unsigned,unsigned>>> computeIniPrograms;
 Profiles explicitTexturePrograms;
 void indexTextureHashes(){
- textureHashPrograms.clear();textureWidthPrograms.clear();textureFormatPrograms.clear();textureBufferPrograms.clear();computeIniPrograms.clear();explicitTexturePrograms.clear();
+ textureHashPrograms.clear();textureWidthPrograms.clear();textureHeightPrograms.clear();textureFormatPrograms.clear();textureBufferPrograms.clear();computeIniPrograms.clear();explicitTexturePrograms.clear();
  for(unsigned profile=0;profile<texturePrograms.size();profile++){
   const auto& program=texturePrograms[profile];
   auto anchor=[&](const TextureRoute& route){
@@ -1667,6 +1668,7 @@ void indexTextureHashes(){
   if(!program.original)continue;
   const auto& original=*program.original;
   for(auto width:original.sampledWidths){textureWidthPrograms[width].insert(profile);}
+  for(auto height:original.sampledHeights){textureHeightPrograms[height].insert(profile);}
   for(auto format:original.sampledFormats){textureFormatPrograms[format].insert(profile);}
   for(auto bytes:original.bufferSizes){textureBufferPrograms[bytes].insert(profile);}
   for(unsigned i=0;i<original.shaders.size();++i){
@@ -2629,7 +2631,7 @@ void serviceTemporaryBuffers(VkDevice device,VkQueue queue,uint32_t family,TintD
  }
  auto request=dev.temporaryBufferRequests.extract(next);
  auto& entry=dev.temporaryBuffers.at(request.value());
- const auto& [scope,name,size,usage,stride,initialize]=request.value();
+ const auto& [scope,name,size,usage,stride,initialize,misc]=request.value();
  if(dev.upload.clock-entry.lastUse>120)return;
  entry.retryAt=dev.upload.clock+8;
  const auto available=[&]{
@@ -2656,7 +2658,7 @@ void serviceTemporaryBuffers(VkDevice device,VkQueue queue,uint32_t family,TintD
  entry.usage=usage;
  entry.reference.kind=migoto::Ref::Buffer;
  entry.reference.hashKnown=false;
- entry.reference.buffer={gpuHandle(entry.gpu.buffer),entry.gpu.generation,0,size,stride};
+ entry.reference.buffer={gpuHandle(entry.gpu.buffer),entry.gpu.generation,0,size,stride,misc};
  entry.reference.bufferLease=std::move(lease);
  dev.temporaryBuffersByHandle.emplace(entry.gpu.buffer,&entry);
  T().noteTextureEvent("vulkan-ini-temporary-buffer",name+" bytes="+std::to_string(size));
@@ -7558,13 +7560,13 @@ std::optional<VkBufferUsageFlags> iniBufferView(const TintDevice& device,const m
 }
 migoto::ResourceAllocation requestTemporaryBuffer(TintDevice& device,const TintCmd& command,uint64_t scope,
                                                    const std::string& name,uint64_t size,VkBufferUsageFlags usage,
-                                                   uint32_t stride,bool initialize){
+                                                   uint32_t stride,bool initialize,uint32_t misc){
  if(!device.unprotectedPools.count(command.pool)||!graphicsRecordingQueue(device,command)){
   return {{},"临时 Buffer 需要已跟踪的非受保护 Vulkan 图形队列"};
  }
  if(!size||size>gpuBudget)return {{},"Vulkan Buffer 字节数超过设备预算"};
  usage|=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
- TemporaryBufferKey key{scope,name,size,usage,stride,initialize};
+ TemporaryBufferKey key{scope,name,size,usage,stride,initialize,misc};
  auto found=device.temporaryBuffers.find(key);
  if(found==device.temporaryBuffers.end()){
   if(device.temporaryBufferRequests.size()>=32)return {{},"等待排队创建 Vulkan 临时 Buffer"};
@@ -7584,13 +7586,13 @@ migoto::ResourceAllocation requestTemporaryBuffer(TintDevice& device,const TintC
  if(!sourceUsage)return {{},"copy_desc 的 Vulkan Buffer 源范围已失效"};
  constexpr auto bindUses=VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|
                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT|VK_BUFFER_USAGE_INDEX_BUFFER_BIT|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
- return requestTemporaryBuffer(device,command,scope,name,source.buffer.size,*sourceUsage&bindUses,source.buffer.stride,false);
+ return requestTemporaryBuffer(device,command,scope,name,source.buffer.size,*sourceUsage&bindUses,source.buffer.stride,false,source.buffer.misc);
 }
 migoto::ResourceAllocation requestDeclaredBuffer(TintDevice& device,const TintCmd& command,uint64_t scope,
                                                   const std::string& name,const migoto::BufferDeclaration& declaration){
  if(!gpuCmdFillBuffer.load()||!upCmdPipelineBarrier.load())return {{},"设备缺少初始化声明式 Buffer 的 Vulkan 命令"};
  return requestTemporaryBuffer(device,command,scope,name,declaration.size,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-                               declaration.stride,true);
+                               declaration.stride,true,declaration.misc);
 }
 const char* checkBufferCopy(const TintDevice& device,uintptr_t id,const migoto::Ref& source){
  const auto usage=source.kind==migoto::Ref::Game?T().bufferUsage(capturedBuffer(source.buffer),true):iniBufferView(device,source);
@@ -9928,10 +9930,10 @@ std::optional<migoto::DrawResult> runOriginalTextureIni(VkCommandBuffer command,
  const auto& original=*program.original;
  migoto::DrawInfo observed;observed.live=true;
  const auto imageCandidate=[&](const auto& shape){
-  return original.sampledWidths.count(shape.width)||original.sampledFormats.count(dxgiImageFormat(VkFormat(shape.format)));
+  return original.sampledWidths.count(shape.width)||original.sampledHeights.count(shape.height)||original.sampledFormats.count(dxgiImageFormat(VkFormat(shape.format)));
  };
  const auto bufferCandidate=[&](const auto& shape){return shape.bytes<=UINT32_MAX&&original.bufferSizes.count(uint32_t(shape.bytes));};
- const bool sampleShapes=(!original.sampledWidths.empty()||!original.sampledFormats.empty())&&
+ const bool sampleShapes=(!original.sampledWidths.empty()||!original.sampledHeights.empty()||!original.sampledFormats.empty())&&
   std::any_of(device.drawShapes.begin(),device.drawShapes.end(),[&](const auto& row){return imageCandidate(row.second);});
  const bool bufferShapes=!original.bufferSizes.empty()&&
   std::any_of(device.drawBufferShapes.begin(),device.drawBufferShapes.end(),[&](const auto& row){return bufferCandidate(row.second);});
@@ -10252,7 +10254,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
  RenderPerf::Scope timing(T().perf,RenderPerf::Plan);
  if(!draw.hasWork()||!T().routesReady.load(std::memory_order_acquire))return {};
  const auto enabled=std::atomic_load(&T().activeRenderMods);
- const bool descriptors=!textureWidthPrograms.empty()||!textureFormatPrograms.empty()||!textureBufferPrograms.empty();
+ const bool descriptors=!textureWidthPrograms.empty()||!textureHeightPrograms.empty()||!textureFormatPrograms.empty()||!textureBufferPrograms.empty();
  if(enabled->empty()||(draw.indices.empty()&&(!draw.opaque()||!draw.indexed||textureIBPrograms.empty())&&
                        explicitTexturePrograms.empty()&&textureHashPrograms.empty()&&!descriptors))return {};
  std::optional<TextureExecution> planned;
@@ -10289,7 +10291,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
    device.shapeSelection=enabled;
    device.shapeMatchingActive=std::any_of(enabled->begin(),enabled->end(),[](unsigned id){
     return id<texturePrograms.size()&&texturePrograms[id].original&&
-     (!texturePrograms[id].original->sampledWidths.empty()||!texturePrograms[id].original->sampledFormats.empty());
+     (!texturePrograms[id].original->sampledWidths.empty()||!texturePrograms[id].original->sampledHeights.empty()||!texturePrograms[id].original->sampledFormats.empty());
    });
    device.bufferMatchingActive=std::any_of(enabled->begin(),enabled->end(),[](unsigned id){
     return id<texturePrograms.size()&&texturePrograms[id].original&&!texturePrograms[id].original->bufferSizes.empty();
@@ -10319,7 +10321,9 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     if(shape==device.sampledShapes.end())continue;
     const auto widths=textureWidthPrograms.find(shape->second.width);
     const auto formats=textureFormatPrograms.find(dxgiImageFormat(VkFormat(shape->second.format)));
-    if(widths==textureWidthPrograms.end()&&formats==textureFormatPrograms.end())continue;
+    const auto heights=textureHeightPrograms.find(shape->second.height);
+    if(widths==textureWidthPrograms.end()&&formats==textureFormatPrograms.end()&&heights==textureHeightPrograms.end())continue;
+    if(heights!=textureHeightPrograms.end()){add(heights->second);}
     if(widths!=textureWidthPrograms.end()){add(widths->second);}
     if(formats!=textureFormatPrograms.end()){add(formats->second);}
     device.drawShapes.push_back({{ResourceKind::Texture,set,binding},shape->second});
@@ -13469,6 +13473,7 @@ struct TextureImport {
     }
    };
    indexDescriptions(verifier.sampledOverrides,original.sampledWidths);
+   indexDescriptions(verifier.heightOverrides,original.sampledHeights);
    indexDescriptions(verifier.formatOverrides,original.sampledFormats);
    indexDescriptions(verifier.bufferOverrides,original.bufferSizes);
    if(const auto* present=verifier.ini.find("present")){
