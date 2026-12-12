@@ -8543,6 +8543,7 @@ struct TextureExecution : TextureDraw {
   std::optional<ParameterUpdate> parameters{};
   std::optional<IndirectCommand> indirect{};
   std::vector<migoto::BufferRef> writes{};
+  bool immutableArguments=false;
  };
  struct Graphics {
   ms::vkcap::RenderDraw draw;
@@ -9212,6 +9213,17 @@ bool bindComputeResources(VkDevice logical,TintDevice& device,TintCmd& command,c
  if(!descriptors){reason="Compute 描述符池暂满";return false;}
  return true;
 }
+// Only package geometry is immutable for the lifetime of a recording. Never
+// replace GPU-produced arguments or a mapped game buffer with a CPU snapshot.
+bool immutableDispatchGroups(const migoto::IssuedDraw::Indirect& args,std::array<uint32_t,3>& groups){
+ const auto& source=args.buffer;
+ if(source.kind!=migoto::Ref::Mod||!source.bufferLease||source.buffer.offset||args.offset%4)return false;
+ const auto asset=std::static_pointer_cast<const IniGeometry>(source.bufferLease);
+ constexpr size_t bytes=3*sizeof(uint32_t);
+ if(source.buffer.size!=asset->bytes.size()||args.offset>asset->bytes.size()||bytes>asset->bytes.size()-args.offset)return false;
+ std::memcpy(groups.data(),asset->bytes.data()+args.offset,bytes);
+ return true;
+}
 template<class Resolve,class Image>
 std::optional<TextureExecution::Dispatch> planComputeDispatch(
  VkDevice logical,TintDevice& device,TintCmd& bind,const ShaderResourceAssets& assets,
@@ -9231,9 +9243,11 @@ std::optional<TextureExecution::Dispatch> planComputeDispatch(
  if(issued.indirect){
   dispatch.indirect=indirectCommand(device,issued,3);
   if(!gpuCmdDispatchIndirect.load()||!dispatch.indirect){reason="dispatchindirect 需要有效的 Vulkan INDIRECT_BUFFER 范围";return {};}
-  if(issued.indirect->words){
+  dispatch.immutableArguments=immutableDispatchGroups(*issued.indirect,dispatch.groups);
+  if(dispatch.immutableArguments||issued.indirect->words){
    for(size_t axis=0;axis<3;++axis){
-    if((*issued.indirect->words)[axis]>device.shaders.computeGroupLimit[axis]){
+    const auto groups=dispatch.immutableArguments?dispatch.groups[axis]:(*issued.indirect->words)[axis];
+    if(groups>device.shaders.computeGroupLimit[axis]){
      reason="dispatchindirect 工作组数量超出设备限制";return {};
     }
    }
@@ -11523,7 +11537,7 @@ unsigned skinGateEffects(const TintDraw& plan){
  auto effects=skinAttachmentEffects(plan.attachments);
  if(plan.callerShader.transparency){effects|=skinBranchBit(SkinBranch::TexFx);}
  for(const auto& pass:plan.draws){
-  if(pass.dispatch&&(pass.dispatch->indirect||!gpuCmdDispatchIndirect.load()||!plan.restoreCompute)){
+  if(pass.dispatch&&((pass.dispatch->indirect&&!pass.dispatch->immutableArguments)||!gpuCmdDispatchIndirect.load()||!plan.restoreCompute)){
    effects|=skinBranchBit(SkinBranch::Compute);
   }
   // A complete private IniParams upload is scratch preparation. Every consumer
@@ -11767,7 +11781,9 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
    effects|=skinBranchBit(copy.source.buffer||copy.destination.buffer?SkinBranch::BufferCopy:SkinBranch::ImageCopy);
   }
   for(const auto& entry:result.dispatches){
-   if(entry.second.indirect||!gpuCmdDispatchIndirect.load()){effects|=skinBranchBit(SkinBranch::Compute);}
+   if((entry.second.indirect&&entry.second.indirect->buffer.kind!=migoto::Ref::Mod)||!gpuCmdDispatchIndirect.load()){
+    effects|=skinBranchBit(SkinBranch::Compute);
+   }
   }
   if(effects){T().noteSkinBranch(effects);return {};}
  }

@@ -4188,6 +4188,16 @@ static void skinGateArgumentsTrial(){
  assert(slots->front()[1]==0&&slots->back()==(SkinGateSlot{9,7,3,0,0}));
  compute.indirect.emplace();
  assert(!skinGateArguments(plan,caller,false,true));
+ auto args=std::make_shared<IniGeometry>();
+ args->bytes={0,0,0,0,8,0,0,0,5,0,0,0,2,0,0,0};
+ migoto::IssuedDraw::Indirect file{migoto::Ref::mod("resourceargs"),4};
+ file.buffer.buffer={4,10,0,16};file.buffer.bufferLease=args;
+ compute.immutableArguments=immutableDispatchGroups(file,compute.groups);
+ slots=skinGateArguments(plan,caller,false,true);
+ assert(slots&&slots->back()==(SkinGateSlot{8,5,2,0,0}));
+ file.offset=8;assert(!immutableDispatchGroups(file,compute.groups));
+ file.offset=0;file.buffer.kind=migoto::Ref::Buffer;
+ assert(!immutableDispatchGroups(file,compute.groups));
  gpuCmdDispatchIndirect=prior;
 }
 static void immutableIniParamsTrial(){
