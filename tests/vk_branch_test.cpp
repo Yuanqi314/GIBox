@@ -1,3 +1,4 @@
+#include <array>
 #include <cstdint>
 extern "C" int DobbyCodePatch(void*,uint8_t*,uint32_t){return -1;}
 #include "vk_hook.cpp"
@@ -5,7 +6,7 @@ extern "C" int DobbyCodePatch(void*,uint8_t*,uint32_t){return -1;}
 #include <cassert>
 int main(){
  T().hotReload=true; T().allSkins=true; T().skinnedModel=true;
- void* lib=dlopen("libvulkan.so",RTLD_NOW);if(!lib){std::cerr<<dlerror()<<"\n";return 77;}
+ void* lib=dlopen(nullptr,RTLD_NOW);if(!lib){std::cerr<<dlerror()<<"\n";return 77;}
  auto load=[&](auto& slot,const char* name){slot=reinterpret_cast<typename std::remove_reference_t<decltype(slot)>::value_type>(dlsym(lib,name));assert(slot.load());};
  #define UP(F) load(up##F,"vk" #F)
  UP(CreateDevice);UP(GetDeviceQueue);UP(GetPhysicalDeviceMemoryProperties);UP(GetPhysicalDeviceQueueFamilyProperties);
@@ -19,7 +20,7 @@ int main(){
  TT(CreateImageView);TT(DestroyImageView);TT(DestroyImage);TT(AllocateCommandBuffers);TT(DestroyCommandPool);TT(DestroyDevice);TT(CreateDescriptorPool);TT(DestroyDescriptorPool);TT(CreateDescriptorSetLayout);TT(DestroyDescriptorSetLayout);TT(AllocateDescriptorSets);TT(UpdateDescriptorSets);TT(CmdBindPipeline);TT(CmdBindDescriptorSets);
  #undef TT
  #define GET(F) auto F=reinterpret_cast<PFN_vk##F>(dlsym(lib,"vk" #F));assert(F)
- GET(CreateInstance);GET(DestroyInstance);GET(EnumeratePhysicalDevices);GET(GetPhysicalDeviceProperties);GET(WaitForFences);GET(DeviceWaitIdle);GET(CreateShaderModule);GET(DestroyShaderModule);GET(CreatePipelineLayout);GET(DestroyPipelineLayout);GET(DestroyPipeline);
+ GET(EnumeratePhysicalDevices);GET(GetPhysicalDeviceProperties);GET(CreateShaderModule);GET(DestroyShaderModule);GET(CreatePipelineLayout);GET(DestroyPipelineLayout);GET(DestroyPipeline);
  #undef GET
  const VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO,nullptr,"GIBox branch test",1,nullptr,0,VK_API_VERSION_1_1};
  const VkInstanceCreateInfo ic{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,nullptr,0,&app,0,nullptr,0,nullptr};
@@ -40,6 +41,7 @@ int main(){
  upGetPhysicalDeviceMemoryProperties.load()(p,&dev.upload.memory);
  load(gpuCmdDispatchIndirect,"vkCmdDispatchIndirect");
  load(gpuCmdFillBuffer,"vkCmdFillBuffer");
+ load(gpuCmdCopyImage,"vkCmdCopyImage");
  dev.shaders.computeFamilies.insert(family);
  dev.shaders.storageLimit=pp.limits.maxStorageBufferRange;
  std::copy_n(pp.limits.maxComputeWorkGroupCount,3,dev.shaders.computeGroupLimit.begin());
@@ -70,9 +72,11 @@ int main(){
  std::array<VkDeviceMemory,2> memory{};
  std::array<VkImageView,2> view{};
  const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+ const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT,0,3,0,3};
+ const VkImageSubresourceRange subset{VK_IMAGE_ASPECT_COLOR_BIT,1,2,1,2};
  for(unsigned i=0;i<2;i++){
   const VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,nullptr,0,VK_IMAGE_TYPE_2D,VK_FORMAT_R8G8B8A8_UNORM,
-    {4,2,1},1,1,VK_SAMPLE_COUNT_1_BIT,VK_IMAGE_TILING_OPTIMAL,
+    {4,2,1},3,3,VK_SAMPLE_COUNT_1_BIT,VK_IMAGE_TILING_OPTIMAL,
     VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,
     VK_SHARING_MODE_EXCLUSIVE,0,nullptr,VK_IMAGE_LAYOUT_UNDEFINED};
   assert(vkCreateImage(device,&ci,nullptr,&image[i])==VK_SUCCESS);
@@ -84,8 +88,9 @@ int main(){
   assert(vkCreateImageView(device,&vi,nullptr,&view[i])==VK_SUCCESS);
  }
  SkinBuffer pixels{};void* rgba=nullptr;
- assert(makeSkinBuffer(device,dev.upload,pixels,sizeof initial,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                       initial.data(),VK_WHOLE_SIZE,nullptr,&rgba));
+ std::array<uint32_t,(8+2+1)*3> readback{};
+ assert(makeSkinBuffer(device,dev.upload,pixels,sizeof readback,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                       readback.data(),VK_WHOLE_SIZE,nullptr,&rgba));
  for(bool valid:{false,true}){
   TintCmd cmd;cmd.pool=pool;
   TintDraw plan;plan.bindings=1;plan.restoreCompute.emplace();
@@ -111,11 +116,21 @@ int main(){
   auto& gate=*cmd.skinGates;
   for(auto img:image){
    const VkImageMemoryBarrier start{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,0,VK_ACCESS_TRANSFER_WRITE_BIT,
-     VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,img,range};
+     VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,img,whole};
    vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&start);
    const VkClearColorValue blue{{0,0,1,1}};
-   vkCmdClearColorImage(cb,img,VK_IMAGE_LAYOUT_GENERAL,&blue,1,&range);
+   vkCmdClearColorImage(cb,img,VK_IMAGE_LAYOUT_GENERAL,&blue,1,&whole);
   }
+  // Separate, unconditional transfer. Leave adjacent layers and the gated
+  // storage view (mip zero, layer zero) untouched.
+  const VkMemoryBarrier writes{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT};
+  vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&writes,0,nullptr,0,nullptr);
+  const VkClearColorValue green{{0,1,0,1}};
+  vkCmdClearColorImage(cb,image[0],VK_IMAGE_LAYOUT_GENERAL,&green,1,&subset);
+  RecordedAttachmentCopy multi{};
+  multi.source=image[0];multi.destination=image[1];multi.range=subset;
+  multi.extent={2,1,1};multi.sourceLayout=VK_IMAGE_LAYOUT_GENERAL;
+  multi.record(cb);
   before[0].kernel->record(cb);
   dispatch->argumentKernel->record(cb);
   // Use the staged dispatch arguments as a real consumer, not a CPU readback.
@@ -124,10 +139,13 @@ int main(){
   consumer.record(cb);
   before[2].kernel->record(cb);before[3].kernel->record(cb);
   const VkImageMemoryBarrier finish{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,
-    VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,image[1],range};
+    VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,image[1],whole};
   vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&finish);
-  const VkBufferImageCopy region{0,0,0,{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{},{4,2,1}};
-  vkCmdCopyImageToBuffer(cb,image[1],VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,pixels.buffer,1,&region);
+  const VkBufferImageCopy regions[]{
+   {0,0,0,{VK_IMAGE_ASPECT_COLOR_BIT,0,0,3},{},{4,2,1}},
+   {96,0,0,{VK_IMAGE_ASPECT_COLOR_BIT,1,0,3},{},{2,1,1}},
+   {120,0,0,{VK_IMAGE_ASPECT_COLOR_BIT,2,0,3},{},{1,1,1}}};
+  vkCmdCopyImageToBuffer(cb,image[1],VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,pixels.buffer,3,regions);
   const VkMemoryBarrier read{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_HOST_READ_BIT};
   vkCmdPipelineBarrier(cb,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_HOST_BIT,0,1,&read,0,nullptr,0,nullptr);
   assert(vkEndCommandBuffer(cb)==VK_SUCCESS);
@@ -141,10 +159,14 @@ int main(){
   auto expected=initial,expectedSrc=initial;
   if(valid){expectedSrc[4]=expectedSrc[5]=123;std::copy_n(expectedSrc.begin()+4,4,expected.begin()+1);}
   assert(!memcmp(dst,expected.data(),sizeof expected)&&!memcmp(src,expectedSrc.data(),sizeof expectedSrc));
-  for(unsigned k=0;k<8;k++)assert(static_cast<uint32_t*>(rgba)[k]==(valid?0xff0000ffu:0xffff0000u));
+  readback.fill(0xffff0000u);
+  if(valid)std::fill_n(readback.begin(),8,0xff0000ffu);
+  std::fill_n(readback.begin()+26,4,0xff00ff00u);
+  std::fill_n(readback.begin()+31,2,0xff00ff00u);
+  assert(!memcmp(rgba,readback.data(),sizeof readback));
   vkDestroyFence(device,fence,nullptr);
   vkFreeCommandBuffers(device,pool,1,&cb);
-  std::cout<<"branch "<<valid<<" clear, dynamic dispatch and copy bytes PASS"<<std::endl;
+  std::cout<<"branch "<<valid<<" clear, dynamic dispatch, copy bytes and mip/layer isolation PASS"<<std::endl;
  }
  vkDestroyCommandPool(device,pool,nullptr);
  vkDestroyDescriptorPool(device,dev.pool,nullptr);
