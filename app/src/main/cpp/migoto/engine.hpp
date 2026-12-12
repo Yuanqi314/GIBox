@@ -1695,7 +1695,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    }
    r=std::move(allocation.ref);
   }else if(r.kind==Ref::Attachment&&(copies()||(!dstResource&&
-           !(live&&(startsWith(to,"ps-t")||startsWith(to,"vs-t")||startsWith(to,"cs-t")||startsWith(to,"cs-u"))&&r.attachmentLease)))){
+           !(live&&(startsWith(to,"ps-t")||startsWith(to,"vs-t")||startsWith(to,"cs-t")||startsWith(to,"cs-u")||startsWith(to,"ps-u")||startsWith(to,"vs-u"))&&r.attachmentLease)))){
    resourceUnsupported(s,where+" "+line,"Shader 图像换绑需要受管理的 Vulkan 临时图像");
    return;
   }
@@ -1791,9 +1791,10 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
    if(s.result&&d.shaderRegex.transparency){s.result->texFxRequests.push_back({std::move(d),s.result->draws.size(),s.afterCaller});}
    return;
   }
-  if(type=="dispatch"){
+  if(type=="dispatch"||type=="dispatchindirect"||!d.shaderStack.empty()){
+   const bool compute=type=="dispatch"||type=="dispatchindirect";
    for(const auto& [slot,ref]:d.bindings){
-    if(!startsWith(slot,"cs-u"))continue;
+    if(compute?!startsWith(slot,"cs-u"):(!startsWith(slot,"ps-u")&&!startsWith(slot,"vs-u")))continue;
     auto buffer=ref.buffer;
     if(!buffer&&ref.kind==Ref::Mod&&s.draw&&s.draw->resolveBuffer){buffer=s.draw->resolveBuffer(ref).ref.buffer;}
     if(buffer){s.bufferWrites.insert_or_assign({buffer.handle,buffer.generation},std::monostate{});}

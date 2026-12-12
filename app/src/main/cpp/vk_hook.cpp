@@ -1467,7 +1467,7 @@ struct ShaderPipelines {
   customShader::Variant variant;
   uint64_t used=0;
   bool done=false;
-  using Values=std::array<std::tuple<VkImageView,VkSampler,VkBuffer,VkDeviceSize,VkImageLayout,VkBufferView>,tintBindings>;
+  using Values=std::array<std::tuple<VkImageView,VkSampler,VkBuffer,VkDeviceSize,VkImageLayout,VkBufferView>,customShader::maxExtraDescriptors>;
   std::map<Values,TintSet::Cache> descriptors{};
  };
  struct Request {
@@ -1510,6 +1510,7 @@ struct ShaderPipelines {
  VkPhysicalDevice physical{};
  std::array<uint32_t,3> computeGroupLimit{};
  VkDeviceSize storageLimit=0;
+ VkPhysicalDeviceFeatures enabledFeatures{};
  std::set<uint32_t> computeFamilies;
  bool independentBlend=false;
  bool indirectFirstInstance=false;
@@ -1610,8 +1611,11 @@ struct TintDevice {
  std::vector<VkSampler> ownedSamplers;
  VkDescriptorPool pool{};size_t allocated=0;uint64_t generation=0;
  struct Clone {
-  TintViews views;uint64_t serial,used;TintSamplers samplers{};bool valid=true;
-  std::array<VkBuffer,tintBindings> buffers{};
+  std::array<VkImageView,customShader::maxExtraDescriptors> views{};
+  uint64_t serial,used;
+  std::array<VkSampler,customShader::maxExtraDescriptors> samplers{};
+  bool valid=true;
+  std::array<VkBuffer,customShader::maxExtraDescriptors> buffers{};
  };
  std::map<VkDescriptorSet,Clone> clones;
  uint64_t cloneSerial=0;
@@ -3433,7 +3437,7 @@ void serviceCustomShaders(VkDevice device,TintDevice& dev){
   auto source=at->second.source;
   if(source&&!source->alive.load(std::memory_order_acquire)){programs.cached.erase(at);continue;}
   auto api=shaderBuildApi();
-  api.descriptorGuard=programs.descriptorGuard;
+  api.descriptorGuard=programs.descriptorGuard;api.features=programs.enabledFeatures;
   try{
    programs.running=std::async(std::launch::async,[device,physical=programs.physical,independent=programs.independentBlend,
                                                source=std::move(source),request=std::move(request),api]{
@@ -3645,6 +3649,7 @@ const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t
   VkPhysicalDeviceProperties properties{};upGetPhysicalDeviceProperties.load()(p,&properties);
   device.skin.storageAlignment=properties.limits.minStorageBufferOffsetAlignment;
   device.shaders.storageLimit=properties.limits.maxStorageBufferRange;
+  if(c->pEnabledFeatures)device.shaders.enabledFeatures=*c->pEnabledFeatures;
   std::copy_n(properties.limits.maxComputeWorkGroupCount,3,device.shaders.computeGroupLimit.begin());
   if(properties.apiVersion>=VK_API_VERSION_1_3&&(!gpuCmdCopyBuffer2.load()||!gpuCmdCopyImageToBuffer2.load())){
    device.trackedBufferWriters=false;
@@ -3667,6 +3672,7 @@ const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t
     const auto& features=reinterpret_cast<const VkPhysicalDeviceFeatures2*>(next)->features;
     bc=features.textureCompressionBC;
     astc=features.textureCompressionASTC_LDR;
+    device.shaders.enabledFeatures=features;
     device.shaders.independentBlend=features.independentBlend;
     device.shaders.indirectFirstInstance=features.drawIndirectFirstInstance;
    }
@@ -7194,7 +7200,12 @@ VkDescriptorSet tintClone(VkDevice d,TintDevice& dev,TintSet& target,TintImg* im
  TintViews views{};TintSamplers usedSamplers{};
  for(size_t i=0;i<views.size();i++){views[i]=images[i].imageView;usedSamplers[i]=images[i].sampler;}
  const auto serial=++dev.cloneSerial;
- dev.clones.insert_or_assign(set,TintDevice::Clone{views,serial,dev.upload.clock,usedSamplers,true,usedBuffers});
+ TintDevice::Clone clone{};
+ clone.serial=serial;clone.used=dev.upload.clock;
+ std::copy(views.begin(),views.end(),clone.views.begin());
+ std::copy(usedSamplers.begin(),usedSamplers.end(),clone.samplers.begin());
+ std::copy(usedBuffers.begin(),usedBuffers.end(),clone.buffers.begin());
+ dev.clones.insert_or_assign(set,clone);
  saved={set,generation,serial};
  if(command){command->pin(set);}
  return set;
@@ -7376,6 +7387,7 @@ struct TextureDraw {
  std::vector<VertexBinding> vertices;
  std::optional<IndexBinding> index;
  std::vector<FirstImage> firstImages;
+ bool writesStorage=false;
  std::optional<ParameterUpdate> parameters{};
  ShaderViewports viewports{};
  std::shared_ptr<const TransparencyDraw> transparency{};
@@ -7407,9 +7419,9 @@ VkDescriptorSet extraShaderSet(VkDevice device,TintDevice& dev,ShaderPipelines::
  VkDescriptorSet set{};
  if(tintAllocateDescriptorSets.load()(device,&allocate,&set)!=VK_SUCCESS)return {};
  TintDevice::Clone clone{};clone.serial=++dev.cloneSerial;clone.used=dev.upload.clock;
- std::array<VkDescriptorImageInfo,tintBindings> images{};
- std::array<VkDescriptorBufferInfo,tintBindings> buffers{};
- std::array<VkWriteDescriptorSet,tintBindings> writes{};
+ std::array<VkDescriptorImageInfo,customShader::maxExtraDescriptors> images{};
+ std::array<VkDescriptorBufferInfo,customShader::maxExtraDescriptors> buffers{};
+ std::array<VkWriteDescriptorSet,customShader::maxExtraDescriptors> writes{};
  for(unsigned i=0;i<shader.extra.size();i++){
   const auto& desc=shader.extra[i];
   const auto& [view,sampler,buffer,range,layout,texels]=values[i];
@@ -9278,11 +9290,12 @@ bool bindComputeResources(VkDevice logical,TintDevice& device,TintCmd& command,c
    const auto* image=device.targets.describe(view,ref.attachment.generation);
    const auto format=computeImageFormat(row.resource.format);
    if(!image||format==VK_FORMAT_UNDEFINED||image->format!=format||!(image->usage&VK_IMAGE_USAGE_STORAGE_BIT)||
-      row.resource.dimension!=SpvDim2D||row.resource.arrayed||row.resource.multisampled||image->samples!=VK_SAMPLE_COUNT_1_BIT){
+      row.resource.dimension!=SpvDim2D||row.resource.multisampled||image->samples!=VK_SAMPLE_COUNT_1_BIT){
     reason="Compute 可写图像需要与 SPIR-V 格式相符的单采样 STORAGE 视图";return false;
    }
    const auto& imageView=device.targets.views.at(view);
-   if(imageView.range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT||imageView.range.levelCount!=1||imageView.range.layerCount!=1)return false;
+   if(imageView.range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT||imageView.range.levelCount!=1||
+      imageView.type!=(row.resource.arrayed?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D))return false;
    for(const auto& [slot,output]:issued.outputs){
     if(output.kind!=migoto::Ref::Attachment)continue;
     const auto active=device.targets.views.find(attachmentView(output.attachment));
@@ -10403,7 +10416,7 @@ bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,con
  for(unsigned i=0;i<variant.extra.size();i++){
   const auto& row=variant.extra[i];
   const auto type=row.resource.type;
-  const auto number=std::to_string(row.binding+row.element);
+  const auto number=std::to_string(row.binding%256+row.element);
   bool conflict=false;
   auto resource=[&](const char* suffix){
    migoto::Ref selected;
@@ -10423,6 +10436,34 @@ bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,con
   };
   auto& [view,sampler,buffer,range,layout,texels]=values[i];
   reason="CustomShader set="+std::to_string(variant.set)+" binding="+number+" 未找到兼容的 INI 资源";
+  const bool writable=type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE||(type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER&&!row.resource.readOnly);
+  if(writable){
+   if(!bind.targets.pass||!graphicsRecordingQueue(device,bind)||!upCmdPipelineBarrier.load()){
+    reason="图形 UAV 需要可中断和恢复的已跟踪通道";return false;
+   }
+   extra.writesStorage=true;
+  }
+  if(type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){
+   const auto ref=resource("u");
+   if(conflict||!managedAttachment(device,ref))return false;
+   view=attachmentView(ref.attachment);
+   const auto& captured=device.targets.views.at(view);
+   const auto& image=device.targets.images.at(captured.image);
+   if(!(image.usage&VK_IMAGE_USAGE_STORAGE_BIT)||image.samples!=VK_SAMPLE_COUNT_1_BIT||
+      image.format!=computeImageFormat(row.resource.format)||captured.range.levelCount!=1||
+      captured.range.aspectMask!=VK_IMAGE_ASPECT_COLOR_BIT||row.resource.dimension!=SpvDim2D||row.resource.multisampled||
+      captured.type!=(row.resource.arrayed?VK_IMAGE_VIEW_TYPE_2D_ARRAY:VK_IMAGE_VIEW_TYPE_2D))return false;
+   for(const auto& entry:draw.outputs){
+    const auto& output=entry.second;
+    if(output.kind!=migoto::Ref::Attachment)continue;
+    const auto active=device.targets.views.find(attachmentView(output.attachment));
+    if(active==device.targets.views.end()||active->second.image==captured.image){
+     reason="图形 UAV 与活动附件重叠或引用过期";return false;
+    }
+   }
+   bind.attachmentPins.insert(ref.attachmentLease);
+   layout=VK_IMAGE_LAYOUT_GENERAL;continue;
+  }
   if(type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER){
    const auto ref=resource("t");
    if(conflict)return false;
@@ -10442,7 +10483,7 @@ bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,con
     if(const auto* failure=sampleTemporaryAttachment(device,bind,draw,ref,row.resource,view)){reason=failure;return false;}
     layout=VK_IMAGE_LAYOUT_GENERAL;
    }else{
-    if(ref.kind!=migoto::Ref::Mod)return false;
+    if(ref.kind!=migoto::Ref::Mod||row.resource.arrayed||row.resource.dimension!=SpvDim2D)return false;
     const auto id=image(ref.resource);
     if(!id)return false;
     observeTextureMatch(device.upload,*id,variant.set,row.binding,extra.firstImages);
@@ -10459,14 +10500,15 @@ bool bindGraphicsResources(VkDevice logical,TintDevice& device,TintCmd& bind,con
    if(!sampler)return false;
   }
   if(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER||type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER){
-   auto ref=resource(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER?"cb":"t");
+   auto ref=resource(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER?"cb":writable?"u":"t");
+   if(writable&&ref.kind!=migoto::Ref::Buffer)return false;
    if(ref.kind==migoto::Ref::None&&type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER){ref=resource("u");}
    if(conflict)return false;
    if(ref.kind==migoto::Ref::Buffer){
     const auto usage=iniBufferView(device,ref);
     const auto needed=type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER?VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT:VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     if(!usage||!(*usage&needed)||ref.buffer.offset||ref.buffer.size<std::max(4u,row.resource.bytes)||
-       ref.buffer.size>(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER?16384u:1u<<27))return false;
+       ref.buffer.size>(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER?16384u:device.shaders.storageLimit))return false;
     if(ref.buffer.stride&&row.resource.structureStride&&ref.buffer.stride!=row.resource.structureStride){
      reason="CustomShader StructuredBuffer 的 stride 与 SPIR-V ArrayStride 不符";return false;
     }
@@ -11081,7 +11123,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
      if(bindings){
       bindings->bindings.push_back(extra.bindings.front());
       bindings->firstImages.insert(bindings->firstImages.end(),extra.firstImages.begin(),extra.firstImages.end());
-      bindings->parameters=std::move(extra.parameters);
+      bindings->parameters=std::move(extra.parameters);bindings->writesStorage=extra.writesStorage;
      }
     }else{bindings=resolveBindings(issued.bindings,*replay,custom&&!automaticVertices,reason,i,false,automaticVertices);}
     if(!bindings){reject(issued.where+" "+issued.line);return;}
@@ -11103,7 +11145,7 @@ std::optional<TextureExecution> planTextureDraw(VkCommandBuffer command,const ms
     }
     TextureExecution::Graphics graphics{*replay,std::move(*bindings),{},issued.shaderRegex?std::nullopt:indirect};
     if(graphics.indirect){bind.pinBuffer(graphics.indirect->buffer);}
-    if(graphics.bindings.parameters){
+    if(graphics.bindings.parameters||graphics.bindings.writesStorage){
      auto& scope=graphics.parameterScope.emplace();
      if(const auto* failure=transferScopeAtDraw(device,bind,execution.attachments,i,selected.preDraws,scope)){
       reason=failure;reject(issued.where+" "+issued.line);return;
@@ -11573,6 +11615,17 @@ void recordComputeDispatch(VkCommandBuffer command,const TextureExecution::Dispa
  else if(native.pipeline){pipeline(command,compute,native.pipeline);}
  pass.scope.restore(command);
 }
+void graphicsStorageBarrier(VkCommandBuffer command){
+ constexpr auto all=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+ constexpr auto accesses=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+ const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,accesses,accesses};
+ upCmdPipelineBarrier.load()(command,all,all,0,1,&barrier,0,nullptr,0,nullptr);
+}
+void finishStorageDraw(VkCommandBuffer command,const AttachmentTransferScope& scope){
+ gpuCmdEndRenderPass.load()(command);
+ graphicsStorageBarrier(command);
+ scope.restore(command);
+}
 void recordTexturePasses(VkCommandBuffer command,const std::vector<TextureExecution::Pass>& passes,
                          const std::vector<TimedAttachmentOperation>& operations,
                          const std::optional<TextureExecution::ComputeRestore>& native,bool standalone){
@@ -11586,10 +11639,12 @@ void recordTexturePasses(VkCommandBuffer command,const std::vector<TextureExecut
    if(!graphics.draw.hasWork()&&!graphics.indirect)continue;
    if(graphics.parameterScope){
     gpuCmdEndRenderPass.load()(command);
-    graphics.bindings.parameters->record(command);
+    if(graphics.bindings.parameters)graphics.bindings.parameters->record(command);
+    if(graphics.bindings.writesStorage)graphicsStorageBarrier(command);
     graphics.parameterScope->restore(command);
    }
    recordTexturePass(command,graphics.draw,graphics.bindings,standalone,graphics.indirect?&*graphics.indirect:nullptr);
+   if(graphics.bindings.writesStorage)finishStorageDraw(command,*graphics.parameterScope);
   }
  }
  recordAttachmentOperations(command,operations,next,passes.size());
@@ -11627,6 +11682,7 @@ struct TintDraw {
   std::unique_ptr<TextureExecution::Dispatch> dispatch{};
   std::vector<TextureDraw::VertexBinding> vertices{};
   std::optional<ms::vkcap::RenderDraw> layerCall{};
+  bool writesStorage=false;
  };
  VkPipelineLayout layout{};VkDescriptorSet original{},replacement{};
  VkPipeline originalPipeline{};
@@ -11718,7 +11774,7 @@ unsigned skinGateEffects(const TintDraw& plan){
   }
   // A complete private IniParams upload is scratch preparation. Every consumer
   // overwrites the entire image and restores its sampled layout before use.
-  if(bool(pass.parameters)!=bool(pass.parameterScope)){effects|=skinBranchBit(SkinBranch::IniParams);}
+  if((pass.parameters||pass.writesStorage)!=bool(pass.parameterScope)){effects|=skinBranchBit(SkinBranch::IniParams);}
   if(pass.layerCall?(!plan.layerVotes||!pass.shader.transparency||!pass.shader.transparency->requestRecorded):
                     bool(pass.shader.transparency)){effects|=skinBranchBit(SkinBranch::TexFx);}
  }
@@ -12687,7 +12743,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
         reportSkinIni(pendingLogic,shared.profile,reason);return;
        }
        shader.descriptor=resources.bindings.front();
-       if(resources.parameters){
+       if(resources.parameters||resources.writesStorage){
         auto& scope=parameterScope.emplace();
         if(const auto* failure=transferScopeAtDraw(d,state,plan.attachments,drawIndex,selection.pre,scope)){
          reportSkinIni(pendingLogic,shared.profile,failure);return;
@@ -12708,6 +12764,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      plan.draws.push_back({row.range,set?set:originalMaterial,shader,instance,std::move(viewports),
                            std::move(resources.parameters),std::move(parameterScope)});
      plan.draws.back().vertices=std::move(autoBindings);
+     plan.draws.back().writesStorage=resources.writesStorage;
     }
     if(waitingImages){miss(SkinMiss::Resources);return;}
     if(usesTextures){T().noteSkinTime(shared.profile,SkinPhase::Textures);}
@@ -12928,7 +12985,8 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
       if(pass.instances.procedural&&!pass.instances.procedural->count)continue;
       if(pass.parameterScope){
        gpuCmdEndRenderPass.load()(command);
-       pass.parameters->record(command);
+       if(pass.parameters)pass.parameters->record(command);
+       if(pass.writesStorage)graphicsStorageBarrier(command);
        pass.parameterScope->restore(command);
       }
       bindGeometry(pass.instances.packedGeometry());bindMaterial(pass.material);
@@ -12940,6 +12998,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
       else{drawWithShader(pass.shader,{true,pass.range.count,pass.instances.count,pass.range.start,pass.instances.first,0});}
       pass.viewports.apply(command,false);
       bindVertexOverrides(command,pass.vertices,false);
+      if(pass.writesStorage)finishStorageDraw(command,*pass.parameterScope);
       if(pass.shader.report){
        T().noteTextureEvent("vulkan-shader-regex-draw",T().skinMods[shared.profile]+
                             (pass.shader.hdr?" HDR 自发光":" G-buffer 效果")+"已记录绘制命令，原版槽 "+

@@ -756,6 +756,19 @@ static void shaderViewportTrial(){
   customShader::appendDescriptors({4,VK_SHADER_STAGE_FRAGMENT_BIT,menu.resources.at({0,3})},layout,slots);
   assert(false);
  }catch(const std::runtime_error&){}
+ customShader::Interface writer;
+ writer.resources[{0,256}]={VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,16,0,0,0,0,0,0};
+ writer.capabilities.insert(SpvCapabilityStorageBufferArrayDynamicIndexing);
+ VkPhysicalDeviceFeatures enabled{};enabled.shaderStorageBufferArrayDynamicIndexing=VK_TRUE;
+ std::map<unsigned,customShader::ExtraBinding> outputs;
+ try{
+  customShader::checkBindings(writer,standalone,VK_SHADER_STAGE_FRAGMENT_BIT,0,outputs,enabled);
+  assert(false);
+ }catch(const std::runtime_error&){}
+ enabled.fragmentStoresAndAtomics=VK_TRUE;
+ customShader::checkBindings(writer,standalone,VK_SHADER_STAGE_FRAGMENT_BIT,0,outputs,enabled);
+ customShader::appendDescriptors(outputs.at(256),layout,slots);
+ assert(slots.size()==19&&slots.back().element==15);
  menu.capabilities.insert(SpvCapabilityFloat64);
  try{
   customShader::checkBindings(menu,standalone,VK_SHADER_STAGE_FRAGMENT_BIT,0,extra);

@@ -17,6 +17,7 @@
 #include <utility>
 
 namespace ms::vkshader {
+constexpr unsigned maxExtraDescriptors=32;
 constexpr size_t maxModuleBytes=4u<<20;
 struct Resource {
  VkDescriptorType type;
@@ -95,7 +96,7 @@ inline Interface reflect(const std::vector<uint32_t>& code,const std::string& na
     case VK_DESCRIPTOR_TYPE_SAMPLER:case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
     case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
     case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:break;
-    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:break;
     case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
      require(stage==VK_SHADER_STAGE_COMPUTE_BIT,"该描述符类型仅支持 Compute Shader");
      break;
@@ -155,7 +156,7 @@ struct ExtraBinding {
 inline void appendDescriptors(const ExtraBinding& row,std::vector<VkDescriptorSetLayoutBinding>& bindings,
                               std::vector<ExtraBinding>& slots){
  const auto count=row.resource.count;
- require(count&&count<=12&&slots.size()+count<=12,"描述符数组超出独立资源槽上限");
+ require(count&&count<=maxExtraDescriptors&&slots.size()+count<=maxExtraDescriptors,"描述符数组超出独立资源槽上限");
  require(row.binding<1024&&row.binding%256+count<=256,"描述符数组跨越 HLSL 寄存器空间");
  bindings.push_back({row.binding,row.resource.type,count,row.stages,nullptr});
  for(uint32_t i=0;i<count;++i){
@@ -175,11 +176,20 @@ inline bool iniParamsBinding(unsigned binding,const Resource& res){
  return binding==120&&res.count==1&&res.type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE&&res.dimension==SpvDim1D&&
         res.sampledScalar==VK_FORMAT_R32_SFLOAT&&!res.depth&&!res.arrayed&&!res.multisampled;
 }
+inline bool dynamicIndexing(SpvCapability cap,const VkPhysicalDeviceFeatures& features){
+ switch(cap){
+  case SpvCapabilityUniformBufferArrayDynamicIndexing:return features.shaderUniformBufferArrayDynamicIndexing;
+  case SpvCapabilityStorageBufferArrayDynamicIndexing:return features.shaderStorageBufferArrayDynamicIndexing;
+  case SpvCapabilitySampledImageArrayDynamicIndexing:return features.shaderSampledImageArrayDynamicIndexing;
+  case SpvCapabilityStorageImageArrayDynamicIndexing:return features.shaderStorageImageArrayDynamicIndexing;
+  default:return false;
+ }
+}
 inline void checkBindings(const Interface& shader,const Interface& game,VkShaderStageFlagBits stage,
-                          unsigned appendSet,std::map<unsigned,ExtraBinding>& extra){
+                          unsigned appendSet,std::map<unsigned,ExtraBinding>& extra,const VkPhysicalDeviceFeatures& features={}){
  require(std::all_of(shader.capabilities.begin(),shader.capabilities.end(),[&](auto cap){
           return cap==SpvCapabilitySampledBuffer||cap==SpvCapabilitySampled1D||
-                 cap==SpvCapabilityImageQuery||game.capabilities.count(cap);
+                 cap==SpvCapabilityImageQuery||dynamicIndexing(cap,features)||game.capabilities.count(cap);
          })&&
          std::all_of(shader.extensions.begin(),shader.extensions.end(),[&](const auto& ext){
           return supportedExtension(ext)||game.extensions.count(ext);
@@ -189,9 +199,12 @@ inline void checkBindings(const Interface& shader,const Interface& game,VkShader
   const auto old=game.resources.find(slot);
   if(old==game.resources.end()&&slot.first==appendSet){
    require(res.count&&slot.second<1024,"新增描述符缺少固定长度或寄存器编号无效");
-   require(res.type!=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER||res.readOnly,"新增 StorageBuffer 需要只读访问");
+   if((res.type==VK_DESCRIPTOR_TYPE_STORAGE_BUFFER&&!res.readOnly)||res.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE){
+    require(stage==VK_SHADER_STAGE_FRAGMENT_BIT?features.fragmentStoresAndAtomics:features.vertexPipelineStoresAndAtomics,
+            "设备未启用该图形阶段的存储写入");
+   }
    const bool image=res.type==VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE||res.type==VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-   require(!image||iniParamsBinding(slot.second,res)||(res.dimension==SpvDim2D&&!res.depth&&!res.arrayed&&!res.multisampled),
+   require(!image||iniParamsBinding(slot.second,res)||((res.dimension==SpvDim2D||(res.dimension==SpvDimCube&&!res.arrayed))&&!res.depth&&!res.multisampled),
            "新增图像需要普通 2D 贴图或一维 IniParams");
    auto [entry,inserted]=extra.try_emplace(slot.second,ExtraBinding{slot.second,stage,res});
    require(inserted||(res.compatible(entry->second.resource)&&entry->second.resource.compatible(res)),
@@ -561,6 +574,7 @@ struct BuildApi {
  PFN_vkGetPhysicalDeviceProperties properties=nullptr;
  const char* descriptorGuard=nullptr;
  PFN_vkCreateComputePipelines createCompute=nullptr;
+ VkPhysicalDeviceFeatures features{};
 };
 struct Variant {
  VkPipeline handle{};
@@ -658,7 +672,7 @@ inline Variant createCompute(VkDevice device,VkPhysicalDevice physical,const Sta
   }
   for(const auto cap:reflection.capabilities){
    require(cap==SpvCapabilityShader||cap==SpvCapabilityImageQuery||cap==SpvCapabilitySampledBuffer||
-           cap==SpvCapabilitySampled1D,"Compute SPIR-V 能力未验证 "+std::to_string(cap));
+           cap==SpvCapabilitySampled1D||dynamicIndexing(cap,api.features),"Compute SPIR-V 能力未验证 "+std::to_string(cap));
   }
   VkPhysicalDeviceProperties props{};api.properties(physical,&props);
   uint64_t invocations=1;
@@ -668,7 +682,7 @@ inline Variant createCompute(VkDevice device,VkPhysicalDevice physical,const Sta
            invocations<=props.limits.maxComputeWorkGroupInvocations/n,"Compute 工作组尺寸超过设备限制");
    invocations*=n;
   }
-  require(reflection.resources.size()<=12,"Compute 描述符数量超过支持范围");
+  require(reflection.resources.size()<=maxExtraDescriptors,"Compute 描述符数量超过支持范围");
   std::vector<VkDescriptorSetLayoutBinding> bindings;
   for(const auto& [slot,resource]:reflection.resources){
    require(!slot.first,"Compute 需要 set 0 中的描述符");
@@ -1019,11 +1033,11 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    const auto& oldPS=standalone?standaloneInterface:game.stages[1].bindings();
    if(vertex){
     require(subset(vertex->bindings.input,oldVS.input),"VS 输入与原始顶点布局不兼容");
-    checkBindings(vertex->bindings,oldVS,VK_SHADER_STAGE_VERTEX_BIT,appendSet,extra);
+    checkBindings(vertex->bindings,oldVS,VK_SHADER_STAGE_VERTEX_BIT,appendSet,extra,api.features);
    }
    if(fragment){
     if(!target)require(fragment->bindings.output==oldPS.output,"PS 输出与原始颜色附件不兼容");
-    checkBindings(fragment->bindings,oldPS,VK_SHADER_STAGE_FRAGMENT_BIT,appendSet,extra);
+    checkBindings(fragment->bindings,oldPS,VK_SHADER_STAGE_FRAGMENT_BIT,appendSet,extra,api.features);
    }
    const auto& vs=vertex?vertex->bindings:oldVS;
    const auto& ps=fragment?fragment->bindings:oldPS;
@@ -1042,7 +1056,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
            (extra.empty()||(api.createSetLayout&&api.destroySetLayout)),
            "缺少可重建的原始 PipelineLayout");
    VkPhysicalDeviceProperties properties{};api.properties(physical,&properties);
-   require(extra.empty()||(appendSet<8&&appendSet<properties.limits.maxBoundDescriptorSets&&extra.size()<=12),
+   require(extra.empty()||(appendSet<8&&appendSet<properties.limits.maxBoundDescriptorSets&&extra.size()<=maxExtraDescriptors),
            "新增描述符数量超过支持范围");
    std::vector<VkDescriptorSetLayoutBinding> bindings;
    std::vector<VkDescriptorSetLayout> layouts;
