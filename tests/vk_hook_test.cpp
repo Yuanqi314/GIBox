@@ -4131,6 +4131,19 @@ static void selectedSkinVerticesTrial(){
  const auto live=skinVertexDemand(gpu,skin,0,leftChoice);
  assert(live.first==rightRange.first&&live.end==rightRange.end);
  assert(skinStorageWindow(live,512,0).end==512);
+ for(unsigned width:{2u,4u}){
+  ms::VulkanSkinPayload mesh;mesh.vertices=9000;mesh.indexBytes=width;
+  for(uint32_t index:{3,47,8880,8932,8999}){
+   const auto* data=reinterpret_cast<const uint8_t*>(&index);
+   mesh.indices.insert(mesh.indices.end(),data,data+width);
+  }
+  const auto sparse=packedRowVertices(mesh,{0,5});
+  assert(sparse.first==3&&sparse.end==9000&&sparse.gapBegin==64&&sparse.gapEnd==8832);
+  assert(skinStorageWindow(sparse,9000,256).processed()==232);
+  assert(packedRowVertices(mesh,{0,6}).processed()==mesh.vertices);
+  mesh.indices.assign(5*width,255);
+  assert(packedRowVertices(mesh,{0,5}).processed()==mesh.vertices);
+ }
  SkinVertices disjoint{0,64};
  disjoint.include({8300,8397});
  auto split=skinStorageWindow(disjoint,8397,256);

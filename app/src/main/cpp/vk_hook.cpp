@@ -1340,6 +1340,7 @@ struct SharedSkin {
  unsigned originalVertices=0,bones=0;std::vector<unsigned> images;
  std::vector<std::vector<SharedSkinDraw>> iniDraws;ms::Variants variants;ms::When replaceWhen;
  std::vector<SkinVertices> liveVertexBounds;
+ std::optional<SkinVertices> allLiveVertices{};
  std::shared_ptr<const ms::LogicSpec> logic;
  std::shared_ptr<const PublicIni> publicIni;
  std::shared_ptr<const std::vector<migoto::IniFile>> effectLibraries;
@@ -6674,7 +6675,26 @@ SkinVertices packedRowVertices(const ms::VulkanSkinPayload& mesh,ms::Submesh row
   std::memcpy(&value,index,mesh.indexBytes);
   low=std::min(low,value);high=std::max(high,value);
  }
- return high>=mesh.vertices?full:SkinVertices{low,high+1};
+ if(high>=mesh.vertices)return full;
+ SkinVertices result{low,high+1};
+ // Catalog construction only. A single row can index two distant Position
+ // streams. Mark every touched workgroup, never inferring a hole from counts.
+ if(result.count()<=4096||mesh.vertices>ms::model::maxVertices)return result;
+ constexpr uint32_t block=64;
+ const auto base=low/block;
+ std::vector<uint8_t> used(high/block-base+1);
+ index=mesh.indices.data()+size_t(row.start)*mesh.indexBytes;
+ for(uint32_t i=0;i<row.count;++i,index+=mesh.indexBytes){
+  uint32_t value=0;std::memcpy(&value,index,mesh.indexBytes);
+  used[value/block-base]=1;
+ }
+ uint32_t previous=0;
+ for(uint32_t i=1;i<used.size();++i)if(used[i]){
+  const auto begin=(base+previous+1)*block,end=(base+i)*block;
+  if(end-begin>result.gapEnd-result.gapBegin){result.gapBegin=begin;result.gapEnd=end;}
+  previous=i;
+ }
+ return result;
 }
 SkinVertices skinVertexDemand(SharedGpuSkin& gpu,const SharedSkin& skin,unsigned profile,
                             const std::shared_ptr<const ms::vkcap::SkinChoiceSnapshot>& choice,
@@ -6704,6 +6724,7 @@ SkinVertices skinVertexDemand(SharedGpuSkin& gpu,const SharedSkin& skin,unsigned
  }
  if(rows->size()!=skin.iniDraws.size())return full;
  if(slot)return *slot<rows->size()?(*rows)[*slot]:full;
+ if(rows==&skin.liveVertexBounds&&skin.allLiveVertices)return *skin.allLiveVertices;
  SkinVertices result;
  for(const auto range:*rows){result.include(range);}
  return result;
@@ -6786,9 +6807,12 @@ std::optional<PreparedSkinJob> prepareSharedSkin(VkDevice device,TintDevice& d,
   tintUpdateDescriptorSets.load()(device,1,&w,0,nullptr);
  }
  const auto palette=T().skinBufferView(gpuHandle(v[2].buffer),v[2].offset,v[2].range,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
- const auto bind=[&](SkinVertices vertices)->VkDescriptorSet{
-  const auto key=std::make_tuple(v[3].buffer,v[2].buffer,output.second,v[2].offset,v[2].range,
+ const auto remapKey=[&](SkinVertices vertices){
+  return std::make_tuple(v[3].buffer,v[2].buffer,output.second,v[2].offset,v[2].range,
                                  palette?palette->generation:0,vertices.first,vertices.end);
+ };
+ const auto bind=[&](SkinVertices vertices)->VkDescriptorSet{
+  const auto key=remapKey(vertices);
   if(const auto at=s.sharedRemaps.find(key);at!=s.sharedRemaps.end())return at->second;
   const auto set=writeSkinSet(device,s,p.input,v[2],buffer->buffer,vertices);
   if(set){s.sharedRemaps.emplace(key,set);}
@@ -6800,7 +6824,8 @@ std::optional<PreparedSkinJob> prepareSharedSkin(VkDevice device,TintDevice& d,
   if(vertices.gapEnd>vertices.gapBegin){
    const SkinVertices left{vertices.first,vertices.gapBegin},right{vertices.gapEnd,vertices.end};
    const auto a=skinCountFor(device,d,left.count()),b=skinCountFor(device,d,right.count());
-   if(a&&b&&s.allocated+2<=maxSkinSets){
+   const auto needed=unsigned(!s.sharedRemaps.count(remapKey(left)))+unsigned(!s.sharedRemaps.count(remapKey(right)));
+   if(a&&b&&s.allocated+needed<=maxSkinSets){
     const auto first=bind(left),second=bind(right);
     if(first&&second)return PreparedSkinJob{profile,output,first,a,false,vertices,{second,b,right.count()}};
    }
@@ -14777,6 +14802,12 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
    }
    return SharedSkinDraw{range,when,slotsForDraw,skin.rigid||material.mainRef.present()};
   };
+  std::map<std::pair<uint32_t,uint32_t>,SkinVertices> ranges;
+  const auto rowVertices=[&](Submesh range){
+   auto [at,inserted]=ranges.try_emplace({range.start,range.count});
+   if(inserted)at->second=packedRowVertices(*skin.mesh,range);
+   return at->second;
+  };
   const auto& geometryRows=part.runtimeDraws.empty()?part.draws:part.runtimeDraws;
   for(const auto& draw:geometryRows){
    if(!draw.sub.count)continue;
@@ -14785,7 +14816,7 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
    auto row=packedDraw(draw.sub,draw.row.name,draw.when);
    row.resourceKeys=draw.resourceKeys;
    if(!skin.rigid){
-    row.vertices=packedRowVertices(*skin.mesh,row.range);
+    row.vertices=rowVertices(row.range);
     skin.liveVertexBounds[size_t(slot)].include(row.vertices);
    }
    skin.iniDraws[size_t(slot)].push_back(std::move(row));
@@ -14796,10 +14827,14 @@ bool prepareIniSkins(const ModelSummary& summary,const ModelFile& model,const st
    auto& route=skin.logicPasses[layer.sourceSlot];
    if(route.pass){
     auto row=packedDraw({(layer.extra?part.geo.ni:0)+layer.range.start,layer.range.count},layer.material,{});
-    row.vertices=packedRowVertices(*skin.mesh,row.range);
+    row.vertices=rowVertices(row.range);
     skin.liveVertexBounds[layer.sourceSlot].include(row.vertices);
     route.convertedLayers.emplace(layer.key,std::move(row));
    }
+  }
+  if(!skin.rigid){
+   auto& demand=skin.allLiveVertices.emplace();
+   for(const auto range:skin.liveVertexBounds)demand.include(range);
   }
   if(skin.logic){
    for(size_t slot=0;slot<skin.logicPasses.size();slot++){
