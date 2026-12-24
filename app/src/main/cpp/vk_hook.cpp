@@ -2911,6 +2911,7 @@ std::shared_ptr<StagedCatalog> stagedCatalog;
 struct CachedPackage {std::vector<std::string> signature;Catalog content;};
 std::map<std::string,CachedPackage> parsedPackages;
 uint64_t skinBytes(const TintDevice& device);
+void orderIniWarmSet(std::vector<IniGeometryAsset>& pending);
 void queueIniBuffers(const ShaderResourceAssets& assets,TintDevice& device,std::vector<IniGeometryAsset>& pending);
 void retirePresentCommands(VkDevice device,TintDevice& dev);
 void queueIniBuffers(const TextureProgram& program,TintDevice& device,std::vector<IniGeometryAsset>& pending);
@@ -3067,6 +3068,7 @@ void refreshWarmSelection(TintDevice& dev){
    model.profiles.insert(profile);model.images.insert(images.begin(),images.end());
   }
  }
+ orderIniWarmSet(dev.warmIniBuffers);
  for(auto& [name,model]:models){
   add(std::move(model.images),std::move(model.profiles));
  }
@@ -3370,13 +3372,27 @@ bool geometryRoom(TintDevice& device,uint64_t bytes,bool required=true){
  }
  return false;
 }
+// Queue small independent index streams before large optional Compute inputs.
+// Called only while assembling a warm set. The upload queue pops from the back.
+constexpr size_t iniIndexBatchBytes=64u<<10;
+bool smallIndex(const IniGeometryAsset& asset){
+ return asset->indexWidth&&asset->bytes.size()<=iniIndexBatchBytes;
+}
+void orderIniWarmSet(std::vector<IniGeometryAsset>& pending){
+ std::set<IniGeometryAsset> seen;
+ pending.erase(std::remove_if(pending.begin(),pending.end(),[&](const auto& asset){
+  return !seen.insert(asset).second;
+ }),pending.end());
+ std::stable_partition(pending.begin(),pending.end(),[](const auto& asset){return !smallIndex(asset);});
+}
 void queueIniBuffers(const ShaderResourceAssets& assets,TintDevice& device,std::vector<IniGeometryAsset>& pending){
  size_t bytes=0;
  std::set<IniGeometryAsset> seen;
- for(const auto& entry:assets.buffers){
-  if(device.iniBuffers.count(entry.second)||!seen.insert(entry.second).second)continue;
-  if(bytes+entry.second->bytes.size()>(8u<<20))continue;
-  bytes+=entry.second->bytes.size();pending.push_back(entry.second);
+ for(bool indices:{true,false})for(const auto& entry:assets.buffers){
+  const auto& asset=entry.second;
+  if(smallIndex(asset)!=indices||device.iniBuffers.count(asset)||!seen.insert(asset).second)continue;
+  if(asset->bytes.size()>(8u<<20)-bytes)continue;
+  bytes+=asset->bytes.size();pending.push_back(asset);
  }
 }
 auto requestedIniBuffer(TintDevice& device,const IniGeometryAsset& asset){
@@ -3395,16 +3411,24 @@ VkBufferUsageFlags iniBufferUsage(const IniGeometry& asset){
         (asset.texels?VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT:0);
 }
 void prepareIniBuffer(VkDevice device,TintDevice& dev,std::vector<IniGeometryAsset>& pending){
- while(!pending.empty()&&dev.iniBuffers.count(pending.back())){pending.pop_back();}
- if(pending.empty())return;
- const auto asset=pending.back();
- if(!geometryRoom(dev,asset->bytes.size()+65536,false))return;
- auto& buffer=dev.iniBuffers[asset];
- if(!makeSkinBuffer(device,dev.upload,buffer,asset->bytes.size(),iniBufferUsage(*asset),asset->bytes.data())){
-  dev.iniBuffers.erase(asset);
-  T().noteTextureEvent("vulkan-ini-buffer-error","独立几何缓冲区无法分配，保留原版绘制");
+ size_t remaining=iniIndexBatchBytes;
+ for(unsigned count=0;count<8;count++){
+  while(!pending.empty()&&dev.iniBuffers.count(pending.back())){pending.pop_back();}
+  if(pending.empty())return;
+  const auto asset=pending.back();
+  const size_t bytes=asset->bytes.size();
+  if(count&&(!smallIndex(asset)||bytes>remaining))return;
+  if(!geometryRoom(dev,bytes+65536,false))return;
+  auto& buffer=dev.iniBuffers[asset];
+  pending.pop_back();
+  if(!makeSkinBuffer(device,dev.upload,buffer,bytes,iniBufferUsage(*asset),asset->bytes.data())){
+   dev.iniBuffers.erase(asset);
+   T().noteTextureEvent("vulkan-ini-buffer-error","独立几何缓冲区无法分配，保留原版绘制");
+   return;
+  }
+  if(!smallIndex(asset))return;
+  remaining-=bytes;
  }
- pending.pop_back();
 }
 void prepareTexelView(VkDevice device,TintDevice& dev){
  if(dev.pendingTexelViews.empty())return;
@@ -4637,6 +4661,7 @@ void serviceStagedCatalog(VkDevice device,TintDevice& dev){
     for(const auto& resource:program.images){images.insert(resource.second.front()[fit]);}
     admit(images);
    }
+   orderIniWarmSet(dev.stagedIniBuffers);
    for(unsigned source:sources){
     const auto& image=next->images[source];
     auto key=imageKey(image);
@@ -18231,25 +18256,35 @@ bool faceDiffuseHint(const std::string& hint){
 }
 // An inferred face draw may only select an image. Validate the whole
 // reachable command graph once, including both halves of nested lists.
-bool diffuseSelections(const migoto::CommandList& list,const TextureProgram::Original& original,
-                       const std::string& destination,unsigned& remaining,unsigned depth=0){
- if(depth>48||!remaining||!list.unavailable.empty())return false;
- --remaining;
- const auto allowed=[&](const auto& child){return diffuseSelections(child,original,destination,remaining,depth+1);};
- for(const auto& cmd:list.commands){
-  if(cmd->kind()==migoto::Kind::If){
-   const auto& branch=static_cast<const migoto::If&>(*cmd);
-   if(!allowed(branch.truePre)||!allowed(branch.falsePre)||!allowed(branch.truePost)||!allowed(branch.falsePost))return false;
-  }else if(cmd->kind()==migoto::Kind::Run){
-   const auto* target=static_cast<const migoto::RunList&>(*cmd).target;
-   if(!target||!allowed(target->pre)||!allowed(target->post))return false;
-  }else if(cmd->kind()==migoto::Kind::Bind){
-   const auto& bind=static_cast<const migoto::Bind&>(*cmd);
-   if(bind.dst!=destination||(bind.options&~migoto::CopyUnlessNull)!=migoto::CopyReference||
-      !original.images.count(bind.src))return false;
-  }else return false;
- }
- return true;
+bool diffuseSelections(const migoto::CommandList& root,const TextureProgram::Original& original,
+                       const std::string& destination,unsigned& remaining){
+ // A conditional is shared between the pre and post lists. Validate a
+ // completed subtree once, including all its alternatives, even for long
+ // else-if ladders. Never accept a back edge as an already checked list.
+ std::set<const migoto::CommandList*> accepted,visiting;
+ const auto visit=[&](const auto& self,const migoto::CommandList& list)->bool{
+  if(accepted.count(&list))return true;
+  if(visiting.size()>48||!remaining||!list.unavailable.empty()||!visiting.insert(&list).second)return false;
+  --remaining;
+  const auto allowed=[&](const auto& child){return self(self,child);};
+  for(const auto& cmd:list.commands){
+   if(cmd->kind()==migoto::Kind::If){
+    const auto& branch=static_cast<const migoto::If&>(*cmd);
+    if(!allowed(branch.truePre)||!allowed(branch.falsePre)||!allowed(branch.truePost)||!allowed(branch.falsePost))return false;
+   }else if(cmd->kind()==migoto::Kind::Run){
+    const auto* target=static_cast<const migoto::RunList&>(*cmd).target;
+    if(!target||!allowed(target->pre)||!allowed(target->post))return false;
+   }else if(cmd->kind()==migoto::Kind::Bind){
+    const auto& bind=static_cast<const migoto::Bind&>(*cmd);
+    if(bind.dst!=destination||(bind.options&~migoto::CopyUnlessNull)!=migoto::CopyReference||
+       !original.images.count(bind.src))return false;
+   }else return false;
+  }
+  visiting.erase(&list);
+  accepted.insert(&list);
+  return true;
+ };
+ return visit(visit,root);
 }
 // A PC filter table can identify a sampled diffuse hash on a particular IB
 // segment. It cannot authorize any other command, range or descriptor.

@@ -1038,6 +1038,30 @@ endif
   const auto& ref=result.bindings.at("ps-t46");
   assert(i?ref.resource==(i==1?"resourceone":"resourcetwo"):ref==source);
  }
+ // Long else-if chains share pre/post sublists. A forbidden operation
+ // in a late arm still rejects the entire inferred material rule.
+ {
+  std::string chain="[Constants]\nglobal $value = 0\n[ResourceOne]\nfilename = a.dds\n"
+     "[ResourceTwo]\nfilename = b.dds\n[TextureOverrideFaceHeadDiffuse]\nhash = 87654321\n";
+  for(int n=0;n<16;n++){
+   chain+=(n?"elif ":"if ")+std::string("$value == ")+std::to_string(n)+"\nthis = "+(n%2?"ResourceOne":"ResourceTwo")+"\n";
+  }
+  auto checkChain=[&](const std::string& end,bool expected){
+   migoto::Engine test;
+   test.load({{"",chain+end+"endif\n"}},true);test.start();
+   TextureProgram::Original check=original;
+   check.diffuseAliases.clear();
+   vkhook::indexFaceDiffuse(check,doc,test,{"01020304"},table);
+   assert(check.diffuseAliases.empty()!=expected);
+   if(expected)for(int n=0;n<16;n++){
+    test.globals.at("$value").value=float(n);
+    auto result=test.draw(observed);
+    assert(!result.unsupported&&result.bindings.at("ps-t46").resource==(n%2?"resourceone":"resourcetwo"));
+   }
+  };
+  checkChain("",true);
+  checkChain("else\nhandling = skip\n",false);
+ }
  draw.indices.front().observable=false;assert(!diffuseForDraw(original,draw,&slots));
  draw.indices.front().observable=true;draw.count=29;assert(!diffuseForDraw(original,draw,&slots));
  draw.count=30;draw.indices.front().hash=0x11221122;assert(!diffuseForDraw(original,draw,&slots));
@@ -1364,6 +1388,19 @@ static void packedResourceRowsTrial(){
  assert(original==distinct(2,2,{0,0,1,0,2,0}));
  assert(original!=distinct(6,0,{0,0,1,0,2,0})&&original!=distinct(2,2,{2,0,1,0,0,0}));
  assert(original->range(0,3)==IniGeometry::Range(0,2)&&!original->range(1,3));
+ {
+  TintDevice device;
+  ShaderResourceAssets geometry;
+  auto large=std::make_shared<IniGeometry>();
+  large->bytes.resize(8u<<20);
+  geometry.buffers={{"a",large},{"b",original},{"c",original}};
+  std::vector<IniGeometryAsset> pending;
+  queueIniBuffers(geometry,device,pending);
+  assert(pending.size()==1&&pending.back()==original);
+  pending.push_back(large);pending.push_back(original);
+  orderIniWarmSet(pending);
+  assert(pending.size()==2&&pending.front()==large&&pending.back()==original);
+ }
  const std::string a="kind=drawindexed;count=12;start=9;base=-1;ib=first;position=shared;|";
  const std::string b="kind=drawindexed;count=12;start=0;base=0;ib=second;position=shared;|";
  const std::string slice="kind=drawindexed;count=3;start=12;base=-1;ib=first;position=shared;|";
