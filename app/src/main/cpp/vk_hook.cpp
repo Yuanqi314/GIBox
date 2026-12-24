@@ -10606,7 +10606,7 @@ migoto::ResourceAllocation requestTemporaryBuffer(TintDevice& device,const TintC
  if(target.retryAt<=device.upload.clock&&device.temporaryBufferRequests.size()<32){
   device.temporaryBufferRequests.insert(std::move(key));
  }
- return {{},"Vulkan 临时 Buffer 尚未就绪"};
+ return {{},"Vulkan 临时 Buffer 尚未就绪",true};
 }
 migoto::ResourceAllocation requestTemporaryBuffer(TintDevice& device,const TintCmd& command,uint64_t scope,
                                                    const std::string& name,const migoto::Ref& source){

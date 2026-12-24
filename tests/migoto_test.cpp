@@ -885,6 +885,44 @@ post cs-u0 = null
  CHECK(unknown.unsupported&&var(raw,"$seen")==3&&var(raw,"$value")==20);
 }
 
+static void conditionalScratch(){
+ Engine engine;
+ engine.load({{"",R"ini(
+[Constants]
+global $extra = 0
+[TextureOverrideInput]
+hash = 10203040
+if $extra
+ cs-t2 = copy vb0
+endif
+run = CommandListStage
+run = CommandListStage
+[CommandListStage]
+cs-u3 = copy vb0
+)ini"}},true);
+ engine.start();
+ auto draw=drawOf({{"vb0",Ref::game(0x10203040)}},{"vb0"});
+ draw.live=true;
+ draw.bindings.at("vb0").buffer={71,5,0,1024,16};
+ draw.checkBufferCopy=[](const Ref&)->const char*{return nullptr;};
+ std::map<std::string,uint64_t> cache;
+ draw.allocateBuffer=[&](uint64_t,const std::string& key,const Ref& source){
+  auto ref=source;ref.kind=Ref::Buffer;
+  ref.buffer.handle=cache.try_emplace(key,101+cache.size()).first->second;
+  ref.bufferLease=std::make_shared<int>(0);
+  return ResourceAllocation{ref};
+ };
+ for(int i=0;i<100;++i){
+  engine.globals.at("$extra").value=float(i%2);
+  auto result=engine.draw(draw);
+  CHECK(!result.unsupported&&result.copies.size()==2u+i%2);
+  if(result.copies.size()!=2u+i%2)return;
+  CHECK(result.copies[i%2].destination.buffer.handle==101);
+  CHECK(result.copies[i%2+1].destination.buffer.handle==102);
+ }
+ CHECK(cache.size()==3);
+}
+
 static void writableFileBuffers(){
  Engine engine;
  engine.load({{"",R"ini(
@@ -2352,7 +2390,7 @@ int main(){
  sampledDescriptionRules();
  explicitPointerRegions();
  publicTextOwnership();
- expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();sharedGpuRefs();storeBuffers();attachmentClearCommands();bufferOperations();writableFileBuffers();declaredBuffers();attachmentDescriptions();scopedViewport();attachmentBindings();officialResourceCommands();presentResources();timing();keys();sharedShortcut();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();sharedGpuRefs();storeBuffers();attachmentClearCommands();bufferOperations();conditionalScratch();writableFileBuffers();declaredBuffers();attachmentDescriptions();scopedViewport();attachmentBindings();officialResourceCommands();presentResources();timing();keys();sharedShortcut();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

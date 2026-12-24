@@ -182,8 +182,24 @@ endif
   };
   migoto::DrawUndo undo;
   assert(driver.deformationSource("Skin")=="file:pos");
+  // Cold start: a failed vb0 -> scratch must not fall through to a
+  // stale scratch/UAV, or shift the keys of independent slot copies.
+  auto cold=live;
+  std::set<std::string> requested;
+  cold.allocateBuffer=[&](uint64_t,const std::string& key,const migoto::Ref& src){
+   assert(src.buffer==input.buffer);
+   requested.insert(key);
+   return migoto::ResourceAllocation{{},"pending",true};
+  };
+  const auto waiting=driver.drawLive("Mesh",cold);
+  assert(waiting.signature.empty()&&waiting.dispatches.empty()&&waiting.copies.empty());
+  assert(!waiting.unsupported.empty());
+  for(const auto& issue:waiting.unsupported)assert(issue.find("pending")!=std::string::npos);
+  assert(requested.size()==4);
   auto real=driver.drawLive("Mesh",live,&undo);
   for(const auto& err:real.unsupported)std::cerr<<err<<"\n";
+  assert(allocated.size()==requested.size());
+  for(const auto& key:requested)assert(allocated.count(key));
   assert(real.dispatches.size()==2&&real.deformed.buffer&&real.signature==plan.signature);
   const auto& world=real.dispatches.begin()->second.bindings.at("cs-cb1");
   assert(world.worldOffset==96&&world.buffer.handle==78&&world.buffer.offset==512);

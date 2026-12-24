@@ -91,7 +91,11 @@ struct Ref {
  bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown&&owner==o.owner&&attachment==o.attachment&&buffer==o.buffer&&worldOffset==o.worldOffset;}
  bool operator!=(const Ref& o)const{return !(*this==o);}
 };
-struct ResourceAllocation {Ref ref;const char* error=nullptr;};
+struct ResourceAllocation {
+ Ref ref;
+ const char* error=nullptr;
+ bool pending=false; // A retryable, queued allocation, never a usable resource.
+};
 using AttachmentAllocation=ResourceAllocation;
 
 enum class BufferTexel {None,Float,UInt,SInt,Float4};
@@ -603,6 +607,17 @@ struct RunState:Context {
  std::optional<std::array<uint32_t,2>> viewport;
  using BufferContents=std::variant<Ref,uint32_t,std::monostate>;
  std::map<std::pair<uint64_t,uint64_t>,BufferContents> bufferWrites;
+ // A failed preflight may still request downstream scratch of the same
+ // shape. These sources are never installed as bindings or copied.
+ std::map<std::string,Ref> pendingShapes;
+ std::map<std::string,unsigned> copyOccurrences;
+ std::string scratchKey(const std::string& where,const std::string& slot){
+  // Other commands may be conditional, cold, or emit attachment copies.
+  // Only repetitions of this same site need distinct scratch identities.
+  auto key="@copy/"+where+"/"+slot;
+  const auto index=copyOccurrences[key]++;
+  return key+"/"+std::to_string(index);
+ }
  std::vector<std::string> shaderStack;
  BufferContents bufferContents(const Ref& ref)const{
   if(ref.kind==Ref::Buffer){
@@ -1833,6 +1848,23 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   const auto& to=destination?dynamicDestination:((targetSlot=="this"||(s.diffuseTarget&&targetSlot=="ps-t0"))?s.thisSlot:targetSlot);
   const bool live=vulkanCopies||(s.draw&&s.draw->live);
   const bool description=has(CopyDescription);
+  // Once an allocation is pending, this plan must fall back. Never
+  // resolve its dependants against an old binding from the last draw.
+  if(!s.pendingShapes.empty()&&!source&&!destination){
+   const auto pending=s.pendingShapes.find(from);
+   if(pending!=s.pendingShapes.end()){
+    if(s.pendingShapes.size()<128&&s.draw&&s.draw->allocateBuffer&&s.result&&s.result->unsupported){
+     if(plainCopy()&&!dstResource&&(startsWith(to,"cs-u")||startsWith(to,"cs-t"))){
+      // The backend derives usage/stride from a live source. Request the
+      // allocation only. The successful retry must re-resolve all data.
+      s.draw->allocateBuffer(s.e.runtimeResourceScope(),s.scratchKey(where,to),pending->second);
+     }
+     if(plainCopy()||has(CopyReference))s.pendingShapes.insert_or_assign(to,pending->second);
+    }
+    return;
+   }
+   s.pendingShapes.erase(to);
+  }
   // Only an explicit INI binding takes precedence over a reflected matrix.
   // The descriptor at the same numeric ordinal can be an unrelated UBO.
   std::optional<Ref> world;
@@ -1931,12 +1963,16 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
      if(const char* error=s.draw->checkBufferCopy(found.ref)){resourceUnsupported(s,where,error);return;}
     }
     const auto key=dstResource?to:privateView?r.resource:
-                   "@copy/"+where+"/"+to+"/"+std::to_string(s.result?s.result->copies.size():0);
+                   s.scratchKey(where,to);
     auto& refs=dstResource||privateView?s.e.resourceBindings(key):s.e.customResources;
     auto& scope=&refs==&s.e.customResources?s.e:*s.e.publicScope;
     auto allocation=declared?s.draw->declaredBuffer(scope.runtimeResourceScope(),key,*declared):
                              s.draw->allocateBuffer(scope.runtimeResourceScope(),key,found.ref);
-    if(allocation.error){resourceUnsupported(s,where,allocation.error);return;}
+    if(allocation.error){
+     if(allocation.pending&&s.result&&plainCopy()&&!declared&&!source&&!destination&&s.pendingShapes.size()<128)
+      s.pendingShapes.insert_or_assign(to,found.ref);
+     resourceUnsupported(s,where,allocation.error);return;
+    }
     if(!description){
      if(found.ref.buffer.handle==allocation.ref.buffer.handle){resourceUnsupported(s,where,"Buffer 不能复制到自身");return;}
      const auto& target=allocation.ref.buffer;
@@ -3462,6 +3498,7 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo,const PackedDraw
  // AfterDraw: the post lists, looked up again by what each slot holds now.
  {
   RunState s(*this);s.material=std::move(pre.material);s.outputs=std::move(pre.outputs);
+  s.pendingShapes=std::move(pre.pendingShapes);s.copyOccurrences=std::move(pre.copyOccurrences);
   s.bufferWrites=std::move(pre.bufferWrites);s.post=true;s.afterCaller=true;s.draw=&d;s.result=&r;s.undo=undo;
   auto after=r.bindings;s.bindings=&after;
   for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");
