@@ -607,20 +607,45 @@ private:
  // An unobserved descriptor must not cancel a known indexed draw if its
  // filter is used exclusively for positive, single-slot material overrides.
  // Never substitute zero in an arbitrary INI expression or visibility test.
- static bool materialGuard(const migoto::If& branch,const migoto::Assign& local){
+ // A filter arm may select one of several files under another INI
+ // condition. Keep the condition in the symmetry proof, but leave its
+ // evaluation to the real command list. Every leaf must write this slot.
+ using MaterialTree=std::vector<std::pair<std::string,std::string>>;
+ static bool materialWrites(const migoto::CommandList& list,const migoto::Assign& local,
+                             MaterialTree& out,unsigned depth=0){
+  using namespace migoto;
+  if(depth>16||!list.unavailable.empty()||list.commands.size()!=1)return false;
+  const auto& command=list.commands.front();
+  if(command->kind()==Kind::Bind){
+   const auto& bind=static_cast<const Bind&>(*command);
+   if(bind.dst!=local.value.root->slot||bind.copies()||!startsWith(bind.src,"resource"))return false;
+   out.emplace_back("",bind.src);
+   return true;
+  }
+  if(command->kind()!=Kind::If)return false;
+  const auto& nested=static_cast<const If&>(*command);
+  const auto pure=[&](auto&& self,const Node* node)->bool{
+   if(!node)return false;
+   if(node->kind==Node::Value)return true;
+   if(node->kind==Node::Variable)return node->var&&(node->var->flags&VarGlobal);
+   if(node->kind==Node::Unary)return node->op!=Op::Random&&self(self,node->rhs.get());
+   return node->kind==Node::Binary&&self(self,node->lhs.get())&&self(self,node->rhs.get());
+  };
+  if(!pure(pure,nested.cond.root.get())||nested.cond.text.empty())return false;
+  out.emplace_back(nested.cond.text,"");
+  return materialWrites(nested.truePre,local,out,depth+1)&&materialWrites(nested.falsePre,local,out,depth+1);
+ }
+ static bool materialGuard(const migoto::If& branch,const migoto::Assign& local,MaterialTree& tree){
   using namespace migoto;
   const auto* test=branch.cond.root.get();
   if(!test||test->kind!=Node::Binary||test->op!=Op::Eq||!test->lhs||!test->rhs||
      test->lhs->kind!=Node::Variable||test->lhs->var!=local.var||
-     test->rhs->kind!=Node::Value||!(test->rhs->value>0)||
-     branch.truePre.commands.size()!=1||branch.falsePre.commands.size()>1)return false;
-  const auto& write=branch.truePre.commands.front();
-  if(write->kind()!=Kind::Bind)return false;
-  const auto& b=static_cast<const Bind&>(*write);
-  if(b.dst!=local.value.root->slot||b.copies()||!startsWith(b.src,"resource"))return false;
+     test->rhs->kind!=Node::Value||!(test->rhs->value>0)||branch.falsePre.commands.size()>1||
+     !materialWrites(branch.truePre,local,tree))return false;
   if(branch.falsePre.commands.empty())return true;
   const auto& next=branch.falsePre.commands.front();
-  return next->kind()==Kind::If&&materialGuard(static_cast<const If&>(*next),local);
+  MaterialTree other;
+  return next->kind()==Kind::If&&materialGuard(static_cast<const If&>(*next),local,other);
  }
  void indexMaterialLocals(const std::vector<const migoto::Command*>& commands,const std::set<float>& tags){
   using namespace migoto;
@@ -642,18 +667,24 @@ private:
    bool safe=true,used=false;
    for(const auto* use:commands){
     if(use==cmd||lower(use->line).find(local.var->name)==std::string::npos)continue;
-    if(use->kind()!=Kind::If||!materialGuard(static_cast<const If&>(*use),local)){safe=false;break;}
+    MaterialTree tree;
+    if(use->kind()!=Kind::If||!materialGuard(static_cast<const If&>(*use),local,tree)){safe=false;break;}
     if(symmetric){
      const auto& guard=static_cast<const If&>(*use);
      const float tag=guard.cond.root->rhs->value;
-     const auto& write=static_cast<const Bind&>(*guard.truePre.commands.front());
-     const auto file=spec.resources.find(write.src);
-     if(file==spec.resources.end()||!tags.count(tag)){symmetric=false;continue;}
-     const auto role=spec.slotRoles.find(file->second);
-     if(role==spec.slotRoles.end()){symmetric=false;continue;}
-     const auto [at,added]=selectors.emplace(role->second,tag);
-     if(!added&&at->second!=tag)symmetric=false;
-     tables[slot[4]-'0'].emplace_back(tag,file->second);
+     for(const auto& [condition,src]:tree){
+      if(src.empty()){
+       tables[slot[4]-'0'].emplace_back(tag,"if:"+condition);
+       continue;
+      }
+      const auto file=spec.resources.find(src);
+      if(file==spec.resources.end()||!tags.count(tag)){symmetric=false;break;}
+      const auto role=spec.slotRoles.find(file->second);
+      if(role==spec.slotRoles.end()){symmetric=false;break;}
+      const auto [at,added]=selectors.emplace(role->second,tag);
+      if(!added&&at->second!=tag){symmetric=false;break;}
+      tables[slot[4]-'0'].emplace_back(tag,file->second);
+     }
     }
     used=true;
    }

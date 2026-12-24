@@ -181,6 +181,23 @@ public final class CompatibilityTest {
                     &&Fixtures.material(packed,(String)rows.get("file:normal.dds")).containsKey("main"),"filter roles "+rows);
             }else Json.arr(logic.get("unclassifiedSlots"),"unclassified",2,2);
         }
+        String nested=cfg.replace("[Constants]","[Constants]\nglobal $mode = 0")
+            +"[ResourceAlternate]\nfilename=Alternate.dds\n";
+        for(int slot=0;slot<3;slot++){
+            String bind="ps-t"+slot+" = ResourceCitlaliHeadDiffuse\n";
+            nested=nested.replace(bind,"if $mode == 1\nps-t"+slot+" = ResourceAlternate\nelse\n"+bind+"endif\n");
+        }
+        GimiPatternsTest.put(src,"Alternate.dds",new byte[]{44});
+        GimiPatternsTest.put(src,"Citlali.ini",nested);
+        opt.pcTextures.put("abcdef01",Collections.singletonList(new String[]{"44444444","0","normalmap"}));
+        opt.pcTextures.put("abcdef02",Collections.singletonList(new String[]{"44444444","0","diffuse"}));
+        File conditional=new File(base,"slot-routing-nested");
+        ModelConverter.convert(src,null,conditional,10000107,opt,DECODE,new StringBuilder());
+        Map<String,Object> routes=Json.obj(Fixtures.manifest(conditional).get("logic"),"logic");
+        Map<String,Object> images=Json.obj(routes.get("slotMaterials"),"slots");
+        for(String key:Arrays.asList("file:alternate.dds","file:citlaliheaddiffuse.dds"))
+            ok(Fixtures.material(conditional,(String)images.get(key)).containsKey("normalmap"),"nested material role "+key);
+        opt.pcTextures.clear();
         cfg=cfg.replace("ps-t0 = ResourceCitlaliBodyDiffuse","if $style == 1\nResourceSaved = ref ResourceA\n"
             +"else\nResourceSaved = ref ResourceB\nendif\nps-t0 = ref ResourceSaved")
             .replace("[Constants]","[Constants]\nglobal $style = 0")+
@@ -1386,6 +1403,14 @@ public final class CompatibilityTest {
         ok(back.size()==1&&Json.obj(back.get(0),"key").get("back").equals(true),"a cycle with back = is listed with back: "+back);
         String guarded="[KeyPalette]\nkey = J\ntype = cycle\ncondition = $active == 1\n$a = 0,1,2\n$b = 3,4,5\n";
         ok(Boolean.TRUE.equals(Json.obj(ModelConverter.logicKeys(Arrays.asList(guarded)).get(0),"key").get("guarded")),"single independent cycle guard");
+        String controller="[KeyMode]\nkey = F6\ntype = cycle\ncondition = $active\n$gate = 0,1\n$hint = 0\n";
+        String dependent=guarded.replace("$active == 1","$active && $gate == 0");
+        List<Object> controls=ModelConverter.logicKeys(Arrays.asList(dependent+controller));
+        ok(Boolean.TRUE.equals(Json.obj(controls.get(1),"mode").get("controlsGuards"))
+            &&Boolean.TRUE.equals(Json.obj(controls.get(1),"mode").get("guarded"))
+            &&Boolean.TRUE.equals(Json.obj(controls.get(0),"dependent").get("guarded")),"condition controller and direct choices");
+        ok(!Json.obj(ModelConverter.logicKeys(Arrays.asList(controller,dependent)).get(0),"mode").containsKey("controlsGuards"),
+            "unrelated private keys are independent");
         for(String unsafe:Arrays.asList(guarded+"run = CommandListA\n",guarded.replace("$active","$a"),guarded.replace("== 1","== 1, $ready")))
             ok(!Json.obj(ModelConverter.logicKeys(Arrays.asList(unsafe)).get(0),"key").containsKey("guarded"),"complex cycles must step");
         List<Object> special=ModelConverter.logicKeys(Arrays.asList("[KeyLook]\nkey = 1\ntype = cycle\n$a = 0,1,,2\n$b = 1,x,1\ncondition = ,,$on == 1\nrun = ,CommandListB\n[KeyExpr]\nkey = 2\n$a = $b + 1\n"));

@@ -676,7 +676,7 @@ public:
  // can change the values. Never re-evaluate an expression for logging.
  void describeBlockedGuard(const KeySection& key,const Preset& preset){
   blockedGuard="seq="+std::to_string(appSeq)+" frame="+std::to_string(frameNumber)+
-   " key="+key.name.substr(0,128)+" condition="+preset.condition.text.substr(0,192);
+   " key="+key.section().substr(0,128)+" condition="+preset.condition.text.substr(0,192);
   if(!preset.inspectable)return;
   std::array<const Var*,8> seen{};
   unsigned count=0;
@@ -684,7 +684,9 @@ public:
    if(!node||depth>=32||count==seen.size())return;
    if(node->kind==Node::Variable&&node->var&&std::find(seen.begin(),seen.end(),node->var)==seen.end()){
     seen[count++]=node->var;
-    blockedGuard+=" "+node->var->name.substr(0,96)+"="+std::to_string(node->var->value);
+    const auto& name=node->var->name;
+    const auto split=name.rfind('\\');
+    blockedGuard+=" "+(split==std::string::npos?name.substr(0,96):"$"+name.substr(split+1,96))+"="+std::to_string(node->var->value);
    }
    self(self,node->lhs.get(),depth+1);self(self,node->rhs.get(),depth+1);
   };
@@ -1052,12 +1054,33 @@ public:
  // whether an activate key's assignments are all in effect, whether a toggle / hold is on.
  struct KeyState {std::string name,type;int current=-1;bool active=false,matches=false;int available=-1,choices=0;};
  bool matchesCurrent(const Preset& p){if(p.vars.empty()&&p.params.empty())return false;for(auto& v:p.vars)if(v.second!=currentOrTarget(v.first))return false;for(auto& v:p.params)if(v.second!=currentOrTarget(v.first))return false;return true;}
+ // A cycle may reset a notification flag to the same value in every
+ // position. Present can immediately change it. Only the UI indicator
+ // ignores constant columns, and only when one position remains possible.
+ int varyingChoice(const KeySection& key){
+  const auto& first=key.presets.front();
+  if(first.vars.size()<2||!first.params.empty())return -1;
+  std::vector<Var*> varying;
+  for(const auto& column:first.vars){
+   if(std::any_of(key.presets.begin()+1,key.presets.end(),[&](const Preset& p){return p.vars.at(column.first)!=column.second;}))
+    varying.push_back(column.first);
+  }
+  if(varying.empty()||varying.size()==first.vars.size())return -1;
+  int candidate=-1;
+  for(size_t i=0;i<key.presets.size();++i){
+   if(!std::all_of(varying.begin(),varying.end(),[&](Var* v){return key.presets[i].vars.at(v)==currentOrTarget(v);}))continue;
+   if(candidate!=-1)return -1;
+   candidate=int(i);
+  }
+  return candidate;
+ }
  std::vector<KeyState> keyStates(){std::vector<KeyState> out;
   for(auto& k:keys){KeyState st;st.name=k.name;st.type=k.type;
    st.available=k.available;
    if(directCycle(k)&&k.presets.size()<=4096)st.choices=int(k.presets.size());
    if(k.type=="cycle"){if(k.current>=0&&size_t(k.current)<k.presets.size()&&matchesCurrent(k.presets[size_t(k.current)]))st.current=k.current;
-    else for(size_t i=0;i<k.presets.size();i++)if(matchesCurrent(k.presets[i])){st.current=int(i);break;}}
+    else for(size_t i=0;i<k.presets.size();i++)if(matchesCurrent(k.presets[i])){st.current=int(i);break;}
+    if(st.current<0&&st.choices>1)st.current=varyingChoice(k);}
    else if(!k.presets.empty()){st.active=k.presets[0].active;st.matches=matchesCurrent(k.presets[0]);}
    out.push_back(st);}
   return out;}

@@ -274,6 +274,24 @@ drawindexed = 3,3,0
  d.bindings.erase("ps-t0");d.bindings.erase("ps-t1");
  const auto restored=views.drawLive("Mesh",d);
  assert(restored.reflectedMaterial&&restored.slotMaterials==fallback.slotMaterials&&restored.slotDestinations[0]==0);
+ // Nested decisions must be symmetric, including the actual guard.
+ LogicSpec nested=spec;
+ nested.resources["resourcealt"]="file:c";nested.slotMaterials["file:c"]="alternate";nested.slotRoles["file:c"]=0;
+ auto& ini=nested.files[0].text;
+ ini="[Constants]\nglobal $style = 0\n[ResourceAlt]\n"+ini;
+ for(const std::string slot:{"ps-t0","ps-t1"}){
+  const auto original=slot+" = ResourceB";
+  ini.replace(ini.find(original),original.size(),"if $style == 1\n"+slot+" = ResourceAlt\nelse\n"+original+"\nendif");
+ }
+ LogicDriver conditions(nested,{},LogicDriver::Source::VulkanModel);
+ for(int mode:{0,1,0}){
+  assert(conditions.set("$style",mode));
+  auto plan=conditions.drawLive("Mesh",d);
+  assert(plan.reflectedMaterial&&plan.slotMaterials.at(1)[0]==(mode?"alternate":"color")&&plan.slotMaterials.at(1)[1]=="light");
+ }
+ ini.replace(ini.rfind("$style == 1"),11,"$style == 0");
+ LogicDriver different(nested,{},LogicDriver::Source::VulkanModel);
+ assert(different.drawLive("Mesh",d).slotMaterials.empty());
  auto& text=spec.files[0].text;
  text.replace(text.find("ps-t1 = ResourceB"),17,"ps-t1 = ResourceA");
  LogicDriver asymmetric(spec,{},LogicDriver::Source::VulkanModel);
@@ -698,6 +716,18 @@ int main(int argc,char**argv){
    assert(!back.input(k.keys[0],In::Select,3)&&!back.input(k.keys[1],In::Select,0)&&!back.input(k.keys[0],In::Back)&&!back.input(k.keys[0],In::HoldDown));
    assert(back.set("$armed",0));assert(back.press(k.keys[0]));back.tick(3,3/60.0);assert(back.frame()==0);
    assert(back.set("$armed",1));assert(back.press(k.keys[0]));assert(back.press(k.keys[0]));back.tick(4,4/60.0);assert(back.frame()==2&&back.keyStates()[0].current==2&&!back.keyStates()[1].active);}
+  {LogicSpec k;k.mainNs="Mods\\Controls\\main.ini";
+   k.files={{k.mainNs,"logic/0.ini","[Constants]\nglobal $ready = 1\nglobal $switch = 0\nglobal $hint = 0\n"
+     "[KeyGate]\nkey = F6\ntype = cycle\ncondition = $ready\n$switch = 0,1\n$hint = 0\n"
+     "[KeyNotify]\nkey = G\ncondition = $ready && $switch == 1\n$hint = 1\n"}};
+   k.keys={{0,"KeyGate","cycle"},{0,"KeyNotify","activate"}};
+   LogicDriver d(k);d.tick(0,0);using In=LogicDriver::KeyInput;
+   assert(d.input(k.keys[0],In::Select,1));d.tick(1,0.01);
+   assert(d.press(k.keys[1]));d.tick(2,0.02);
+   assert(d.keyStates()[1].matches&&d.keyStates()[0].current==1);
+   assert(d.input(k.keys[0],In::Select,0));d.tick(3,0.03);
+   assert(!d.keyStates()[1].matches&&d.keyStates()[0].current==0);
+  }
   {LogicSpec k;k.mainNs="Mods\\Guard\\main.ini";
    k.files={{k.mainNs,"logic/0.ini","[Constants]\nglobal $enabled = 0\nglobal $a = 0\nglobal $b = 3\n"
      "[KeyColors]\nkey = J\ntype = cycle\ncondition = $enabled == 1\n$a = 0,1,2\n$b = 3,4,5\n"}};

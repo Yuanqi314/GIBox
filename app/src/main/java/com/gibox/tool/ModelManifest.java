@@ -36,7 +36,7 @@ public final class ModelManifest {
     /** A [Key] of the model's INI logic the App can press (model.json "logic.keys", 0.7.37): with the logic core on, a
      *  press goes to the core as a key event. */
     public static final class Key {
-        public int file; public String section = "", type = ""; public boolean back, guarded;
+        public int file; public String section = "", type = ""; public boolean back, guarded, controlsGuards;
         /** Its key= values as the INI writes them (labels only: the App never reads the keyboard). */
         public final List<String> binds = new ArrayList<>();
         /** What each preset assigns (a cycle: one per position; the other types: one); empty for models before 0.7.73. */
@@ -202,14 +202,17 @@ public final class ModelManifest {
                 ModelManifest parsed = new ModelManifest();
                 readKeys(parsed, ModelConverter.logicKeys(java.util.Collections.singletonList(ModConfig.source(file))));
                 for (Key source : parsed.keys) {
-                    if (!source.guarded || !source.selectable()) continue;
+                    if (!source.controlsGuards && !source.guarded) continue;
                     for (Key old : result.keys) {
                         if (old.file != key.file || !old.section.equalsIgnoreCase(source.section)
                                 || old.presets.size() != source.presets.size()) continue;
                         boolean same = true;
                         for (int i = 0; i < old.presets.size(); i++)
                             same &= old.presets.get(i).values.equals(source.presets.get(i).values);
-                        if (same) old.guarded = true;
+                        if (same) {
+                            old.guarded |= source.guarded && source.selectable();
+                            old.controlsGuards |= source.controlsGuards;
+                        }
                     }
                 }
             } catch (Exception ignored) { /* Keep step controls for unreadable or incomplete older INIs. */ }
@@ -221,6 +224,7 @@ public final class ModelManifest {
         for (Object x : keys) {
             Map<String, Object> e = Json.obj(x, "logic.keys"); Key k = new Key();
             Object file = e.get("file");
+            k.controlsGuards = Json.bool(e.get("controlsGuards"), "logic.keys.controlsGuards", false);
             k.guarded = Json.bool(e.get("guarded"), "logic.keys.guarded", false);
             k.file = (int) Json.integer(file instanceof Integer ? ((Integer) file).doubleValue() : file, "logic.keys.file", 0, 63);
             k.section = Json.str(e.get("section"), "logic.keys.section", 256);

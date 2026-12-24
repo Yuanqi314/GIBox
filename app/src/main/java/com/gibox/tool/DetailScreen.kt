@@ -49,7 +49,7 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
     val keys = manifest?.keys.orEmpty()
     val modEnabled = mod?.converted == true && state.selected(name)
     val steps = remember(revision) { state.experiment("keySteps") }
-    val showKeyPanel = modEnabled && keys.isNotEmpty()
+    val showKeyPanel = mod?.converted == true && keys.isNotEmpty()
     val request = state.keyRequest?.takeIf { it.game == pkg && it.model == name }
     val sequence = request?.sequence ?: 0L
     if (active && modEnabled && (showKeyPanel || modelDetails?.variants != null)) LaunchedEffect(pkg, name, request, sequence) {
@@ -134,7 +134,7 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
                 }
             }
         }
-        if (showKeyPanel && manifest != null) KeyPanel(state, mod, manifest, steps)
+        if (showKeyPanel && manifest != null) KeyPanel(state, mod, manifest, steps, modEnabled && state.enabled)
         Group(title = "其他") {
             val record = modelDetails?.record
             if (record != null) {

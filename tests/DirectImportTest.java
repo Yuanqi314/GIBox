@@ -47,6 +47,17 @@ public final class DirectImportTest {
         require(!Importer.pendingConversion(geometry,models)&&original.equals(ModLibrary.signature(source)),
                 "folder conversion changed the source or left it pending");
     }
+    private static void capturedLayouts(File dir) throws Exception {
+        List<String> color=Arrays.asList("Diffuse","12345678"),light=Arrays.asList("LightMap","87654321");
+        Object a=Json.of("ib","abcd1234","indexes",Arrays.asList(0,3,6),
+                "textures",Arrays.asList(Arrays.asList(light,color),Arrays.asList(color,light),Arrays.asList(light,light)));
+        Object b=Json.of("ib","abcd1234","indexes",Collections.singletonList(3),
+                "textures",Collections.singletonList(Arrays.asList(light,color)));
+        write(dir,"pc-hashes.json",Json.write(Json.of("characters",Collections.singletonList(
+                Json.of("name","Synthetic","avatar",0,"components",Arrays.asList(a,b))))));
+        require(ModTargets.index(dir).materialLayouts.equals(Collections.singletonMap("abcd1234#0",Arrays.asList("lightmap","diffuse"))),
+                "only unambiguous complete material layouts should survive");
+    }
     private static void allIb(File assets) throws Exception {
         ModTargets.Index index=ModTargets.index(assets);
         Map<String,Object> db=Json.obj(Json.read(new File(assets,"pc-hashes.json"),8L<<20),"PC");
@@ -187,6 +198,7 @@ public final class DirectImportTest {
         allIb(assets);
         File root=Files.createTempDirectory("gibox-direct-import").toFile();
         try {
+            capturedLayouts(new File(root,"PC layouts"));
             pendingFolders(new File(root,"Pending folders"));
             iniBundles(root,assets);
             mixedCategories(root);

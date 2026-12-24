@@ -98,6 +98,7 @@ public final class ModelConverter {
         Map<String,String[]> pcSkin = Collections.emptyMap();
         final Set<String> rigidHashes=new HashSet<>();
         final Map<String,Integer> auxiliaryDraws=new HashMap<>();
+        final Map<String,int[]> materialLayouts=new HashMap<>();
         /** The 3DMigoto backend's draws per assignment (coreDraws); resolve uses them instead of the converter's own. */
         Map<Map<String,Integer>,List<Draw>> coreDraws=null;
         final List<Draw> runtimeDraws=new ArrayList<>();
@@ -1430,7 +1431,7 @@ public final class ModelConverter {
         }
     }
     static void indexMaterialLayouts(Ini ini,Options o){
-        if(o.auxiliarySlots.isEmpty())return;
+        if(o.auxiliarySlots.isEmpty()&&o.materialLayouts.isEmpty())return;
         for(Section section:ini.sections.values()){
             if(!lower(section.name).startsWith("textureoverride"))continue;
             String hash="",first="";
@@ -1439,6 +1440,9 @@ public final class ModelConverter {
                 if(field[0].equals("hash"))hash=lower(field[1]);
                 if(field[0].equals("match_first_index"))first=field[1].trim();
             }
+            List<String> roles=o.materialLayouts.get(hash+"#"+first);
+            if(roles!=null)ini.materialLayouts.put(lower(section.name),new int[]{
+                roles.indexOf("diffuse"),roles.indexOf("lightmap"),roles.indexOf("normal")});
             Integer mask=o.auxiliarySlots.get(hash+"#"+first);
             if(mask!=null)ini.auxiliaryDraws.put(lower(section.name),mask);
         }
@@ -1446,14 +1450,18 @@ public final class ModelConverter {
     // Register layout at the call site. Public material calls snapshot their
     // own arguments, so later PS rebinds must not overwrite the snapshot.
     private static final int[] BASIC_SLOTS={0,1,-1}, NORMAL_SLOTS={1,2,0}, EXTENDED_SLOTS={2,3,0};
-    private static int[] materialSlots(int mask,boolean orfix,int auxiliary){
+    private static int[] materialSlots(int mask,boolean orfix,int auxiliary,int[] captured){
+        if(!orfix&&captured!=null&&mask==(captured[2]<0?3:7))return captured;
         if(!orfix&&(mask&7)==7&&(mask&auxiliary)==mask)return BASIC_SLOTS;
         if(orfix&&(mask&12)==12)return EXTENDED_SLOTS;
         if((mask&6)==6||(orfix&&(mask&4)!=0))return NORMAL_SLOTS;
         return BASIC_SLOTS;
     }
     static String materialRole(int mask,boolean orfix,int slot,int auxiliary){
-        int[] layout=materialSlots(mask,orfix,auxiliary);
+        return materialRole(mask,orfix,slot,auxiliary,null);
+    }
+    static String materialRole(int mask,boolean orfix,int slot,int auxiliary,int[] captured){
+        int[] layout=materialSlots(mask,orfix,auxiliary,captured);
         if(slot==layout[0])return "diffuse";
         if(slot==layout[1])return "lightmap";
         if(slot>=0&&slot==layout[2])return "normal";
@@ -1474,7 +1482,7 @@ public final class ModelConverter {
             if(!unbound(ref)){slots[slot]=ref;mask|=1<<slot;}
         }
         int auxiliary=ini.auxiliaryDraws.isEmpty()?0:ini.auxiliaryDraws.getOrDefault("textureoverride"+lower(d.part),0);
-        int[] layout=materialSlots(mask,orfix,auxiliary);
+        int[] layout=materialSlots(mask,orfix,auxiliary,ini.materialLayouts.get("textureoverride"+lower(d.part)));
         String[] gimi={"mat-diffuse","mat-lightmap","mat-normalmap","mat-natlanglow","mat-natlantattoo"};
         Resource[] out=new Resource[gimi.length];
         for(int k=0;k<out.length;k++){
@@ -3057,21 +3065,38 @@ public final class ModelConverter {
      *  alone; one preset for the other types), with "special" when that preset has a condition or a run (then choosing
      *  it directly may not equal stepping to it, and the App only steps). A section without key= or back= is not a key. */
     static List<Object> logicKeys(List<String> texts){List<Object> out=new ArrayList<>();Set<String> seen=new HashSet<>();
-        for(int i=0;i<texts.size();i++){String section=null;Map<String,String> first=new LinkedHashMap<>();List<String> binds=new ArrayList<>();boolean back=false;
+        for(int i=0;i<texts.size();i++){
+            // Only compare local variable names within the same INI.
+            Map<String,Integer> readers=new HashMap<>();
+            Map<String,List<Map<String,Object>>> writers=new HashMap<>();
+            String section=null;Map<String,String> first=new LinkedHashMap<>();List<String> binds=new ArrayList<>();boolean back=false;
             for(String raw:(texts.get(i)+"\n[]").split("\r?\n")){String line=raw.trim();
                 if(line.startsWith("[")&&line.endsWith("]")){
                     if(section!=null&&(!binds.isEmpty()||back)&&out.size()<256&&seen.add(i+"|"+lower(section))){
                         String t=first.getOrDefault("type","activate");if(!t.equals("cycle")&&!t.equals("toggle")&&!t.equals("hold"))t="activate";
                         Map<String,Object> k=Json.of("file",i,"section",section,"type",t);if(back&&t.equals("cycle"))k.put("back",true);
                         k.put("bind",new ArrayList<Object>(binds.subList(0,Math.min(binds.size(),8))));k.put("presets",keyPresets(first,t.equals("cycle")));
-                        // One external switch can guard a direct selection. Per-position conditions and runs still step.
-                        String guard=first.getOrDefault("condition","");
-                        if(t.equals("cycle")&&first.getOrDefault("run","").isEmpty()&&guard.matches("\\$[a-zA-Z_0-9]+\\s*==\\s*-?\\d+")
-                                &&!first.containsKey(lower(guard.substring(0,guard.indexOf('=')).trim())))k.put("guarded",true);
+                        String guard=lower(first.getOrDefault("condition",""));
+                        Matcher refs=CONDITION_VAR.matcher(guard);
+                        Set<String> inputs=new HashSet<>();
+                        while(refs.find())inputs.add(refs.group());
+                        for(String v:inputs)readers.merge(v,1,Integer::sum);
+                        // A common external guard is still evaluated by the engine on every selection.
+                        if(t.equals("cycle")&&first.getOrDefault("run","").isEmpty()&&!inputs.isEmpty()
+                                &&Collections.disjoint(inputs,first.keySet())
+                                &&CONDITION_VAR.matcher(guard).replaceAll("0").matches("[\\s0-9.()!<>=&|+\\-]+"))k.put("guarded",true);
+                        if(t.equals("cycle")||t.equals("toggle"))for(String v:first.keySet())
+                            if(v.startsWith("$")&&!inputs.contains(v)&&(t.equals("toggle")||first.get(v).contains(",")))
+                                writers.computeIfAbsent(v,ignored->new ArrayList<>()).add(k);
                         out.add(k);}
                     String n=line.substring(1,line.length()-1).trim();section=n.length()>3&&lower(n).startsWith("key")&&n.length()<=256&&!n.matches(".*[\\\\\\[\\]].*")?n:null;first=new LinkedHashMap<>();binds=new ArrayList<>();back=false;continue;}
                 if(section==null||line.startsWith(";"))continue;int eq=line.indexOf('=');if(eq<0)continue;String k=lower(line.substring(0,eq).trim()),v=line.substring(eq+1).trim();
-                if(k.equals("key")){if(!v.isEmpty()&&v.length()<=64)binds.add(v);}else if(k.equals("back"))back=true;else first.putIfAbsent(k,k.equals("type")?lower(v):v);}}
+                if(k.equals("key")){if(!v.isEmpty()&&v.length()<=64)binds.add(v);}else if(k.equals("back"))back=true;else first.putIfAbsent(k,k.equals("type")?lower(v):v);}
+            for(Map.Entry<String,List<Map<String,Object>>> e:writers.entrySet()){
+                int count=readers.getOrDefault(e.getKey(),0);
+                if(count>0)for(Map<String,Object> key:e.getValue())key.put("controlsGuards",true);
+            }
+        }
         return out;}
     // XXMI keeps the previous cell when a shorter column runs out, including an explicit blank.
     private static String cycleCell(List<String> column,int i){return column.get(Math.min(i,column.size()-1)).trim();}
@@ -3259,6 +3284,7 @@ public final class ModelConverter {
         public Options deviceRenderers(Map<String,String> m){deviceRenderers=new HashMap<>();if(m!=null)for(Map.Entry<String,String> e:m.entrySet())deviceRenderers.put(lower(e.getKey()),e.getValue());return this;}
         public List<Object> sceneTargets=new ArrayList<>();boolean gpuScene=false,indexedVulkan=false,resourceOnly=false,allTextureInis=false,sharedIni=false;
         Map<String,Integer> auxiliarySlots=Collections.emptyMap();
+        Map<String,List<String>> materialLayouts=Collections.emptyMap();
         Map<String,String[]> pcSkin=Collections.emptyMap();
         Map<String,Integer> pcMatrixViews=Collections.emptyMap();
         Map<String,Integer> deviceBones=Collections.emptyMap();
@@ -3550,15 +3576,18 @@ public final class ModelConverter {
                     for(String choice:choices)destinations.merge(choice,bit,(previous,slot)->previous|slot);
                     materialMask|=bit;
                     if(!path.isEmpty()&&!filters.isEmpty()){
-                        Matcher eq=FILTER_TEST.matcher(path.peek());
-                        if(eq.matches()&&k.equals(sampled.getOrDefault(eq.group(1),eq.group(1)))){
+                        // A tag test may wrap a second condition choosing between
+                        // two views of the same channel. Conflicting tags stay ambiguous.
+                        for(String guard:path){
+                            Matcher eq=FILTER_TEST.matcher(guard);
+                            if(!eq.matches()||!k.equals(sampled.getOrDefault(eq.group(1),eq.group(1))))continue;
                             int channels=filters.getOrDefault(Float.parseFloat(eq.group(2)),0);
                             for(String choice:choices)ini.filterChannels.merge(choice,channels,(left,right)->left|right);
                         }
                     }
                 }else if(k.equals("run")&&MATERIAL_CALLS.containsKey(v))return null;
             }
-            int[] layout=materialSlots(materialMask,false,ini.auxiliaryDraws.getOrDefault(entry.getKey(),0));
+            int[] layout=materialSlots(materialMask,false,ini.auxiliaryDraws.getOrDefault(entry.getKey(),0),ini.materialLayouts.get(entry.getKey()));
             for(Map.Entry<String,Integer> destination:destinations.entrySet()){
                 int roles=0;
                 for(int i=0;i<3;i++)if(layout[i]>=0&&(destination.getValue()&(1<<layout[i]))!=0)roles|=1<<i;

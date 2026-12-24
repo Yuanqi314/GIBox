@@ -33,6 +33,11 @@ public final class ConversionTest {
             check(ModConfig.conversionSource(conflict).equals(conflict));
             check(ModConfig.conversionSource(typo+typo).equals(typo+typo));
             // Auxiliary PC registers do not displace the base color or mask.
+            int[] swapped={1,0,-1};
+            check("diffuse".equals(ModelConverter.materialRole(3,false,1,0,swapped)));
+            check("lightmap".equals(ModelConverter.materialRole(3,false,0,0,swapped)));
+            check("diffuse".equals(ModelConverter.materialRole(1,false,0,0,swapped)));
+            check("normal".equals(ModelConverter.materialRole(7,true,0,0,new int[]{2,0,1})));
             check("diffuse".equals(ModelConverter.materialRole(15,false,0,15)));
             check("lightmap".equals(ModelConverter.materialRole(7,false,1,15)));
             check("unknown".equals(ModelConverter.materialRole(7,false,2,7)));

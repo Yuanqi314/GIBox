@@ -322,6 +322,7 @@ public final class Importer {
         ModTargets.Index resourceIndex=ModTargets.index(shared);
         options.deviceBones=resourceIndex.deviceBones;
         options.auxiliarySlots=resourceIndex.auxiliarySlots;
+        options.materialLayouts=resourceIndex.materialLayouts;
         options.pcSkin=resourceIndex.skin;options.pcMatrixViews=resourceIndex.pcMatrixViews;
         options.lodTargets=ModTargets.lodTargets(ini,resourceIndex);
         options.pcTextures(DeviceHashes.pcTextures(shared));
@@ -399,7 +400,10 @@ public final class Importer {
         ModelConverter.Options opt = new ModelConverter.Options().mapping(o.containsKey("map") ? o.get("map") : "").variants(true).replace(true).fallback("Body").ini(ini);
         opt.indexedVulkan=true;
         opt.review=review;
-        if(review!=null)opt.deviceBones=ModTargets.index(sharedDir).deviceBones;
+        ModTargets.Index resourceIndex=ModTargets.index(sharedDir);
+        if(review!=null)opt.deviceBones=resourceIndex.deviceBones;
+        opt.materialLayouts=resourceIndex.materialLayouts;
+        opt.auxiliarySlots=resourceIndex.auxiliarySlots;
         opt.shaderLibraryRoot=sharedDir;
         File modLibrary=mod.getAbsoluteFile().getParentFile();
         if(modLibrary!=null&&modLibrary.getParentFile()!=null&&Control.mods(modLibrary.getParentFile()).equals(modLibrary)){

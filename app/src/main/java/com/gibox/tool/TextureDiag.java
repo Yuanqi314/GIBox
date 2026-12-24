@@ -54,7 +54,7 @@ final class TextureDiag {
     // Only project ordinary IB overrides. A raw SRV on an arbitrary shader has
     // no universal semantic. Ambiguous writes stay on the original INI route.
     @SuppressWarnings("unchecked")
-    private static void slotRoles(List<Object> textures,List<Object> runs,int auxiliary) {
+    private static void slotRoles(List<Object> textures,List<Object> runs,int auxiliary,int[] captured) {
         Map<String,Integer> masks=new HashMap<>();
         Set<String> nn=new HashSet<>(),or=new HashSet<>();
         for(Object raw:runs){
@@ -79,9 +79,9 @@ final class TextureDiag {
             if(basic&&extended)continue;
             int mask=masks.getOrDefault("",0)|masks.getOrDefault(when,0);
             int slot=key.charAt(4)-'0';
-            String role=ModelConverter.materialRole(basic?3:mask,extended,slot,auxiliary);
+            String role=ModelConverter.materialRole(basic?3:mask,extended,slot,auxiliary,basic?null:captured);
             if(when.isEmpty()&&!basic){
-                for(int branch:layouts)if(!role.equals(ModelConverter.materialRole(mask|branch,extended,slot,auxiliary))){
+                for(int branch:layouts)if(!role.equals(ModelConverter.materialRole(mask|branch,extended,slot,auxiliary,captured))){
                     role="unknown";break;
                 }
             }
@@ -135,7 +135,7 @@ final class TextureDiag {
             long firstIndex = -1; if (first != null) try { firstIndex = Long.parseLong(first); } catch (NumberFormatException e) { firstIndex = -2; }
             String kind = textures.isEmpty() ? "control" : firstIndex >= 0 ? "segment" : firsts.containsKey(hash) ? "whole-ib" : "hash-unknown";
             if(lower(s.name).startsWith("textureoverride")&&!r.containsKey("matchVulkan")&&draws.isEmpty()&&
-               (kind.equals("segment")||kind.equals("whole-ib")))slotRoles(textures,runs,ini.auxiliaryDraws.getOrDefault(lower(s.name),0));
+               (kind.equals("segment")||kind.equals("whole-ib")))slotRoles(textures,runs,ini.auxiliaryDraws.getOrDefault(lower(s.name),0),ini.materialLayouts.get(lower(s.name)));
             String evidence = hash.isEmpty() ? "no hash" : firsts.containsKey(hash) ? "match_first_index is used with this hash in this INI (GIMI uses it on index-buffer overrides)" : "nothing in the INI tells an index-buffer, vertex-buffer or texture hash apart";
             boolean textureName = lower(part).matches(".*(diffuse|lightmap|normalmap|shadowramp)$") || textures.stream().anyMatch(t -> "this".equals(((Map<?, ?>) t).get("slot")));
             r.put("section", s.name); r.put("part", part); r.put("hint", lower(hint)); r.put("slotLetter", slotLetter); r.put("hash", hash);

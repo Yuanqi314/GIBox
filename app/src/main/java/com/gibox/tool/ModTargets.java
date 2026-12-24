@@ -58,6 +58,7 @@ public final class ModTargets {
         // Only non-conflicting PC draw layouts with auxiliary textures after
         // Diffuse/LightMap. Extra registers need not imply a leading normal.
         final Map<String,Integer> auxiliarySlots=new HashMap<>();
+        final Map<String,List<String>> materialLayouts=new HashMap<>();
         // A recorded Android palette is a candidate for opt-in repair only, never proof of PC zero reads.
         final Map<String,Integer> deviceBones=new HashMap<>();
 
@@ -124,6 +125,19 @@ public final class ModTargets {
                         long first=num(indexes.get(row),-1);
                         if(first<0)continue;
                         List<?> slots=array(layouts.get(row));
+                        // A PC capture records the register order per IB segment.
+                        // Never transfer this to another range or an ambiguous entry.
+                        List<String> order=new ArrayList<>();
+                        for(Object slot:slots){
+                            List<?> pair=array(slot);
+                            if(pair.size()!=2)break;
+                            String role=lower(str(pair.get(0)));
+                            if(role.equals("normalmap"))role="normal";
+                            if(order.contains(role)||!role.matches("diffuse|lightmap|normal"))break;
+                            order.add(role);
+                        }
+                        if(order.size()!=slots.size()||!order.contains("diffuse")||!order.contains("lightmap"))order.clear();
+                        materialLayouts.merge(ib+"#"+first,order,(a,b)->a.equals(b)?a:Collections.emptyList());
                         int mask=0;
                         for(int n=0;n<Math.min(4,slots.size());n++){
                             List<?> entry=array(slots.get(n));
@@ -142,6 +156,7 @@ public final class ModTargets {
                 }
             }
             auxiliarySlots.values().removeIf(mask->mask<7);
+            materialLayouts.values().removeIf(List::isEmpty);
             for(String ib:ambiguousSkin){skin.remove(ib);pcMatrixViews.remove(ib);}
             pcMatrixViews.values().removeIf(n->n==0);
         }

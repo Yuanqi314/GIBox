@@ -739,6 +739,7 @@ class AppState private constructor(private val context: Context) {
     }
     private fun sendKey(mod: Importer.Mod, key: ModelManifest.Key, back: Boolean = false, select: Int = -1, hold: String? = null) {
         if (!enabled && hold != "up") { notifyUser("请先开启 MOD 总开关"); return }
+        if (!selected(mod.name) && hold != "up") { notifyUser("请先启用此 MOD"); return }
         val request = KeyRequest(game, mod.name, key.file, key.section, select)
         keyRequest = request
         var sent = 0L

@@ -76,7 +76,11 @@ private fun KeyAction(label: String, modifier: Modifier = Modifier, click: () ->
 private fun ShortcutMenu(keys: List<ModelManifest.Key>, press: (ModelManifest.Key) -> Unit) {
     val options = remember(keys) {
         keys.filter { it.type != "hold" && bindLabel(it).isNotEmpty() }
-            .distinctBy(::shortcut).map { it to bindLabel(it) }
+            .sortedByDescending { it.controlsGuards }
+            .groupBy(::shortcut).values.map { group ->
+                val entry = group.first()
+                entry to if (group.size == 1) "${keyName(entry)} · ${bindLabel(entry)}" else bindLabel(entry)
+            }
     }
     if (options.isEmpty()) return
     val anchor = rememberCouiMenuAnchor()
@@ -150,10 +154,10 @@ private fun CycleRow(state: AppState, mod: Importer.Mod, entry: ModelManifest.Ke
 }
 
 @Composable
-internal fun KeyPanel(state: AppState, mod: Importer.Mod, manifest: ModelManifest, steps: Boolean) {
+internal fun KeyPanel(state: AppState, mod: Importer.Mod, manifest: ModelManifest, steps: Boolean, enabled: Boolean) {
     val keys = manifest.keys
-    val states by remember(state, mod.name) {
-        derivedStateOf(structuralEqualityPolicy()) { state.status.keys[mod.name] }
+    val states by remember(state, mod.name, enabled) {
+        derivedStateOf(structuralEqualityPolicy()) { if (enabled) state.status.keys[mod.name] else null }
     }
     val snapshots = remember(states, keys) {
         val named = states.orEmpty().associateBy { it.file to it.section.lowercase() }
@@ -165,12 +169,13 @@ internal fun KeyPanel(state: AppState, mod: Importer.Mod, manifest: ModelManifes
     val primary = remember(rows, snapshots) {
         // Do not remove a held control from composition when an INI guard changes.
         val (holds, other) = rows.partition { it is Single && it.key.type == "hold" }
-        val available = other.filterNot { it is Single && snapshots[it.index]?.available == 0 }
+        val (switches, rest) = other.partition { it is Single && it.key.controlsGuards }
+        val available = rest.filterNot { it is Single && snapshots[it.index]?.available == 0 }
         val (ready, unknown) = available.partition { it !is Single || snapshots[it.index]?.available == 1 }
-        (holds + ready + unknown).take(4)
+        (holds + switches + ready + unknown).take(4)
     }
     val shown = if (more) primary + rows.filterNot { it in primary } else primary
-    val feedback = keyFeedback(state, mod.name)
+    val feedback = if (enabled) keyFeedback(state, mod.name) else "启用 MOD 后可操作"
     Group(title = "数字切换", footer = feedback, headerActions = {
         ShortcutMenu(keys) { state.pressKey(mod, it) }
     }) {
