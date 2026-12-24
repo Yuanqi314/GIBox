@@ -6360,6 +6360,26 @@ static void skinBranchTrial(){
  std::cout<<"Vulkan gated branches: PASS (validated kernels, range checks, shared two-sided composition, fallback)\n";
 }
 static void skinMorphTrial(){
+ {
+  IniGeometry asset;asset.indexWidth=2;asset.texels=true;asset.bytes={0,0,3,0};
+  migoto::DrawArguments point{false,1,1,1,0,0};
+  assert(probeVertex(asset,{10,14},point)&&point.first==3);
+  point.first=1;assert(!probeVertex(asset,{10,13},point));
+  asset.indexWidth=4;asset.bytes={0,0,0,0,2,0,0,0};
+  assert(probeVertex(asset,{10,14},point)&&point.first==2);
+  assert(!probeVertex(asset,{10,14},point));
+  auto device=std::make_unique<TintDevice>();device->singleSkinQueue=true;device->renderFrame=4;
+  TintCmd recorded;
+  auto first=std::make_shared<uint64_t>(0),second=std::make_shared<uint64_t>(0);
+  recorded.depthWrites.push_back({fake<VkImageView>(1),first,SIZE_MAX});
+  publishDepth(*device,recorded,true);assert(*first==5);
+  recorded.depthWrites.front().publication=second;
+  publishDepth(*device,recorded,true);assert(!*first&&*second==5);
+  recorded.depthWrites.front().gate=0;
+  publishDepth(*device,recorded,true);assert(!*second);
+  recorded.depthWrites.front().gate=SIZE_MAX;
+  publishDepth(*device,recorded,false);assert(!*second);
+ }
  auto prior=std::move(sharedSkins);
  auto copies=cmdCopyBuffer.exchange(fake<CmdCopyBuffer>(42));
  const bool hot=T().hotReload;T().hotReload=true;

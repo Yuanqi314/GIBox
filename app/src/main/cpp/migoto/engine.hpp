@@ -69,6 +69,8 @@ struct Ref {
  uint64_t owner=0;
  AttachmentRef attachment{};
  std::shared_ptr<const void> attachmentLease{};
+ // A private snapshot is not visible until the producing command buffer is submitted.
+ std::shared_ptr<uint64_t> depthPublication{};
  BufferRef buffer{};
  std::shared_ptr<const void> bufferLease{};
  uint64_t bindingVersion=0;
@@ -320,6 +322,7 @@ struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool auto
  std::optional<std::array<uint32_t,2>> viewport{};
  std::map<std::pair<int,char>,float> shaderParams{};
  ShaderRegexInputs shaderRegex{};
+ bool probePoint=false;
  bool autoVertices()const{return kind=="draw"&&automatic;}
  bool scopedNonIndexed()const{
   return !shaderStack.empty()&&!automatic&&!fromCaller&&(kind=="draw"||kind=="drawinstanced");
@@ -366,6 +369,7 @@ struct AttachmentClear {
  std::string where;
  Ref buffer{};
  uint32_t bufferPattern=0;
+ bool privateScratch=false;
 };
 struct ResourceCopy {
  Ref source,destination;
@@ -588,12 +592,12 @@ struct KeySection {
 
 struct PackedDrawPolicy {
  std::set<const Command*> omit,optionalFilters;
- std::map<const CommandList*,std::string> unavailableProbes;
+ std::map<const CommandList*,std::string> probeTargets;
  std::map<const Command*,std::pair<unsigned,float>> materialSelectors;
 };
 struct RunState:Context {
  const PackedDrawPolicy* packedPolicy=nullptr;
- bool optionalFilter=false;
+ bool optionalFilter=false,probe=false;
  Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;bool diffuseTarget=false;
  DrawUndo* undo=nullptr;
  bool observing=false,afterCaller=false;
@@ -1281,13 +1285,29 @@ struct Assign:Command {Kind kind()const override{return Kind::Assign;}Var* var=n
   if(s.undo){s.undo->vars.try_emplace(var,var->value);}
   float b=var->value;var->value=v;s.e.note(Event::Assign,where,var->name,b,v);if(v!=b){s.e.dirty(var);}}};
 struct ElsePlaceholder:Command {Kind kind()const override{return Kind::Else;}void run(RunState&)override{}};
+inline void resourceUnsupported(RunState&,const std::string&,const char*);
 struct If:Command {Kind kind()const override{return Kind::If;}Expression cond;CommandList truePre,truePost,falsePre,falsePost;bool preDone=false,postDone=false,elseIf=false,nested=false;std::string where;
  void run(RunState& s)override{bool yes=cond(s)!=0;if(s.e.trace)s.e.note(Event::Branch,where,line+(yes?" : true":" : false"),0,yes);
   CommandList& l=yes?(s.post?truePost:truePre):(s.post?falsePost:falsePre);
-  if(s.packedPolicy&&!s.packedPolicy->unavailableProbes.empty()){
-   const auto probe=s.packedPolicy->unavailableProbes.find(&l);
-   if(probe!=s.packedPolicy->unavailableProbes.end()){
-    s.result->omittedComposites.push_back(probe->second);return;
+  if(s.packedPolicy&&!s.packedPolicy->probeTargets.empty()){
+   const auto probe=s.packedPolicy->probeTargets.find(&l);
+   if(probe!=s.packedPolicy->probeTargets.end()){
+    const auto& name=probe->second;
+    const auto* def=s.e.resourceDefinition(name);
+    if(!s.draw||!s.draw->deformSkin||!s.draw->presentTarget||!def||s.localTarget){
+     s.result->omittedComposites.push_back(name+"：Geometry Shader 探针缺少可用的蒙皮输入或独立附件");return;
+    }
+    auto image=s.draw->presentTarget(s.e.runtimeResourceScope(),*def);
+    if(image.error||image.ref.kind!=Ref::Attachment||!image.ref.attachmentLease){
+     resourceUnsupported(s,name,image.error?image.error:"探针附件未就绪");return;
+    }
+    // Keep scratch GS/CS slots (including explicit post unbinds) local.
+    // Named resources and the simulation's global flags still escape.
+    auto local=*s.bindings;auto* outer=s.bindings;s.bindings=&local;
+    s.localTarget=&name;s.localImage=&image.ref;s.probe=true;
+    s.e.runList(l,s,false);
+    s.localTarget=nullptr;s.localImage=nullptr;s.probe=false;s.bindings=outer;
+    return;
    }
   }
   s.e.runList(l,s,false);}};
@@ -1756,6 +1776,7 @@ struct ClearAttachment:Command {
    op.beforeDraw=s.result->draws.size();
    op.order=s.result->nextAttachmentOrder();
    op.afterCaller=s.afterCaller;
+   op.privateScratch=s.probe&&s.localTarget&&slot==*s.localTarget;
    s.result->clears.push_back(std::move(op));
    return;
   }
@@ -1935,7 +1956,11 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   if(live&&has(CopySetViewport)&&r.kind!=Ref::Null){
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 后端仅支持 Present 交换链目标的 set_viewport");return;
   }
-  const bool attachmentCopy=live&&dstResource&&r.kind==Ref::Attachment&&(plainCopy()||(resolve&&!description));
+  const bool snapshot=s.probe&&live&&dstResource&&from=="od"&&has(CopyReference);
+  if(snapshot&&(r.kind!=Ref::Attachment||r.attachmentLease)){
+   resourceUnsupported(s,where,"探针需要当前绘制的原生深度附件");return;
+  }
+  const bool attachmentCopy=live&&dstResource&&r.kind==Ref::Attachment&&(snapshot||plainCopy()||(resolve&&!description));
   bool bufferOperation=false;
   // File assets are immutable seeds. A UAV reference materialises a private instance;
   // an explicit slot copy is independent of the source resource's mutable identity.
@@ -2016,6 +2041,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    scope.ownAllocation(allocation.ref);
    if(attachmentCopy){
     if(r.attachment==allocation.ref.attachment){resourceUnsupported(s,where,"附件不能复制到自身");return;}
+    if(snapshot)allocation.ref.depthPublication=std::make_shared<uint64_t>(0);
     s.result->copies.push_back({r,allocation.ref,s.afterCaller,s.result->draws.size(),
                                 s.result->nextAttachmentOrder(),where,resolve});
    }
@@ -2062,7 +2088,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
  std::string argumentBuffer;
- void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;
+ void run(RunState& s)override{IssuedDraw d;d.probePoint=s.probe&&type=="drawindexed";d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;
   // XXMI DrawCommand::eval_args converts the final expression result to INT.
   // Indirect arguments here are byte offsets, checked separately below.
   for(auto& a:args){

@@ -750,8 +750,14 @@ using SkinQuery=std::pair<VkQueryPool,uint32_t>;
 constexpr size_t maxSkinQueries=8192;
 std::atomic<bool> skinQueriesSeen{false};
 struct TintCmd {
+ struct DepthWrite {
+  VkImageView view;
+  std::shared_ptr<uint64_t> publication;
+  size_t gate;
+ };
  VkCommandPool pool{};
  VkCommandBufferLevel level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+ std::vector<DepthWrite> depthWrites{};
  VkPipeline pipeline{};VkPipelineLayout layout{};VkDescriptorSet set{};
  VkPipelineLayout sampledLayout{};std::array<VkDescriptorSet,8> sampledSets{};
  uint32_t graphicsSetsUsed=0;
@@ -2462,6 +2468,7 @@ struct TintDevice {
  std::map<attachments::ImageSpec,VkDeviceSize> temporaryRequirements;
  std::set<VkFormat> filterableTemporaryAttachments;
  std::map<VkImageView,VkImageView> temporaryDepthViews;
+ std::map<VkImageView,std::weak_ptr<uint64_t>> publishedDepth;
  uint64_t temporaryImageBytes=0;
  std::map<VkDescriptorSet,TintSet> sets;
  std::map<VkImageView,TintImg> images;
@@ -3800,6 +3807,7 @@ void evictImages(VkDevice device,TintDevice& dev,const CommandPins& pins,uint64_
 }
 void releaseTemporaryImage(VkDevice device,TintDevice& dev,const TextureGpu& image){
  if(!image.view)return;
+ dev.publishedDepth.erase(image.view);
  const auto depth=dev.temporaryDepthViews.extract(image.view);
  for(auto& [set,clone]:dev.clones){
   if(std::find(clone.views.begin(),clone.views.end(),image.view)!=clone.views.end()||
@@ -5725,6 +5733,17 @@ void reportBlendOrder(TintDevice& device,VkPipeline pipeline,unsigned profile,un
  T().noteTextureEvent("vulkan-blend-order","profile="+std::to_string(profile)+" slot="+std::to_string(slot)+
                       " pipeline="+std::to_string(gpuHandle(pipeline))+" "+event);
 }
+void publishDepth(TintDevice& dev,const TintCmd& recorded,bool supported){
+  for(const auto& write:recorded.depthWrites){
+   auto& latest=dev.publishedDepth[write.view];
+   if(auto prior=latest.lock())*prior=0;
+   latest=write.publication;
+   const auto& predicates=recorded.skinGates;
+   const bool valid=write.gate==SIZE_MAX||(predicates&&write.gate<predicates->gates.size()&&predicates->gates[write.gate].replacement);
+   *write.publication=supported&&valid&&dev.singleSkinQueue?dev.renderFrame+1:0;
+  }
+}
+
 void submittedCommand(VkQueue queue,VkCommandBuffer command,bool supported,SkinSubmitStamp stamp){
  if(T().gpuBuffersEnabled()){
   std::vector<ms::vkcap::VertexObservation> observations;
@@ -5738,6 +5757,8 @@ void submittedCommand(VkQueue queue,VkCommandBuffer command,bool supported,SkinS
  if(T().skinnedModel)tintObserve([&](auto& s){auto q=s.queues.find(queue);if(q==s.queues.end())return;
   auto& dev=s.devices.at(q->second.first);if(!dev.upload.queued||dev.upload.usedFamily!=q->second.second)return;
   auto it=s.commands.find(command);if(it==s.commands.end()||it->second.first!=q->second.first)return;
+  const auto& recorded=it->second.second;
+  publishDepth(dev,recorded,supported);
   if(it->second.second.waitsForHost){T().skinHostSync(SkinSync::HostWait);}
   for(auto b:it->second.second.skinProduced){auto o=dev.skin.output.find(b);if(o!=dev.skin.output.end())o->second.queued=true;}
   for(const auto& [buffer,source]:it->second.second.skinSources){
@@ -7829,6 +7850,7 @@ const char* checkAttachmentCopy(TintDevice& device,const TintCmd& command,const 
 }
 bool managedAttachment(const TintDevice& device,const migoto::Ref& ref){
  if(!ref.liveOwner()||!ref.attachmentLease)return false;
+ if(ref.depthPublication&&*ref.depthPublication!=device.renderFrame+1)return false;
  const auto view=attachmentView(ref.attachment);
  const auto found=device.temporaryImageLeases.find(view);
  return found!=device.temporaryImageLeases.end()&&found->second.lock()==ref.attachmentLease&&
@@ -10913,11 +10935,15 @@ struct TimedAttachmentOperation {
  size_t beforeDraw,order;
  std::variant<attachments::Clear,RecordedAttachmentCopy,RecordedBufferCopy,RecordedBufferClear,RecordedTemporaryClear,RecordedOutputBinding> action;
  std::shared_ptr<BranchKernel> kernel{};
+ // Only isolated scratch or a read-only depth capture. Neither can
+ // publish a visible result without a successful producer submission.
+ bool privatePreparation=false;
 };
 struct AttachmentOperations {
  std::vector<TimedAttachmentOperation> before,after;
  std::vector<std::shared_ptr<const customShader::RenderTarget>> independentDraws;
  bool changesOutputs=false,preservesOutputs=false;
+ std::vector<TintCmd::DepthWrite> depthWrites{};
  bool empty()const{return before.empty()&&after.empty();}
  const AttachmentTransferScope* outputAtDraw(size_t draw,size_t preDraws,bool caller=false)const{
   const auto last=[](const auto& phase,size_t index)->const AttachmentTransferScope*{
@@ -11426,7 +11452,12 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
   requested=bound=original;
  }
  const auto scope=[&]{
-  return active?AttachmentTransferScope{active->framebuffer,recording.area,active}:
+  auto area=recording.area;
+  if(active&&active->independent){
+   const auto& extent=active->independent->layout.standaloneExtent;
+   if(extent[0])area={{0,0},{extent[0],extent[1]}};
+  }
+  return active?AttachmentTransferScope{active->framebuffer,area,active}:
                 AttachmentTransferScope{recording.framebuffer,recording.area,bind.isolatedPass?bind.isolatedPass:device.resumedPasses.at(key)};
  };
  const auto prepareTransfer=[&]()->const char*{
@@ -11439,8 +11470,21 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
    if(const char* error=requestResumePass(device,bind))return error;
    active.reset();
   }else{
-   const auto mode=allowIndependent?OutputChange::IndependentAllowed:OutputChange::Compatible;
-   const auto next=requestOutputFramebuffer(device,recording,frame->second,original,requested,mode,bool(bind.preservedPass));
+   auto next=[&]{
+    if(allowIndependent&&requested[0].attachmentLease&&
+       std::all_of(requested.begin()+1,requested.end(),[](const auto& r){return r.kind==migoto::Ref::Null;})&&
+       std::any_of(clears.begin(),clears.end(),[&](const auto& c){return c.privateScratch&&c.view==requested[0].attachment;})){
+     auto local=frame->second;
+     auto rec=recording;
+     const auto& ref=requested[0].attachment;
+     const auto* image=catalog.describe(attachmentView(ref),ref.generation);
+     if(!image)return OutputFramebuffer{{},"探针图像已失效"};
+     local.size=image->size;rec.area={{0,0},local.size};
+     return requestOutputFramebuffer(device,rec,local,{},requested,OutputChange::Composite,false);
+    }
+    const auto mode=allowIndependent?OutputChange::IndependentAllowed:OutputChange::Compatible;
+    return requestOutputFramebuffer(device,recording,frame->second,original,requested,mode,bool(bind.preservedPass));
+   }();
    if(next.error)return next.error;
    active=next.pass;
    independent|=bool(active->independent);
@@ -11615,6 +11659,19 @@ std::string prepareAttachmentOperations(TintDevice& device,const TintCmd& bind,
    }
    else if constexpr(std::is_same_v<Op,migoto::AttachmentClear>){failure=planClear(*op,phase,draw);}
    else{failure=planCopy(*op,phase,draw);}
+   if(failure.empty()&&!phase.empty()){
+    if constexpr(std::is_same_v<Op,migoto::AttachmentClear>){
+     if(op->privateScratch&&std::holds_alternative<RecordedTemporaryClear>(phase.back().action))
+      phase.back().privatePreparation=true;
+    }else if constexpr(std::is_same_v<Op,migoto::ResourceCopy>){
+     if(op->destination.depthPublication){
+      const auto* copy=std::get_if<RecordedAttachmentCopy>(&phase.back().action);
+      if(!copy||copy->sourceLease||!(copy->range.aspectMask&VK_IMAGE_ASPECT_DEPTH_BIT))return "探针深度源无效";
+      phase.back().privatePreparation=true;
+      plan.depthWrites.push_back({attachmentView(op->destination.attachment),op->destination.depthPublication,SIZE_MAX});
+     }
+    }
+   }
    return failure.empty()?std::string{}:op->where+"："+failure;
   },input);
   if(!error.empty())return error;
@@ -15231,7 +15288,7 @@ unsigned skinAttachmentEffects(const AttachmentOperations& attachments,bool prep
  unsigned effects=attachments.changesOutputs&&!attachments.preservesOutputs?skinBranchBit(SkinBranch::Output):0;
  for(const auto* phase:{&attachments.before,&attachments.after}){
   for(const auto& op:*phase){
-   if(op.kernel)continue;
+   if(op.kernel||op.privatePreparation)continue;
    if(preparing){
     if(const auto* copy=std::get_if<RecordedAttachmentCopy>(&op.action);copy&&copy->storage.valid())continue;
     if(const auto* fill=std::get_if<RecordedTemporaryClear>(&op.action);fill&&fill->storage.valid())continue;
@@ -15406,6 +15463,7 @@ bool prepareBranchEffects(VkDevice logical,TintDevice& dev,TintCmd& cmd,TintDraw
  bool ready=true;
  for(auto* phase:{&plan.attachments.before,&plan.attachments.after}){
   for(auto& op:*phase){
+   if(op.privatePreparation)continue;
    BranchRange range;
    if(const auto* copy=std::get_if<RecordedBufferCopy>(&op.action)){
     if(!copy->storage)return false;
@@ -15751,7 +15809,8 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
                                        uint32_t firstInstance,uint32_t instanceCount,migoto::DrawUndo& undo,SkinLogic*& pendingLogic,
                                        std::optional<RelatedSkinDraw>& pendingRelated,AttachmentOperations& attachments,
                                        VertexSources& vertices,const std::optional<migoto::DrawArguments>& callerGeometry,
-                                       bool deferredPose,TintDraw& plan,bool& attempt){
+                                       bool deferredPose,TintDraw& plan,bool& attempt,bool& probe){
+ const bool tryProbe=probe;probe=false;
  const bool requested=attempt;attempt=false;
  const auto& match=profile.logicPasses[hit.slot];
  if(!match.pass)return {};
@@ -15894,6 +15953,14 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
   }
  }
  attempt=draw.deformSkin;
+ if(tryProbe&&attempt&&draw.attachmentClears&&device.shaders.enabledFeatures.geometryShader){
+  draw.presentTarget=[&](uint64_t owner,const migoto::ResourceDef& def){
+   probe=true;
+   const auto spec=fixedColorSpec(def);
+   if(!spec)return migoto::AttachmentAllocation{{},"探针附件规格无法验证"};
+   return queueTemporaryImage(device,{owner,"probe:"+def.name,*spec});
+  };
+ }
  RenderPerf::Scope timing(T().perf,RenderPerf::Ini);
  auto result=driver.drawLive(match.pass->name,draw,&undo,hit.emptySegmentOnly);
  if(result.deformed.buffer&&!(iniBufferView(device,result.deformed).value_or(0)&VK_BUFFER_USAGE_VERTEX_BUFFER_BIT))return {};
@@ -15972,10 +16039,19 @@ void inheritCallerOffset(ms::LogicDriver::LiveDraw& plan,const migoto::ShaderReg
   if(request.nativeGeometry||!request.packedSignature.empty())request.issued.shaderRegex.offset=offset;
  }
 }
+bool probeVertex(const IniGeometry& ib,SkinVertices span,migoto::DrawArguments& command){
+ if((ib.indexWidth!=2&&ib.indexWidth!=4)||ib.bytes.size()%ib.indexWidth||!ib.texels||
+    command.first>=ib.bytes.size()/ib.indexWidth||command.count!=1||command.instances!=1||command.baseVertex||
+    command.firstInstance||command.indexed||span.first>=span.end)return false;
+ const auto index=ib.index(command.first);
+ if(index>=span.count())return false;
+ command.first=index;
+ return true;
+}
 TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},uint32_t firstInstance=0,const TextureDraw::Binding* overlay=nullptr,
                   uint32_t instanceCount=1,const std::optional<migoto::DrawArguments>& callerGeometry={},bool allowDeferred=true,
-                  const TextureExecution* position=nullptr,bool allowDeform=true){
- bool retry=false,published=false;
+                  const TextureExecution* position=nullptr,bool allowDeform=true,bool allowProbe=true){
+ bool retry=false,published=false,retryProbe=false;
  using ms::vkcap::SkinMiss;
  using ms::vkcap::SkinPhase;
  TintDraw result;tintObserve([&](auto& s){auto i=s.commands.find(c);if(i==s.commands.end())return;auto& state=i->second.second;
@@ -16215,6 +16291,10 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    auto commitLogic=[&]{
     if(!pendingLogic)return;
     undo->commit();
+    for(auto write:result.attachments.depthWrites){
+     if(result.gateBuffer)write.gate=state.skinGates->gates.size()-1;
+     state.depthWrites.push_back(std::move(write));
+    }
     if(pendingRelated){
      auto& cache=pendingLogic->skinPasses;
      if(cache.size()>=64){cache.erase(cache.begin());}
@@ -16267,9 +16347,10 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    size_t standaloneLayers=0;
    bool packedLayers=false;
    if(live){
-    bool attempt=allowDeform;
+    bool attempt=allowDeform,probe=allowProbe;
     selection=skinLogicDraw(d,profile,shared,c,state,source,plan.bindings,firstInstance,instanceCount,
-                            undo.emplace(),pendingLogic,pendingRelated,plan.attachments,vertices,callerGeometry,!plan.deferredSkin.empty(),plan,attempt);
+                            undo.emplace(),pendingLogic,pendingRelated,plan.attachments,vertices,callerGeometry,!plan.deferredSkin.empty(),plan,attempt,probe);
+    retryProbe=probe;
     retry=attempt;
     plan.preDraws=selection.pre;
     if(selection.signature.empty())return;
@@ -16566,7 +16647,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      }
      const bool vertexless=instance.procedural&&!selection.shaderStacks.empty()&&
       hasProceduralVertexStage(selection.shaderStacks[drawIndex],[&profile](const auto& name){return profile.modelShader(name);});
-     if(instance.procedural&&(!gpuCmdDraw.load()||(!automaticVertices&&!vertexless))){
+     if(instance.procedural&&(!gpuCmdDraw.load()||(!automaticVertices&&!vertexless&&!instance.probePoint))){
       reportSkinIni(pendingLogic,shared.profile,"蒙皮规则的非索引绘制需要不读取顶点属性的 CustomShader VS");
       return;
      }
@@ -16586,6 +16667,24 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       if(!replay->count){plan.draws.emplace_back().instances=instance;continue;}
      }
      const auto target=plan.attachments.independentDraws.empty()?nullptr:plan.attachments.independentDraws.at(drawIndex);
+     if(instance.probePoint){
+      if(!target||!target->layout.detached||!profile.shaderAssets||!plan.deformInput||!instance.procedural||
+         !upCmdBindVertexBuffers.load()||snapshot==selection.shaderResources.end()||
+         !snapshot->second.issued.viewport||target->layout.standaloneExtent!=*snapshot->second.issued.viewport||
+         std::none_of(states.begin(),states.end(),[](const auto& st){return bool(st->geometry);}))return;
+      const auto& ib=snapshot->second.issued.bindings.at("ib");
+      const auto input=profile.shaderAssets->buffers.find(ib.resource);
+      if(input==profile.shaderAssets->buffers.end()||!probeVertex(*input->second,plan.deformSpan,*instance.procedural)){
+       reportSkinIni(pendingLogic,shared.profile,"点探针缺少可确认的 IB 或顶点越界");return;
+      }
+      if(!(plan.bindings&1)||(plan.bindings&~7u)||!autoBindings.empty())return;
+      for(unsigned slot=0;slot<3;slot++)if(plan.bindings&(1u<<slot)){
+       const auto buffer=slot?plan.newVertex[slot]:bufferHandle(plan.deformInput);
+       const auto stride=slot==1?plan.attributeStride:40u;
+       if(!stride||!buffer||!plan.oldVertex[slot])return;
+       autoBindings.push_back({slot,plan.oldVertex[slot],buffer,plan.oldOffsets[slot],VkDeviceSize(plan.deformSpan.first)*stride});
+      }
+     }
      if(position&&!live){
       shader={position->pipeline,position->bindings.front()};
      }else if(!replacesShader&&drawIndex<selection.effects.size()&&selection.effects[drawIndex]){
@@ -16703,7 +16802,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
  });
  // Only retry an unpublished plan. DrawUndo has rolled back the speculative
  // INI changes and no GPU command from the failed attempt was recorded.
- if(retry&&!published)return tintDraw(c,part,shared,firstInstance,overlay,instanceCount,callerGeometry,allowDeferred,position,false);
+ if(retry&&!published)return tintDraw(c,part,shared,firstInstance,overlay,instanceCount,callerGeometry,allowDeferred,position,retryProbe,false);
  return result;
 }
 #endif

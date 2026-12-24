@@ -150,6 +150,46 @@ endif
   assert(fallback.unsupported.front().find("Geometry Shader")!=std::string::npos);
   assert(fallback.dispatches.empty()&&fallback.clears.empty()&&fallback.outputs.empty());
   assert(!layered.core().customResources.count("resourcedepth"));
+ {
+  auto live=d;live.deformSkin=true;
+  live.worldAt=[](const auto&,const std::string& dest){
+   assert(dest=="cs-cb1");
+   auto matrix=migoto::Ref::game(0);matrix.buffer={78,3,512,704,0};matrix.worldOffset=96;
+   return matrix;
+  };
+  live.bufferAt=[](const std::string& slot){return slot=="vs-cb2"?migoto::Ref::game(77):migoto::Ref{};};
+  migoto::Ref input;input.kind=migoto::Ref::Buffer;input.buffer={123,7,400,400,40};
+  input.bufferLease=std::make_shared<int>(1);live.bindings["vb0"]=input;
+  std::map<std::string,migoto::Ref> allocated;
+  live.validBuffer=[](const auto& r){return r.managed()||(r.kind==migoto::Ref::Game&&r.buffer.handle==78&&r.buffer.generation==3);};
+  live.checkBufferCopy=[](const auto&)->const char*{return nullptr;};
+  live.allocateBuffer=[&](uint64_t,const std::string& name,const migoto::Ref& src){
+   auto& ref=allocated[name];
+   if(!ref.buffer){
+    ref=input;ref.buffer=src.buffer;ref.buffer.handle=allocated.size();ref.buffer.offset=0;
+   }
+   return migoto::ResourceAllocation{ref};
+  };
+  live.declaredBuffer=[&](uint64_t,const std::string&,const migoto::BufferDeclaration& desc){
+   auto ref=input;ref.buffer={99,1,0,desc.size,desc.stride};
+   return migoto::ResourceAllocation{ref};
+  };
+  live.attachmentClears=live.shaderParams=true;
+  live.skinShaderResources=[](const auto& stack){return stack.size()==2;};
+  live.attachmentAt=[](const std::string& slot){return slot=="od"?migoto::Ref::attached({7,1}):migoto::Ref{migoto::Ref::Null,0,{}};};
+  live.describeAttachment=[](auto)->std::optional<migoto::ImageDimensions>{return migoto::ImageDimensions{16,4,1,1};};
+  live.presentTarget=[](uint64_t,const auto&){auto ref=migoto::Ref::attached({8,1});ref.attachmentLease=std::make_shared<int>(1);return migoto::AttachmentAllocation{ref};};
+  live.checkAttachmentCopy=[](const auto&)->const char*{return nullptr;};
+  live.allocateAttachment=[](uint64_t,const auto&,auto,std::string_view,bool){auto ref=migoto::Ref::attached({9,1});ref.attachmentLease=std::make_shared<int>(1);return migoto::AttachmentAllocation{ref};};
+  auto baking=layered.drawLive("Mesh",live);
+  assert(baking.unsupported.empty());
+  assert(baking.packed==2&&baking.signature==plan.signature&&baking.dispatches.size()==3);
+  assert(baking.instances.front().probePoint&&baking.instances.front().procedural);
+  assert(baking.shaderResources.at(0).issued.bindings.at("gs-t1").resource=="resourceindices");
+  assert(!baking.copies.empty()&&baking.copies.front().destination.depthPublication);
+  assert(baking.dispatches.begin()->second.bindings.at("cs-t1").attachment==migoto::AttachmentRef({8,1}));
+  assert(baking.clears.size()==1&&baking.clears.front().privateScratch);
+ }
   assert(layered.set("$extra",0)&&layered.drawLive("Mesh",d).unsupported.empty());
   // The same condition also controls a visible mesh. It cannot be isolated.
   src.insert(src.find("run = CustomShaderUpdate"),"drawindexed = 3, 0, 0\n ");

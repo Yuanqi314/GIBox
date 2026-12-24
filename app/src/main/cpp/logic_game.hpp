@@ -80,6 +80,7 @@ public:
   uint32_t count=1,first=0;
   bool fromCaller=false,callerGeometry=false;
   std::optional<migoto::DrawArguments> procedural{};
+  bool probePoint=false;
   bool packedGeometry()const{return !callerGeometry&&!procedural;}
  };
  struct ShaderDraw {migoto::IssuedDraw issued;std::vector<std::string> deferredSlots;};
@@ -170,7 +171,7 @@ public:
   liveBindings[name]=related.original;
   current[name].bindings=related.selected;}
  std::string deformationSource(const std::string& pass)const{
-  if(skinPolicy.omit.empty())return {};
+  if(skinPolicy.omit.empty()&&skinPolicy.probeTargets.empty())return {};
   const auto row=current.find(pass);
   if(row==current.end())return {};
   const auto position=row->second.bindings.find("vb0");
@@ -180,7 +181,7 @@ public:
  }
  LiveDraw drawLive(const std::string& part,const migoto::DrawInfo& d,migoto::DrawUndo* undo=nullptr,bool emptySegmentOnly=false){
   migoto::DrawUndo local;
-  const bool base=d.live&&d.packedMaterials&&(d.deformSkin||!d.bindings.count("vb0"))&&(!skinPolicy.omit.empty()||!skinPolicy.optionalFilters.empty()||!skinPolicy.unavailableProbes.empty());
+  const bool base=d.live&&d.packedMaterials&&(d.deformSkin||!d.bindings.count("vb0"))&&(!skinPolicy.omit.empty()||!skinPolicy.optionalFilters.empty()||!skinPolicy.probeTargets.empty());
   auto result=engine.draw(d,undo?undo:&local,base?&skinPolicy:nullptr);
   if(result.unsupported){
    LiveDraw fallback;
@@ -273,7 +274,7 @@ public:
    std::vector<std::string> deferred;
    const auto defer=[&](const std::string& slot){
     if(!customResources||!migoto::slotName(slot)||
-       (!migoto::startsWith(slot,"ps-")&&!migoto::startsWith(slot,"vs-")))return false;
+       (!migoto::startsWith(slot,"ps-")&&!migoto::startsWith(slot,"vs-")&&!(draw.probePoint&&migoto::startsWith(slot,"gs-"))))return false;
     deferred.push_back(slot);
     return true;
    };
@@ -311,6 +312,16 @@ public:
    if(dispatch){
     plan.dispatches.emplace(plan.total,draw);
     instance.count=0;
+   }else if(draw.probePoint){
+    auto args=draw.explicitArguments();
+    if(!d.deformSkin||!customResources||!args||!args->indexed||args->count!=1||args->instances!=1||
+       args->firstInstance||args->baseVertex||!draw.viewport||ib==draw.bindings.end()||ib->second.kind!=migoto::Ref::Mod||
+       draw.bindings.find("vb0")==draw.bindings.end()||draw.bindings.at("vb0")!=d.bindings.at("vb0"))return {};
+    for(const auto& [slot,ref]:draw.bindings)if(migoto::startsWith(slot,"gs-t")&&ref.kind!=migoto::Ref::Null){
+     if(ref!=ib->second||!defer(slot))return {};
+    }
+    // Resolve the immutable local IB at planning time, without reading back the GPU.
+    args->indexed=false;instance.procedural=args;instance.probePoint=true;
    }else if(draw.fromCaller||procedural){
     // The packed converter captures only declared MOD index ranges. With game geometry bound, the original
     // command already contains the precise first index, index count, base vertex and instance range.
@@ -353,7 +364,7 @@ public:
    // Extract only the final packed draw's file bindings, after all INI reads,
    // shader snapshots and post actions. Keep the geometry key independent of
    // which texture filter fired. Unknown references must not match a bare row.
-   if(!spec.slotMaterials.empty()&&!dispatch&&!draw.fromCaller&&!procedural){
+   if(!spec.slotMaterials.empty()&&!dispatch&&!draw.fromCaller&&!procedural&&!draw.probePoint){
     for(unsigned channel=0;channel<3;channel++){
      const auto it=draw.bindings.find("ps-t"+std::to_string(channel));
      if(it==draw.bindings.end()||it->second.kind!=migoto::Ref::Mod)continue;
@@ -447,7 +458,7 @@ public:
                        std::vector<size_t>* packedEnds=nullptr,bool* base=nullptr)const{
   auto it=spec.parts.find(part);auto own=current.find(part);if(it==spec.parts.end()||(!live&&own==current.end()))return "?";
   const auto& r=live?*live:own->second;std::vector<const migoto::IssuedDraw*> drawn;
-  for(auto& d:r.draws){if(!d.fromCaller&&!d.scopedNonIndexed()&&!d.autoVertices()&&d.kind!="dispatch"&&!emptyIndexed(d)){drawn.push_back(&d);}}
+  for(auto& d:r.draws){if(!d.probePoint&&!d.fromCaller&&!d.scopedNonIndexed()&&!d.autoVertices()&&d.kind!="dispatch"&&!emptyIndexed(d)){drawn.push_back(&d);}}
   if(drawn.empty())return r.skip?"hidden":"original";
   std::string out=r.skip?"":"original|";
   for(auto* p:drawn){
@@ -787,7 +798,8 @@ private:
     sampled=true;
    }
   }
-  if(sampled)skinPolicy.unavailableProbes.emplace(&list,producer->name+"：Geometry Shader 探针需要跨绘制深度引用及独立附件，未确认安全生命周期，跳过依赖该附件的模拟");
+  if(sampled)skinPolicy.probeTargets.emplace(&list,image);
+
  }
  void indexSkinEffects(){
   using namespace migoto;
