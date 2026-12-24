@@ -232,7 +232,6 @@ final class TextureIni {
         ini.sharedIni=sharedIni;
         if(!component)ini.add(entry.getCanonicalFile(),log);
         List<File> helpers=allActive?ModConfig.activeInis(root):ModConfig.allInis(root);
-        helpers.sort(Comparator.comparing(File::getAbsolutePath));
         for(File helper:helpers){
             File file=helper.getCanonicalFile();
             if(ini.sources.containsKey(file)||!Importer.inside(file,root))continue;
@@ -420,6 +419,8 @@ final class TextureIni {
                 int index=written.indexOf(source.getCanonicalFile());
                 if(index>=0)order.add(index);
             }
+            // Explicit includes outside the recursive list follow that list.
+            for(int j=0;j<written.size();j++)if(!order.contains(j))order.add(j);
             manifest.put("gpuOrder",order);
         }
         if(!includes.isEmpty())manifest.put("gpuIncludes",includes);

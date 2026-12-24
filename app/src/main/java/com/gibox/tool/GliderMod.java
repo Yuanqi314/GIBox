@@ -8,7 +8,11 @@ import java.util.regex.*;
 final class GliderMod {
     private GliderMod() {}
     private static final Set<String> WINGS=new HashSet<>(Arrays.asList("FirstFlight","Companionship","Descension","AzureWind","GoldenFlight","ConsealingSnow","Feasting","Stormrider","ShimmeringGalaxy","Forest","StarlitFeast","MercifulWrathfulWaters","TransientDreams","SoaringFlame","Delicacies","FatesCourseIntertwined"));
-    static File ini(File root){for(File f:ModConfig.allInis(root)){String text=ModConfig.source(f);if(text.toLowerCase(Locale.ROOT).contains("signaturegliders")&&text.contains("[TextureOverride")&&text.contains("Glider1024.dds"))return f;}return null;}
+    static boolean member(File file) {
+        String text=ModConfig.source(file);
+        return text.toLowerCase(Locale.ROOT).contains("signaturegliders")&&text.contains("[TextureOverride")&&text.contains("Glider1024.dds");
+    }
+    static File ini(File root){for(File f:ModConfig.allInis(root))if(member(f))return f;return null;}
     private static String key(String s){return s.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]","");}
     private static Map<String,String> values(ModelConverter.Section s){Map<String,String> out=new LinkedHashMap<>();for(String l:s.lines){int p=l.indexOf('=');if(p>=0)out.put(l.substring(0,p).trim().toLowerCase(Locale.ROOT),l.substring(p+1).trim());}return out;}
     static Importer.Result install(File root,File dest,ModelConverter.TextureDecoder decoder,StringBuilder log)throws Exception {

@@ -270,8 +270,22 @@ public final class ModelManifest {
                     remaining -= length;
                     texts.add(ModConfig.source(file));
                 }
-                readKeys(r, ModelConverter.logicKeys(texts));
                 r.mainKeyFile = 0;
+                // source.ini remains the primary file on disk, but Vulkan
+                // numbers key events in the effective recursive load order.
+                if (m.get("gpuOrder") != null) {
+                    List<String> ordered = new ArrayList<>();
+                    boolean[] used = new boolean[count];
+                    for (Object row : Json.arr(m.get("gpuOrder"), "gpuOrder", count, count)) {
+                        int index = (int) Json.integer(row, "gpuOrder", 0, count - 1);
+                        Json.check(!used[index], "重复的 INI 加载序号");
+                        used[index] = true;
+                        if (index == 0) r.mainKeyFile = ordered.size();
+                        ordered.add(texts.get(index));
+                    }
+                    texts = ordered;
+                }
+                readKeys(r, ModelConverter.logicKeys(texts));
             } catch (Exception ignored) { r.keys.clear(); }
         }
         return r;

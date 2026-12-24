@@ -38,7 +38,8 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
             ModDetails(
                 manifest = manifest,
                 variants = variants,
-                schemes = schemes.map { it to schemeLabel(it, schemes) },
+                schemes = if (schemes.size < 2) emptyList() else
+                    listOf("" to "按 PC 规则加载") + schemes.map { it to schemeLabel(it, schemes) },
                 scheme = state.scheme(source),
                 record = model?.let { File(it, "conversion.log") }?.takeIf { it.isFile },
             )
@@ -99,9 +100,9 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
                 Divider()
                 ActionRow(if (mod.converted) "重新转换" else "转换", "mod修改后需重新转换") { state.reconvert(mod) }
             }
-            if (modelDetails != null && modelDetails.schemes.size > 1) Group(title = "INI 方案") {
-                ChoiceRow("转换方案", modelDetails.scheme, modelDetails.schemes,
-                    if (mod.converted) "换一套会重新转换" else "指定后可手动转换") { state.chooseScheme(mod, it) }
+            if (modelDetails != null && modelDetails.schemes.size > 1) Group(title = "INI 冲突管理") {
+                ChoiceRow("加载方式", modelDetails.scheme, modelDetails.schemes,
+                    "默认加载全部启用的 INI。模型冲突时可单选，辅助配置保留") { state.chooseScheme(mod, it) }
             }
         }
         val variants = modelDetails?.variants

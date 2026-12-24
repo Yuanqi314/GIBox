@@ -181,6 +181,20 @@ public final class DirectImportTest {
         write(mod,second.getName(),staticPart.replace("13572468","13572469"));
         require(ModConfig.schemeInis(mod).size()==2&&!ModConfig.activeInis(mod).contains(second),"conflicting IB schemes were combined");
 
+        Importer.setScheme(mod,"");
+        require(Importer.iniOverride(mod).isEmpty()&&ModConfig.activeInis(mod).contains(second),
+                "restoring recursive loading lost a conflicting geometry file");
+        File sorted=new File(root,"Recursive");
+        File nested=write(sorted,"a/q/2.ini","[Constants]\nglobal $x=1\n");
+        File peer=write(sorted,"B/m.ini","[Constants]\nglobal $x=2\n");
+        File rootFile=write(sorted,"Z.ini","[Constants]\nglobal $x=3\n");
+        File local=write(sorted,"a/Z.ini","[Constants]\nglobal $x=4\n");
+        File early=write(sorted,"b.ini","[Constants]\nglobal $x=5\n");
+        write(sorted,"disabled test/x.ini","[Present]\n");
+        write(sorted,"a/DISABLED_local.ini","[Present]\n");
+        write(sorted,"a/desktop.ini","[Present]\n");
+        require(ModConfig.activeInis(sorted).equals(Arrays.asList(early,rootFile,local,nested,peer)),
+                "recursive order must load files before case-insensitively sorted directories");
         File src=new File(root,"Tag evidence");
         StringBuilder table=new StringBuilder("[TextureOverrideSampleTagDiffuse]\nhash=aaaa1111\nfilter_index=23\n"+
             "[ResourceColor]\nfilename=one.dds\n[TextureOverrideSegment]\nhash=bbbb2222\nmatch_first_index=12\n");
@@ -326,6 +340,31 @@ public final class DirectImportTest {
             Files.delete(escape.toPath());
             Files.delete(aliasedLibrary.toPath());
 
+            File ordered=new File(root,"Ordered keys");
+            write(ordered,"z.ini","[Constants]\nglobal $mode=0\n[KeyParent]\nkey=F2\ntype=cycle\n$mode=0,1\n");
+            write(ordered,"a/entry.ini","[Constants]\nglobal $mode=0\n[KeyChild]\nkey=F3\ntype=cycle\n$mode=0,1\n"+
+                "[TextureOverrideTint]\nhash=edcba987\nthis=ResourceImage\n[ResourceImage]\nfilename=image.dds\n");
+            GimiPatternsTest.put(new File(ordered,"a"),"image.dds",new byte[]{11});
+            File ot=Importer.convertAuto(ordered,models,emptyBones,decoder,new StringBuilder(),false).model;
+            ModelManifest orderedKeys=ModelManifest.read(ot);
+            require(orderedKeys.keys.size()==2&&orderedKeys.keys.get(0).section.equals("KeyParent")
+                &&orderedKeys.keys.get(1).section.equals("KeyChild")&&orderedKeys.mainKeyFile==1,
+                "key event indexes differ from runtime namespace order");
+            // Same IB in two folders: report it but do not pick a winner at import time.
+            File conflict=new File(root,"Overlapping");
+            String variant=GimiPatternsTest.ini("global $creditinfo = 0\n","","","");
+            for(int priority:new int[]{2,1})
+                GimiPatternsTest.mod(conflict,"part"+priority,variant.replace("hash = 44444444","hash = 44444444\nmatch_priority = "+priority));
+            StringBuilder warnings=new StringBuilder();
+            File both=Importer.convert(conflict,10000107,models,emptyBones,decoder,warnings,false).model;
+            require(ModelManifest.bundleParts(both).size()==2&&warnings.toString().contains("44444444#"),
+                "legacy avatar import did not load the complete package: "+warnings);
+            for(File part:ModelManifest.bundleParts(both))
+                require(new File(part,"logic/1.ini").isFile(),"missing sibling in INI session");
+            Importer.setScheme(conflict,"part2/Citlali.ini");
+            require(ModConfig.activeInis(conflict).size()==1,"explicit filter lost");
+            Importer.setScheme(conflict,"");
+            require(ModConfig.activeInis(conflict).size()==2,"recursive load not restored");
             File combined=new File(root,"Combined collection");
             Files.createDirectories(combined.toPath());
             Importer.copy(source,new File(combined,"base"),0);

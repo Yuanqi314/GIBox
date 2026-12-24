@@ -2109,16 +2109,12 @@ public final class ModelConverter {
      *  and the other model INIs (the other schemes) out, as a PC user switches one scheme on and the rest off. */
     static List<File> logicSet(Ini ini,File src)throws Exception{
         if(ini.resourceOnly)return ModConfig.activeInis(src);
-        List<File> files=new ArrayList<>();logicFiles(src,files,0);File main=ini.file.getCanonicalFile();boolean in=false;
+        List<File> files=ModConfig.allInis(src);File main=ini.file.getCanonicalFile();boolean in=false;
         for(Iterator<File> it=files.iterator();it.hasNext();){File f=it.next().getCanonicalFile();if(f.equals(main)){in=true;continue;}if(ModConfig.geometry(f))it.remove();}
         if(!in)files.add(ini.file);return files;}
     /** Where XXMI sees an INI of the set: the converted one at the folder it is switched on in (its namespace and its
      *  relative paths as on PC once moved there), the others where they are. */
     static File placed(Ini ini,File src,File f)throws Exception{return f.getCanonicalFile().equals(ini.file.getCanonicalFile())?new File(ModConfig.switchedOn(src,f),f.getName()):f;}
-    private static void logicFiles(File dir,List<File> out,int depth){File[] all=dir.listFiles();if(all==null||depth>8)return;
-        List<File> files=new ArrayList<>(),dirs=new ArrayList<>();for(File f:all){String n=lower(f.getName());if(n.startsWith("disabled")||n.equals("desktop.ini")||n.startsWith("."))continue;
-            if(f.isDirectory())dirs.add(f);else if(n.endsWith(".ini"))files.add(f);}
-        Comparator<File> order=(a,b)->lower(a.getName()).compareTo(lower(b.getName()));files.sort(order);dirs.sort(order);out.addAll(files);for(File d:dirs)logicFiles(d,out,depth+1);}
     private static final String[] LOGIC_FIELDS={"ib","position","blend","texcoord","ps-t0","ps-t1","ps-t2"};
     /** The namespace XXMI gives an INI: Mods\<mod folder>\<path>, or what its "namespace =" line (before the first
      *  section) says. */

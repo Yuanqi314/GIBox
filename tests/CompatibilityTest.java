@@ -315,10 +315,9 @@ public final class CompatibilityTest {
             ok(new ProcessBuilder(nativeChecker,vulkanOut.toString()).inheritIO().start().waitFor()==0,
                 "native replay finds Component variants from the dedicated Vulkan converter");
         }
-        // Two actual geometry INIs must never silently pick one, even when both have a face sidecar.
-        GimiPatternsTest.put(src,"second.ini",text);boolean refused=false;
-        try{ModLibrary.modRoot(archive);}catch(IllegalArgumentException e){refused=e.getMessage().contains("套 INI 方案");}ok(refused,"ambiguous geometry must be refused until a scheme is chosen");
-        // Several model INIs are schemes: listed, the choice stored in modelswap.txt, and only that one converted.
+        GimiPatternsTest.put(src,"second.ini",text);
+        ok(ModLibrary.modRoot(archive).equals(src)&&ModConfig.activeInis(archive).contains(new File(src,"second.ini")),
+            "a second geometry entry must not force an exclusive choice");
         ModLibrary.check(archive);List<String> schemes=Importer.schemes(archive);
         ok(schemes.equals(Arrays.asList("HoHE/Citlali.ini","HoHE/second.ini")),"schemes are the model INIs, not help/face sidecars: "+schemes);
         boolean help=false,escape=false;try{Importer.setScheme(archive,"HoHE/help.ini");}catch(IllegalArgumentException e){help=true;}
@@ -327,7 +326,9 @@ public final class CompatibilityTest {
         File chosenOut=new File(base,"scheme-out");StringBuilder chosenLog=new StringBuilder();
         ModelConverter.convert(src,null,chosenOut,10000073,new ModelConverter.Options().variants(true).fallback("Body").ini(ModLibrary.mainIni(archive)),DECODE,chosenLog);
         ok(chosenLog.toString().contains("模型主 INI：second.ini")&&chosenLog.toString().contains("未导入辅助 INI：Citlali.ini"),"conversion uses the chosen scheme: "+chosenLog);
-        Files.delete(new File(src,"second.ini").toPath());refused=false;try{ModLibrary.mainIni(archive);}catch(IllegalArgumentException e){refused=e.getMessage().contains("已不存在");}ok(refused,"a removed scheme asks again");
+        Files.delete(new File(src,"second.ini").toPath());
+        ok(ModLibrary.mainIni(archive).getName().equals("Citlali.ini")&&Importer.iniOverride(archive).isEmpty(),
+            "a stale choice must return to recursive loading");
         ModLibrary.setOverride(archive,"ini",null);GimiPatternsTest.put(src,"second.ini",text);
         // A second section of a name already used: as 3DMigoto (IniHandler), only the first is read, the rest said.
         Files.delete(new File(src,"second.ini").toPath());GimiPatternsTest.put(src,"Citlali.ini",text+"\n[TextureOverrideCitlaliHead]\nib = ResourceCitlaliBodyIB\n");

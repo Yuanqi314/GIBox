@@ -12,11 +12,19 @@ final class ModConfig {
     private ModConfig() {}
     private static final Pattern OVERRIDE = Pattern.compile("(?im)^\\s*\\[(?:textureoverride|shaderoverride)");
     private static final Pattern DRAW = Pattern.compile("(?i)^(?:drawindexed(?:instanced)?\\s*=|run\\s*=\\s*commandlist\\\\texfx\\\\(?:component|c)(?:\\.[01])?\\s*$).*");
+    // Same order as ParseIniFilesRecursive: files first, then subtrees.
+    private static final Comparator<File> PC_ORDER=Comparator.comparing(File::getName,String.CASE_INSENSITIVE_ORDER)
+        .thenComparing(File::getName);
+    private static boolean enabled(File file){
+        String name=file.getName().toLowerCase(Locale.ROOT);
+        return !name.startsWith("disabled")&&!name.startsWith(".")&&!name.equals("desktop.ini")
+            &&!Files.isSymbolicLink(file.toPath());
+    }
     static List<File> inis(File dir) {
-        File[] files = dir.listFiles(f -> f.isFile() && f.getName().toLowerCase(Locale.ROOT).endsWith(".ini")
-            && !f.getName().toLowerCase(Locale.ROOT).startsWith("disabled"));
-        List<File> out = new ArrayList<>(); if (files != null) Collections.addAll(out, files);
-        out.sort(Comparator.comparing(File::getName)); return out;
+        File[] files=dir.listFiles(f->enabled(f)&&f.isFile()&&f.getName().toLowerCase(Locale.ROOT).endsWith(".ini"));
+        List<File> out=new ArrayList<>();
+        if(files!=null)Collections.addAll(out,files);
+        out.sort(PC_ORDER);return out;
     }
     private static final Pattern DIVIDER=Pattern.compile("(?m)^[ \\t]*-{3,}[ \\t]*$");
     private static final Pattern FILE_SECTION=Pattern.compile(
@@ -203,11 +211,11 @@ final class ModConfig {
         } catch (IOException e) { return ini.getParentFile(); }
     }
     private static void disabled(File dir, List<File> out, int depth, boolean under) {
-        File[] all = dir.listFiles(); if (all == null || depth > 4) return; Arrays.sort(all, Comparator.comparing(File::getName));
-        for (File f : all) { String n = f.getName().toLowerCase(Locale.ROOT); if (n.startsWith(".")) continue;
+        File[] all = dir.listFiles(); if (all == null || depth > 4) return; Arrays.sort(all, PC_ORDER);
+        for (File f : all) { String n = f.getName().toLowerCase(Locale.ROOT); if (n.startsWith(".") || n.equals("desktop.ini") || Files.isSymbolicLink(f.toPath())) continue;
             if (f.isDirectory()) disabled(f, out, depth + 1, under || n.startsWith("disabled")); else if (under && !n.startsWith("disabled") && n.endsWith(".ini")) out.add(f); }
     }
-    /** Every INI with model geometry under dir (several = alternative schemes of one package). */
+    /** Geometry contributors, in recursive load order. */
     static List<File> geometryInis(File dir) { List<File> out = new ArrayList<>(); for (File f : allInis(dir)) if (geometry(f)) out.add(f); return out; }
     /** The scheme's path as stored in modelswap.txt ("ini"): relative to the mod folder, with forward slashes. */
     static String relative(File dir, File ini) { return dir.toPath().toAbsolutePath().normalize().relativize(ini.toPath().toAbsolutePath().normalize()).toString().replace('\\', '/'); }
@@ -231,60 +239,52 @@ final class ModConfig {
             return new File(dir, path);
         } catch (IOException e) { return null; }
     }
-    /** The model INI to convert: the stored scheme, else the only one. Several without a choice ask for one. */
-    static File find(File dir, String rel) {
-        if (rel != null && !rel.isEmpty()) { File f = scheme(dir, rel); if (f == null) throw new IllegalArgumentException("选择的 INI 方案已不存在：" + rel + "，请重新选择"); return f; }
-        return find(dir);
+    // A representative for metadata and single-file conversion only. The
+    // importer packages all active contributors before taking the latter path.
+    static File find(File dir,String rel) {
+        File selected=scheme(dir,rel);
+        return selected!=null?selected:find(dir);
     }
     private static File choose(List<File> files) {
-        List<File> models = new ArrayList<>(); for (File f : files) if (geometry(f)) models.add(f);
-        if (models.size() == 1) return models.get(0);
-        if (models.size() > 1) throw new IllegalArgumentException("这个 MOD 有 " + models.size() + " 套 INI 方案，请先选择要用哪一套");
-        List<File> overrides = new ArrayList<>();
-        for (File f : files) if (OVERRIDE.matcher(source(f)).find()) overrides.add(f);
-        if (overrides.size() == 1) return overrides.get(0);
-        if (files.size() == 1) return files.get(0); // Preserve a precise converter error for texture-only inputs.
-        throw new IllegalArgumentException(files.isEmpty() ? "找不到 MOD 的 INI 文件"
-            : "只有帮助或贴图配置，没有可确定的模型主 INI：" + files);
+        for(File f:files)if(geometry(f))return f;
+        for(File f:files)if(OVERRIDE.matcher(source(f)).find())return f;
+        if(files.isEmpty())throw new IllegalArgumentException("找不到 MOD 的 INI 文件");
+        return files.get(0);
     }
     static File mainIni(File dir) { return choose(inis(dir)); }
     static File find(File dir) { return choose(allInis(dir)); }
-    // Different parts of a static assembly are not mutually exclusive schemes.
-    // Every active file must own both its packed VB and a disjoint IB trigger.
-    private static boolean separateMeshes(List<File> meshes){
-        if(meshes.size()<2)return false;
-        Set<String> hashes=new HashSet<>();
-        try{
-            for(File file:meshes){
-                ModelConverter.Ini ini=new ModelConverter.Ini(file.getParentFile(),file);
-                if(!ModelConverter.staticCommands(ini))return false;
-                Set<String> own=new HashSet<>();
-                boolean ib=false,vb=false;
-                for(ModTargets.Rule r:ModTargets.rules(file)){
-                    if(r.hash.isEmpty()||hashes.contains(r.hash))return false;
-                    own.add(r.hash);ib|=r.first>=0;
-                }
-                for(ModelConverter.Section section:ini.sections.values())for(String line:section.lines){
-                    String[] pair=ModelConverter.kv(line);
-                    if(pair==null||!pair[0].equals("vb0"))continue;
-                    ModelConverter.Section resource=ini.sections.get(pair[1].toLowerCase(Locale.ROOT));
-                    if(resource==null||resource.lines.stream().noneMatch(l->l.matches("(?i)stride\\s*=\\s*28")))return false;
-                    vb=true;
-                }
-                if(!ib||!vb)return false;
-                hashes.addAll(own);
+    // A shared draw range is a conflict candidate only. Conditions and
+    // priority are evaluated by the live INI engine, never by the picker.
+    static String sharedRange(List<File> meshes){
+        Set<String> seen=new HashSet<>();
+        boolean complete=true;
+        for(File file:meshes){
+            Set<String> local=new LinkedHashSet<>();
+            for(ModTargets.Rule rule:ModTargets.rules(file)){
+                if(rule.first<0||rule.hash.isEmpty())continue;
+                String range=rule.hash+"#"+rule.first;
+                if(seen.contains(range))return range;
+                local.add(range);
             }
-            return true;
-        }catch(Exception e){return false;}
+            if(local.isEmpty())complete=false;
+            seen.addAll(local);
+        }
+        return complete?null:"";
+    }
+    private static boolean separateMeshes(List<File> meshes){
+        return meshes.size()>1&&sharedRange(meshes)==null;
     }
     static List<File> activeInis(File root) {
         List<File> files=allInis(root);
         String choice=ModLibrary.overrides(root).get("ini");
-        files.sort(Comparator.comparing(f->relative(root,f),String.CASE_INSENSITIVE_ORDER));
         if(choice==null||choice.isEmpty())return files;
         File selected=scheme(root,choice);
         if(selected==null)return files;
-        if(files.contains(selected)&&separateMeshes(geometryInis(root)))return files;
+        if(files.contains(selected)){
+            List<File> meshes=new ArrayList<>();
+            for(File f:files)if(geometry(f))meshes.add(f);
+            if(separateMeshes(meshes))return files;
+        }
         files.removeIf(f->geometry(f)&&!relative(root,f).equals(choice));
         if(!files.contains(selected))files.add(selected);
         return files;
@@ -335,16 +335,16 @@ final class ModConfig {
     }
     static List<File> allInis(File dir) {
         if (!dir.isDirectory()) throw new IllegalArgumentException("不是文件夹：" + dir);
-        List<File> files = new ArrayList<>(), level = new ArrayList<>(Collections.singletonList(dir));
-        for (int depth = 0; depth <= 4 && !level.isEmpty(); depth++) {
-            List<File> next = new ArrayList<>();
-            for (File d : level) {
-                files.addAll(inis(d));
-                File[] children = d.listFiles(f -> f.isDirectory() && !f.getName().startsWith(".")
-                    && !f.getName().toLowerCase(Locale.ROOT).startsWith("disabled"));
-                if (children != null) Collections.addAll(next, children);
-            }
-            level = next;
+        List<File> files=new ArrayList<>();
+        Deque<File> pending=new ArrayDeque<>();
+        pending.push(dir);
+        while(!pending.isEmpty()){
+            File current=pending.pop();
+            files.addAll(inis(current));
+            File[] children=current.listFiles(f->f.isDirectory()&&enabled(f));
+            if(children==null)continue;
+            Arrays.sort(children,PC_ORDER.reversed());
+            for(File child:children)pending.push(child);
         }
         return files;
     }

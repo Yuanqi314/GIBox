@@ -42,6 +42,8 @@ final class TextureMod {
             check(ModelConverter.textureOnly(ini)||ModelConverter.independentGeometry(ini)||ModelConverter.standaloneShader(ini),
                 "原始配置已变更，需手动重新转换");
             ModelConverter.Options options=new ModelConverter.Options().source(mod.source.getAbsolutePath(),signature);
+            options.allTextureInis=true;
+            options.sharedIni=ModConfig.activeInis(mod.source).size()>1;
             built=install(src,ini,old.character(),output,options,decoder,log);
         }
         check(ModelManifest.readTextureMod(built).character()==old.character()

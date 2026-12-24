@@ -933,13 +933,13 @@ class AppState private constructor(private val context: Context) {
 
     /** Model INIs of a package with several schemes (relative paths); fewer than two: nothing to choose. */
     fun schemes(dir: File?): List<String> = dir?.let { Importer.schemes(it) } ?: emptyList()
-    fun scheme(dir: File?): String = dir?.let { Importer.scheme(it) } ?: ""
+    fun scheme(dir: File?): String = dir?.let { Importer.iniOverride(it) } ?: ""
     /** Another INI scheme for an imported mod: stored, and converted again if it already was. */
     fun chooseScheme(mod: Importer.Mod, rel: String) {
         val source = mod.source ?: return
         if (rel == scheme(source)) return
-        try { Importer.setScheme(source, rel); AppLog.info(game, LOGGER, "ini-scheme ${mod.name} → $rel") }
-        catch (e: Throwable) { fail("选择 INI 方案", e, null); return }
+        try { Importer.setScheme(source, rel); AppLog.info(game, LOGGER, "ini-scheme ${mod.name} → "+rel.ifEmpty { "自动" }) }
+        catch (e: Throwable) { fail("选择 INI 加载方式", e, null); return }
         refresh()
         if (mod.converted) reconvert(mod)
     }
