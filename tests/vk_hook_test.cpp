@@ -6366,7 +6366,9 @@ static void skinMorphTrial(){
  sharedSkins.clear();sharedSkins.emplace_back();
  auto& part=sharedSkins.back();
  auto spec=std::make_shared<ms::LogicSpec>();part.logic=spec;
- spec->files={{"","mesh.ini","[ResourceLive]\n[TextureOverridePosition]\nhash = aabbccdd\nvb0 = ResourceLive\n"}};
+ spec->files={{"","mesh.ini","[ResourceLive]\n[TextureOverridePosition]\nhash = aabbccdd\nvb0 = ResourceLive\n"
+   "[Constants]\nglobal $enabled=1\n[TextureOverrideSeparate]\nhash=234abcde\nif $enabled\nvb0=ResourceLive\nendif\n"
+   "[TextureOverrideEffect]\nhash=deadbeef\n$enabled=0\nvb0=ResourceLive\n"}};
  spec->passes={{"skin",{{"vb0",0xaabbccdd}},{"vb0"},{}},{"part",{},{},{}}};
  spec->parts["part"]={{"position","skin","vb0"}};
  part.logicPasses.resize(1);part.iniDraws.resize(1);
@@ -6394,6 +6396,20 @@ static void skinMorphTrial(){
  assert(morph&&morph->range.dstOffset==120&&morph->range.size==80&&morph->seed==initial.buffer&&morph->rest==rest.buffer);
  dev.singleSkinQueue=false;assert(!prepareSkinMorph(dev,cmd,0,{}));
  dev.singleSkinQueue=true;++ref.buffer.generation;assert(!prepareSkinMorph(dev,cmd,0,{}));
+ auto oldPositions=std::move(independentPositions);
+ indexIndependentPositions(*data,*spec,logic.driver.core());
+ assert(data->independentPositions==std::set<uint32_t>{0x234abcde});
+ independentPositions.clear();independentPositions[0x234abcde].insert(0);
+ dev.unprotectedPools.insert(cmd.pool);temp.usage|=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+ SkinSource source{};source.vertices=2;source.restIdentity={2,3,80,0x234abcde};
+ assert(!independentRest(dev,cmd,source,{0})); // stale generation
+ --ref.buffer.generation;
+ const auto alt=independentRest(dev,cmd,source,{0});
+ assert(alt&&alt->buffer==fake<VkBuffer>(9)&&alt->range==80&&!independentRest(dev,cmd,source,{}));
+ source.restIdentity.hash=123;assert(!independentRest(dev,cmd,source,{0}));
+ source.restIdentity.hash=0x234abcde;source.vertices=3;source.restIdentity.bytes=120;
+ assert(!independentRest(dev,cmd,source,{0}));
+ independentPositions=std::move(oldPositions);
  TintDraw draw;draw.bindings=1;draw.vertexBase=-3;draw.draws.emplace_back().range={2,3};
  auto args=skinGateArguments(draw,{true,3,1,0,0,2},true,true);
  assert(args&&args->size()==2&&(*args)[0][3]==2&&(*args)[1][3]==uint32_t(-3));
