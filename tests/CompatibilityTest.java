@@ -1373,6 +1373,26 @@ public final class CompatibilityTest {
         File unsafe=GimiPatternsTest.mod(base,"stream-effects",stream.replace("vb0=ResourceSaved","vb0=ResourceSaved\nrun=CustomShaderSideEffect"));
         ok(ModConfig.source(ModConfig.mainIni(unsafe)).contains("run=CustomShaderSideEffect"),
             "unverified stream fallback removed an independent effect");
+        String linked="[ResourceOut]\ntype=Buffer\nstride=40\n"+
+            "[ResourcePos]\ntype=Buffer\nstride=40\nfilename=CitlaliPosition.buf\n"+
+            "[ResourceWeights]\ntype=Buffer\nstride=32\nfilename=CitlaliBlend.buf\n"+
+            "[ResourceUV]\ntype=Buffer\nstride=20\nfilename=CitlaliTexcoord.buf\n"+
+            "[TextureOverrideInput]\nhash=11111111\nvb0=ResourcePos\n"+
+            "[TextureOverrideCompute]\nhash=22222222\nhandling=skip\nvb1=ResourceWeights\ndraw=6,0\nResourceOut=copy so0\n"+
+            "[TextureOverrideAttribute]\nhash=33333333\nvb1=ResourceUV\n"+
+            "[TextureOverrideSource]\nhash=44444444\nib=ResourceIndex\nif $form == 2\ndrawindexed=3,0,0\nendif\n"+
+            "[TextureOverrideOther]\nhash=55555555\nvb0=ResourceOther\n$form=2\n"+
+            "[TextureOverrideConsumer]\nhash=66666666\nib=ResourceOtherIndex\nps-t0=ResourceColor\nrun=CommandList\\global\\ORFix\\NNFix\n"+
+            "drawindexed=6,0,0\nvb0=ResourceOut ; snapshot\nvb1=ResourceUV\nib=ResourceIndex\ndrawindexed=3,3,0\n";
+        java.util.Map<String,String[]> mappings=new java.util.HashMap<>();
+        mappings.put("44444444",new String[]{"11111111","22222222","33333333"});
+        mappings.put("66666666",new String[]{"55555555","",""});
+        File linkedIni=ModConfig.mainIni(GimiPatternsTest.mod(base,"linked-stream",linked));
+        String replay=ModConfig.source(linkedIni,null,mappings);
+        ok(replay.contains("if $form==2\nps-t0=resourcecolor")&&replay.indexOf("drawindexed=3,3,0")>0&&
+           replay.indexOf("drawindexed=3,3,0")<replay.indexOf("[TextureOverrideOther]")&&!replay.contains("copy so0"),"lost linked SO material/geometry");
+        GimiPatternsTest.put(linkedIni.getParentFile(),"CitlaliBlend.buf",new byte[32]);
+        ok(!ModConfig.source(linkedIni,null,mappings).contains("3,3,0"),"truncated SO inputs accepted");
         File constants=GimiPatternsTest.mod(base,"no-default","[Constants]\nglobal $x=1\n[TextureOverrideImage]\nif $missing == 0\nhandling=skip\nendif\n");
         try{new ModelConverter.Ini(constants);throw new AssertionError("invented initial value");}
         catch(IllegalArgumentException expected){ok(expected.getMessage().contains("$missing"),"unknown variable lost its diagnostic");}

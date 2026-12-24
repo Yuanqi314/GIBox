@@ -78,10 +78,147 @@ final class ModConfig {
         }
         return true;
     }
+    // A file-backed Blend draw followed by copy so0 produces a skinned VB,
+    // not another rest buffer. Lower a read-only indexed tail onto its owner
+    // only when the IB, Blend and Texcoord all identify that same pass.
+    private static final class StreamPass {
+        int start,end;
+        String name,hash="",ib="",vb0="",vb1="",draw="";
+        List<String> lines=new ArrayList<>();
+        StreamPass(int index,String title){start=index;name=title;}
+        void add(String line){
+            if(line.isEmpty())return;
+            lines.add(line);
+            String[] kv=ModelConverter.kv(line);
+            if(kv==null)return;
+            switch(kv[0]){
+                case "hash":hash=kv[1];break;
+                case "ib":ib=ib.isEmpty()?kv[1]:"?";break;
+                case "vb0":vb0=kv[1];break;
+                case "vb1":vb1=kv[1];break;
+                case "draw":draw=kv[1];break;
+            }
+        }
+    }
+    private static String streamTail(File root,String[] lines,int tail,int end,int copy,Map<String,String[]> skin,Map<Integer,String> additions){
+        if(skin.isEmpty())return null;
+        List<StreamPass> passes=new ArrayList<>();
+        Map<String,Map<String,String>> resources=new HashMap<>();
+        Map<String,String> resource=null;
+        StreamPass current=null,writer=null,reader=null;
+        for(int i=0;i<lines.length;i++){
+            String l=ModelConverter.clean(lines[i]).toLowerCase(Locale.ROOT);
+            if(l.startsWith("[")){
+                if(current!=null)current.end=i;
+                resource=null;
+                if(!l.endsWith("]"))return null;
+                if(l.startsWith("[resource")){
+                    resource=new HashMap<>();
+                    if(resources.put(l.substring(1,l.length()-1),resource)!=null)return null;
+                }
+                current=l.startsWith("[textureoverride")?new StreamPass(i,l.substring(16,l.length()-1)):null;
+                if(current!=null)passes.add(current);
+            }else if(current!=null){
+                if(i==copy)writer=current;
+                if(i==tail)reader=current;
+                if(i<tail||i>=end)current.add(l);
+            }else if(resource!=null){
+                String[] pair=ModelConverter.kv(ModelConverter.clean(lines[i]));
+                if(pair!=null)resource.putIfAbsent(pair[0],pair[1]);
+            }
+        }
+        if(current!=null)current.end=lines.length;
+        if(writer==null||reader==null||writer==reader||!writer.draw.matches("[1-9][0-9]*\\s*,\\s*0")||
+           !writer.vb1.startsWith("resource")||!writer.lines.get(writer.lines.size()-1).matches("resource\\w+\\s*=\\s*copy\\s+so0")||
+           writer.lines.size()!=5||!writer.lines.get(3).matches("draw\\s*=.*")||
+           writer.lines.stream().noneMatch(l->l.matches("handling\\s*=\\s*skip")))return null;
+        String saved=ModelConverter.kv(ModelConverter.clean(lines[tail]).toLowerCase(Locale.ROOT))[1],uv="",ib="";
+        StringBuilder calls=new StringBuilder();
+        for(int i=tail;i<end;i++){
+            String l=ModelConverter.clean(lines[i]).toLowerCase(Locale.ROOT);
+            if(l.isEmpty())continue;
+            String[] pair=ModelConverter.kv(l);
+            if(pair!=null&&pair[0].matches("vb[0-9]+|ib")){
+                if(calls.length()!=0)return null;
+                if(pair[0].equals("ib")&&ib.isEmpty())ib=pair[1];
+                else if(pair[0].equals("vb1")&&uv.isEmpty())uv=pair[1];
+                else if(!pair[0].matches("vb[023]")||!saved.equals(pair[1]))return null;
+            }else calls.append(lines[i]).append('\n');
+        }
+        if(uv.isEmpty()||ib.isEmpty())return null;
+        StreamPass owner=null,trigger=null;
+        String[] nativeInputs=skin.get(reader.hash);
+        for(StreamPass pass:passes){
+            if(pass!=reader&&ib.equals(pass.ib)){
+                if(owner!=null)return null;
+                owner=pass;
+            }
+            if(!pass.vb0.startsWith("resource")||!pass.ib.isEmpty())continue;
+            if(nativeInputs!=null?nativeInputs.length==0||!pass.hash.equals(nativeInputs[0]):
+               !pass.name.endsWith("position")||!reader.name.startsWith(pass.name.substring(0,pass.name.length()-8)))continue;
+            if(trigger!=null)return null;
+            trigger=pass;
+        }
+        if(owner==null||trigger==null||owner.start<tail&&owner.end>tail)return null;
+        String[] inputs=skin.get(owner.hash);
+        if(inputs==null||inputs.length<3||inputs[0]==null||!writer.hash.equals(inputs[1])||inputs[2]==null||inputs[2].isEmpty())return null;
+        String position=null;int tex=0;
+        for(StreamPass pass:passes){
+            if(inputs[0].equals(pass.hash)&&!pass.vb0.isEmpty()){
+                if(position!=null)return null;
+                position=pass.vb0;
+            }
+            if(inputs[2].equals(pass.hash)&&uv.equals(pass.vb1))tex++;
+        }
+        if(position==null||tex!=1||!resources.containsKey(saved)||!"40".equals(resources.get(saved).get("stride")))return null;
+        try{
+            int count=Integer.parseInt(writer.draw.split(",")[0].trim());
+            for(String id:new String[]{position,writer.vb1,uv}){
+                Map<String,String> def=resources.get(id);
+                if(def==null||!def.containsKey("filename")||!"buffer".equalsIgnoreCase(def.get("type")))return null;
+                int stride=Integer.parseInt(def.getOrDefault("stride","0"));
+                if(stride<=0||(id.equals(position)&&stride!=40)||(id.equals(writer.vb1)&&stride!=32))return null;
+                File data=ModelConverter.inside(root,def.get("filename"));
+                if(!data.isFile()||data.length()!=(long)stride*count)return null;
+            }
+        }catch(Exception invalid){return null;}
+        // The owner must already use the same form discriminator. Never
+        // invent an object identity from the most recently observed draw.
+        String guard=null;
+        for(String l:trigger.lines){
+            if(l.startsWith("if "))return null;
+            if(!l.matches("\\$\\w+\\s*=\\s*\\d+"))continue;
+            String cond=l.replace("=","==").replaceAll("\\s+","");
+            if(owner.lines.stream().noneMatch(s->s.replaceAll("\\s+","").equals("if"+cond)))continue;
+            if(guard!=null)return null;
+            guard=cond;
+        }
+        if(guard==null)return null;
+        // Replay the caller's material setup, never its draws or variable writes.
+        StringBuilder prefix=new StringBuilder();
+        boolean setup=false,material=false;int nested=0;
+        for(String l:reader.lines){
+            if(l.startsWith("ib ")||l.startsWith("ib=")){setup=true;continue;}
+            if(!setup)continue;
+            String[] command=ModelConverter.kv(l);
+            if(command!=null&&command[0].equals("run")&&ModelConverter.isMaterialCall(command[1])){
+                if(nested!=0)return null;
+                material=true;prefix.append(l).append('\n');break;
+            }
+            if(l.startsWith("if "))nested++;
+            if(l.equals("endif")&&--nested<0)return null;
+            if(!l.matches("ps-t[0-9]+\\s*=.*|if .*|elif .*|else|endif"))return null;
+            prefix.append(l).append('\n');
+        }
+        if(!material)return null;
+        additions.merge(owner.end,"\nif "+guard+"\n"+prefix+calls+"endif\n",String::concat);
+        return owner.hash;
+    }
     // Keep PC stream-output buffers distinct from file-backed VB inputs. A
     // post-skin SO view cannot be replayed as a second unskinned position stream.
     // Isolate only an unconditional tail following a self-contained indexed draw.
-    private static String streamFallback(String source,Set<String> notes){
+    private static String streamFallback(File root,String source,Set<String> notes,Map<String,String[]> skin){
+        Map<Integer,String> additions=new HashMap<>();
         if(!STREAM_COPY.matcher(source).find())return source;
         Map<String,List<String>> calls=new HashMap<>();
         String[] lines=source.split("\\r?\\n",-1);
@@ -114,6 +251,9 @@ final class ModConfig {
             if(line.startsWith("[")){
                 if(tail>=0){
                     if(depth!=0||!tailDraw)return source;
+                    String key=ModelConverter.kv(ModelConverter.clean(lines[tail]).toLowerCase(Locale.ROOT))[1];
+                    String owner=streamTail(root,lines,tail,i,copies.get(key),skin,additions);
+                    if(notes!=null)notes.add(owner==null?key+" 依赖 PC 蒙皮输出，跳过引用它的附加绘制":key+"：复用蒙皮输出绘制附加几何 IB "+owner);
                     Arrays.fill(lines,tail,i,"");
                 }
                 section=line;depth=0;tail=-1;indexed=false;tailDraw=false;
@@ -142,7 +282,6 @@ final class ModConfig {
         if(used.isEmpty())return source;
         for(String name:used){
             lines[copies.get(name)]="";
-            if(notes!=null)notes.add(name+" 依赖 PC 蒙皮输出，跳过引用它的附加绘制");
         }
         // Only discard an unresolved PS write if it would overwrite an
         // earlier local binding. Never drop explicit namespaced references.
@@ -158,13 +297,15 @@ final class ModConfig {
                 lines[i]="";
             }
         }
+        for(Map.Entry<Integer,String> entry:additions.entrySet())lines[entry.getKey()-1]+=entry.getValue();
         return String.join("\n",lines);
     }
     static String source(File file) {return source(file,null);}
-    static String source(File file,Set<String> notes) {
+    static String source(File file,Set<String> notes) {return source(file,notes,Collections.emptyMap());}
+    static String source(File file,Set<String> notes,Map<String,String[]> skin) {
         try {
             if (file.length() > 4L * 1024 * 1024) throw new IllegalArgumentException("INI 文件过大：" + file);
-            return streamFallback(conversionSource(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).replace("\uFEFF", "")),notes);
+            return streamFallback(file.getParentFile(),conversionSource(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).replace("\uFEFF", "")),notes,skin);
         } catch (IOException e) { throw new IllegalArgumentException("无法读取 INI：" + file, e); }
     }
     static boolean geometry(File file) {

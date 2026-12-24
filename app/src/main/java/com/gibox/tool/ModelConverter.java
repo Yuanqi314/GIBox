@@ -39,7 +39,7 @@ public final class ModelConverter {
     /** inside() results of the conversion running (0.7.107: every assignment resolved every [Resource] again through
      *  canonical paths on disk, 4096 times over for Varka). Cleared when a conversion starts. */
     private static final Map<String,File> insideCache=new HashMap<>();
-    private static File inside(File root,String path)throws Exception {
+    static File inside(File root,String path)throws Exception {
         String key=root.getPath()+"\0"+path;synchronized(insideCache){File hit=insideCache.get(key);if(hit!=null)return hit;}
         File f=insideUncached(root,path);synchronized(insideCache){if(insideCache.size()>8192)insideCache.clear();insideCache.put(key,f);}return f;}
     private static String checkedRelative(File root,File target,String original)throws IOException {
@@ -143,9 +143,13 @@ public final class ModelConverter {
         }
         Ini(File root)throws Exception {this(root,null);}
         /** chosen: the INI scheme picked for a package with several model INIs; null picks the only one in root. */
-        Ini(File root,File chosen)throws Exception {
+        String source(File from){return from.equals(file)&&streamSource!=null?streamSource:ModConfig.source(from);}
+        String streamSource;
+        Ini(File root,File chosen)throws Exception {this(root,chosen,Collections.emptyMap());}
+        Ini(File root,File chosen,Map<String,String[]> skin)throws Exception {
             file=chosen!=null?chosen:ModConfig.mainIni(root);
-            String iniSource=ModConfig.source(file,compatibility);
+            String iniSource=ModConfig.source(file,compatibility,skin);
+            if(!skin.isEmpty())streamSource=iniSource;
             TextureIni.diagnose(file,iniSource,compatibility);
             readSections(iniSource,sections,compatibility);
             Pattern decl=Pattern.compile("(?i)^(?:global\\s+)?(?:persist\\s+)?(\\$[a-z_][a-z0-9_]*)(?:\\s*=\\s*([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?))?\\s*$");
@@ -2053,7 +2057,7 @@ public final class ModelConverter {
         static Animation rehearsed(Ini ini,File src,Rehearsal r,String why)throws Exception{
             List<File> files=logicSet(ini,src);check(!files.isEmpty()&&files.size()<=64,why+"；逻辑核心预演：INI 文件数 "+files.size());
             List<Object> list=new ArrayList<>();String main=null;
-            for(File f:files){String body=ModConfig.source(f);String ns=logicNamespace(src,placed(ini,src,f),body);list.add(Json.of("namespace",ns,"text",body));if(f.getCanonicalFile().equals(ini.file.getCanonicalFile()))main=ns;}
+            for(File f:files){String body=ini.source(f);String ns=logicNamespace(src,placed(ini,src,f),body);list.add(Json.of("namespace",ns,"text",body));if(f.getCanonicalFile().equals(ini.file.getCanonicalFile()))main=ns;}
             check(main!=null,why+"；逻辑核心预演：主 INI 不在 XXMI 会加载的文件里");
             Map<String,Object> j=Json.obj(Json.parse(r.run(Json.write(Json.of("main",main,"files",list)))),"预演结果");
             if(!Boolean.TRUE.equals(j.get("ok"))){String m=why+"；逻辑核心预演也无法确定："+j.get("reason");if(Boolean.TRUE.equals(j.get("external")))throw new Driven(m);throw new IllegalArgumentException(m);}
@@ -2859,7 +2863,7 @@ public final class ModelConverter {
         LogicLayout L=new LogicLayout();L.root=src;List<File> files=logicSet(ini,src);
         if(files.isEmpty()||files.size()>64){why.append("INI 文件数 ").append(files.size());return null;}
         long total=0;
-        for(File f:files){String body=ModConfig.source(f);total+=body.length();
+        for(File f:files){String body=ini.source(f);total+=body.length();
             if(total>8L*1024*1024){why.append("INI 合计超过 8 MiB");return null;}
             String ns=logicNamespace(src,placed(ini,src,f),body);L.files.add(f);L.namespaces.add(ns);L.texts.add(body);if(f.getCanonicalFile().equals(ini.file.getCanonicalFile()))L.mainNs=ns;}
         if(L.mainNs==null){why.append("主 INI 不在 XXMI 会加载的文件里");return null;}
@@ -4019,7 +4023,7 @@ public final class ModelConverter {
         // Resolve the MOD root and the selected INI in the same path space before computing resource-relative paths.
         src=src.getCanonicalFile();
         File chosen=o.ini==null?null:new File(src,checkedRelative(src,o.ini.getCanonicalFile(),o.ini.getPath()));
-        Ini ini=new Ini(src,chosen);ini.bundleMeshes=o.bundleMeshes;ini.resourceOnly=o.resourceOnly;ini.runtimeTextureOverrides=o.resourceOnly&&o.indexedVulkan&&o.sharedIni&&ModConfig.standaloneTextures(ini);ini.pcSkin=o.pcSkin;ini.pcMatrixViews=o.pcMatrixViews;ini.review=o.review;ini.deviceBones=o.deviceBones;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
+        Ini ini=new Ini(src,chosen,o.pcSkin);ini.bundleMeshes=o.bundleMeshes;ini.resourceOnly=o.resourceOnly;ini.runtimeTextureOverrides=o.resourceOnly&&o.indexedVulkan&&o.sharedIni&&ModConfig.standaloneTextures(ini);ini.pcSkin=o.pcSkin;ini.pcMatrixViews=o.pcMatrixViews;ini.review=o.review;ini.deviceBones=o.deviceBones;ini.pcTextures=o.pcTextures;ini.shaderLibraryRoot=o.shaderLibraryRoot;
         ini.managedShaderLibraryRoot=o.managedShaderLibraryRoot;List<Bones> bones;
         // A mod that converts (or fails for another reason) leaves no texture-only diagnostic of an earlier import behind.
         if(o.textureDiag!=null&&(!textureOnly(ini)||o.textureMods))TextureDiag.remove(o.textureDiag,dest.getName());
