@@ -228,6 +228,10 @@ public:
     if(result.skip&&!slots.count(binding.first)&&capturedPixelBinding(binding,draw.bindings,slots))continue;
     if(!slots.count(binding.first)&&defer(binding.first))continue;
     if(result.skip&&!slots.count(binding.first)&&unusedPixelBinding(binding.first,binding.second))continue;
+    // Explicit PS unbinds are part of the packed identity ("null" vs
+    // inherited "-"). Only a row with that exact snapshot may be selected.
+    if(result.skip&&slots.count(binding.first)&&binding.second.kind==migoto::Ref::Null&&
+       migoto::startsWith(binding.first,"ps-t")&&migoto::slotName(binding.first))continue;
     if(!slots.count(binding.first)||binding.second.kind!=migoto::Ref::Mod)return false;
    }
    return true;

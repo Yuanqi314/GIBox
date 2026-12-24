@@ -878,6 +878,23 @@ public final class CompatibilityTest {
         ok(Json.obj(fields.get("CitlaliBody"),"conditional fields").containsKey("mat-nn-color"),
             "non-default material snapshots must be available to the live INI");
         ok(Fixtures.draws(out,0,new HashMap<>()).size()==1,"conditional segment is hidden at startup");
+        // The union of alternatives is not a single frame. The material
+        // call reads its inputs before a later PS write, including in a local list.
+        StringBuilder choices=new StringBuilder();
+        for(int n=0;n<72;n++)choices.append(n==0?"if ":"elif ").append("$v0 == ").append(n)
+            .append("\nrun = CommandListPalette\nps-t0 = ResourceCitlaliBodyDiffuse\ndrawindexed = 3,0,0\n");
+        choices.append("endif\nendif\n"); // orphan endif follows the same tolerance as the interpreter
+        String many=text.replace("run = CommandList\\global\\ORFix\\NNFix\nif "+condition+
+            "\ndrawindexed = 3,0,0\nelse\ndrawindexed = 0\nendif\n",choices.toString())+
+            "\n[CommandListPalette]\nif $v1\nps-t0 = ResourceCitlaliHeadDiffuse\nelse\nps-t0 = ResourceCitlaliBodyDiffuse\nendif\n"+
+            "run = CommandList\\global\\ORFix\\NNFix\n";
+        GimiPatternsTest.put(src,"Citlali.ini",many);
+        log.setLength(0);
+        File bulk=new File(base,"conditional-bulk");
+        ModelConverter.convert(src,null,bulk,0,options,DECODE,log);
+        Map<String,Object> projected=Fixtures.part(bulk,0);
+        ok(projected.containsKey("runtimeDraws")&&!log.toString().contains("只用初始值"),"lost live alternatives: "+log);
+        Json.arr(projected.get("runtimeDraws"),"two material snapshots plus head",3,3);
         GimiPatternsTest.put(src,"Citlali.ini",text+"\n[CommandList\\TexFx\\T.1]\ndrawindexed = 3,0,0\n");
         ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"a local list can draw and cannot be projected as a material call");
     }

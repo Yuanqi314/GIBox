@@ -73,7 +73,10 @@ public final class ModelConverter {
         return new File(canonicalRoot,relative);
     }
 
-    static final class Section { final String name;final List<String> lines=new ArrayList<>(); Section(String n){name=n;} }
+    static final class Section { final String name;final List<String> lines=new ArrayList<>();
+        // Only the flattened, offline packing view has these per-draw snapshots.
+        List<Map<String,String>> materialSnapshots;
+        Section(String n){name=n;} }
     static final class Ini {
         Set<File> bundleMeshes=Collections.emptySet();
         boolean resourceOnly,localConditions;
@@ -240,12 +243,16 @@ public final class ModelConverter {
         /** if / else / endif lines 3DMigoto does not act on (CommandList.cpp): an endif, else or else if with no open
          *  if ("endif missing if": the line is dropped), and an if that never gets its endif with its else lines ("if
          *  missing endif": a no-op, the lines after it stay in the list and always run). */
-        Set<Integer> unmatched(Section s){Set<Integer> out=new HashSet<>();Deque<List<Integer>> open=new ArrayDeque<>();
+        static Set<Integer> unmatchedLines(Section s){Set<Integer> out=new HashSet<>();Deque<List<Integer>> open=new ArrayDeque<>();
             for(int i=0;i<s.lines.size();i++){String a=lower(s.lines.get(i));
                 if(a.startsWith("if ")){List<Integer> f=new ArrayList<>();f.add(i);open.push(f);}
                 else if(elseIfOffset(a)>0||a.equals("else")){if(open.isEmpty())out.add(i);else open.peek().add(i);}
                 else if(a.equals("endif")){if(open.isEmpty())out.add(i);else open.pop();}}
             for(List<Integer> f:open)out.addAll(f);
+            return out;
+        }
+        Set<Integer> unmatched(Section s){
+            Set<Integer> out=unmatchedLines(s);
             if(!out.isEmpty())compatibility.add("["+s.name+"] 的 if / endif 不成对：与 3DMigoto 一样，多余的 endif / else 忽略，缺 endif 的 if 不起作用（其后的行总是执行）");
             return out;}
         private final Map<String,Expr> expressions=new LinkedHashMap<>();
@@ -505,6 +512,7 @@ public final class ModelConverter {
             }
             ordered.addAll(post);lines=ordered;
         }
+        int projectedDraw=0;
         for(String l:lines){String[] a=kv(l);if(a==null)continue;String k=a[0],v=a[1];
             if(k.startsWith("pre "))k=k.substring(4).trim();
             if(binding(k)||k.startsWith("resource")||k.matches("vs-t[0-9]+"))bindReference(rs,bindings,k,v);
@@ -525,8 +533,11 @@ public final class ModelConverter {
                     check(count>=0,k+" 索引数量");
                     checkInstance(ini,vars,f[1]);checkInstance(ini,vars,f[4]);
                 }
+                Map<String,String> material=s.materialSnapshots==null?null:s.materialSnapshots.get(projectedDraw++);
                 if(count!=0){
-                    Draw d=new Draw(part,bindings,count,start);d.base=base;d.issuer=part;draws.add(d);
+                    Draw d=new Draw(part,bindings,count,start);d.base=base;d.issuer=part;
+                    if(material!=null)d.bindings.putAll(material);
+                    draws.add(d);
                 }
             }
         }
@@ -1286,7 +1297,7 @@ public final class ModelConverter {
         }
     }
     /** Submeshes and material rows of one renderer part in one variant combination. */
-    static final class ComboRows {final List<int[]> subs=new ArrayList<>();final List<String[]> rows=new ArrayList<>();final List<Draw> authored=new ArrayList<>();String key(){StringBuilder s=new StringBuilder();for(int i=0;i<subs.size();i++)s.append(subs.get(i)[0]).append(',').append(subs.get(i)[1]).append(':').append(rows.get(i)[0]).append('#').append(rows.get(i)[1]).append(';');return s.toString();}}
+    static final class ComboRows {boolean runtimeCatalog;final List<int[]> subs=new ArrayList<>();final List<String[]> rows=new ArrayList<>();final List<Draw> authored=new ArrayList<>();String key(){StringBuilder s=new StringBuilder();for(int i=0;i<subs.size();i++)s.append(subs.get(i)[0]).append(',').append(subs.get(i)[1]).append(':').append(rows.get(i)[0]).append('#').append(rows.get(i)[1]).append(';');return s.toString();}}
     /** One renderer: union of every combination's vertices and index ranges, plus per-combination submeshes. */
     static final class Group {boolean splitAttributes;Bones bones;String name;PackedVertices vertices=new PackedVertices();IntList indices=new IntList();Map<String,int[]> compact=new LinkedHashMap<>();Map<String,int[]> ranges=new HashMap<>();Map<Integer,ComboRows> combos=new HashMap<>();List<Object> draws,runtimeDraws;
         final Map<String,Integer> sourceSlots=new HashMap<>(), sectionSlots=new HashMap<>();final List<Object> sourceDraws=new ArrayList<>();
@@ -1891,7 +1902,7 @@ public final class ModelConverter {
     private static List<Object> emitParts(Build b,BlobWriter blob)throws Exception {
         List<Object> parts=new ArrayList<>();
             for(Group g:b.groups.values()){
-                for(ComboRows c:g.combos.values())check(c.subs.size()<=64,"子网格超过 64");
+                for(ComboRows c:g.combos.values())if(!c.runtimeCatalog)check(c.subs.size()<=64,"子网格超过 64");
                 boolean indexed=g.bones.synthetic||g.vertices.requiredBones>g.bones.count;
                 int bones=indexed?g.vertices.requiredBones:g.bones.count;
                 Map<String,Object> part=Json.of("name",g.name,"renderer",g.bones.name,"bones",bones);
@@ -3384,8 +3395,11 @@ public final class ModelConverter {
     private static boolean geometryLines(Map<String,Section> sections,Section section,List<String> out,Set<Section> stack,int[] remaining){
         if(stack.size()>=16||!stack.add(section))return false;
         int depth=0;
-        for(String line:section.lines){
+        Set<Integer> skip=Ini.unmatchedLines(section);
+        for(int index=0;index<section.lines.size();index++){
             if(--remaining[0]<0)return false;
+            if(skip.contains(index))continue;
+            String line=section.lines.get(index);
             String low=lower(line);
             if(low.startsWith("if "))depth++;
             if(low.equals("endif")){
@@ -3823,11 +3837,22 @@ public final class ModelConverter {
                         if(command.equals("drawindexed")&&pair[1].equals("0"))continue;
                         if(!fixedIndexRange(ini,command,pair[1]))return null;
                     }else{
-                        // Flush the bindings at the material call, before later assignments
-                        // can change them. Unknown external lists may issue their own draws.
                         String target=lower(pair[1]);
-                        if(conditional||bindings.size()!=1||ini.sections.containsKey(target)||
-                           (!MATERIAL_CALLS.containsKey(target)&&!texFxTransparency(target)))return null;
+                        if(ini.sections.containsKey(target))return null;
+                        Map<String,String> call=MATERIAL_CALLS.get(target);
+                        if(call!=null){
+                            // Capture by value at the call, independently for every
+                            // incoming branch. SetTextures consumes its public refs.
+                            Set<Map<String,String>> next=new LinkedHashSet<>();
+                            for(Map<String,String> state:bindings){
+                                Map<String,String> snapshot=new LinkedHashMap<>(state);
+                                applyMaterial(snapshot,call);
+                                next.add(snapshot);
+                            }
+                            bindings=next;
+                            continue;
+                        }
+                        if(conditional||bindings.size()!=1||!texFxTransparency(target))return null;
                     }
                     for(Map<String,String> state:bindings){
                         if(draw&&state.containsKey("ib")&&unbound(state.get("ib")))continue;
@@ -3836,7 +3861,7 @@ public final class ModelConverter {
                             String slot=bind.getKey(),value=bind.getValue();
                             // The file bound at the draw is authoritative. Local
                             // aliases and temporary views are resolved before packing.
-                            if(scratchReference(slot))continue;
+                            if(scratchReference(slot)||MATERIAL_FIELDS.contains(slot)||slot.startsWith("resource"))continue;
                             if(value.equals(emitted.get(slot)))continue;
                             if(slot.startsWith("vb")||slot.equals("ib")){
                                 if(assets==null)assets=resources(ini,src,ini.vars);
@@ -3850,6 +3875,12 @@ public final class ModelConverter {
                             }
                             projection.lines.add(slot+" = "+value);
                             emitted.put(slot,value);
+                        }
+                        if(draw){
+                            if(projection.materialSnapshots==null)projection.materialSnapshots=new ArrayList<>();
+                            Map<String,String> snapshot=new LinkedHashMap<>();
+                            for(String key:MATERIAL_FIELDS)if(state.containsKey(key))snapshot.put(key,state.get(key));
+                            projection.materialSnapshots.add(snapshot);
                         }
                         projection.lines.add(line);
                         if(projection.lines.size()>MAX_PROJECTION_LINES)return null;
@@ -3973,6 +4004,8 @@ public final class ModelConverter {
                 unique.putIfAbsent(packedRowKey(row),row);
             }
             check(!unique.isEmpty()&&unique.size()<=MAX_RUNTIME_ROWS,"运行时几何绘制段数量超限");
+            // The union is indexed by live draws, never submitted as a single variant.
+            rows.runtimeCatalog=true;
             group.runtimeDraws=new ArrayList<>(unique.values());ini.runtimeDraws.addAll(rows.authored);
             check(!ini.splitAttributes||!group.bones.rigid,"静态几何保留完整的顶点视图");
             group.splitAttributes=ini.splitAttributes;

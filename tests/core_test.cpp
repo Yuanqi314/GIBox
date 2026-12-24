@@ -274,6 +274,26 @@ drawindexed = 3,3,0
 )ini"}};
  LogicDriver driver(spec,{},LogicDriver::Source::VulkanModel);
  migoto::DrawInfo d;d.live=d.packedMaterials=true;d.checks={"ib"};d.bindings["ib"]=migoto::Ref::game(0x1234abcd);
+ {
+  auto snapshot=spec;
+  snapshot.slotMaterials.clear();snapshot.slotRoles.clear();
+  snapshot.files.front().text=R"ini(
+[ResourceIndices]
+[ResourceA]
+[TextureOverridePart]
+hash = 1234abcd
+handling = skip
+ib = ResourceIndices
+ps-t1 = ResourceA
+drawindexed = 3,0,0
+ps-t1 = null
+drawindexed = 3,3,0
+)ini";
+  LogicDriver unbound(snapshot,{},LogicDriver::Source::VulkanModel);
+  auto rows=unbound.drawLive("Mesh",d);
+  assert(rows.packed==2&&rows.signature.find("ps-t1=file:a;")<rows.packedSignatureEnds.front()&&
+         rows.signature.find("ps-t1=null;",rows.packedSignatureEnds.front())!=std::string::npos);
+ }
  assert(driver.drawLive("Mesh",d).slotMaterials.empty());
  d.reflectedMaterials=3;
  const auto fallback=driver.drawLive("Mesh",d);
