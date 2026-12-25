@@ -2214,6 +2214,10 @@ struct SkinLogic {
  bool editsChanged=false;
  using InputKey=std::tuple<uint64_t,size_t,const ms::LogicSpec::Pass*>;
  std::map<InputKey,ms::LogicDriver::RelatedDraw> skinPasses;
+ void rememberInput(InputKey key,ms::LogicDriver::RelatedDraw input){
+  if(skinPasses.size()>=64)skinPasses.erase(skinPasses.begin());
+  skinPasses.emplace(key,std::move(input));
+ }
  unsigned reportedFallbacks=0;
  std::set<std::string> unsupportedCommands;
  SkinLogic(std::shared_ptr<const ms::LogicSpec> spec,const std::string& file,
@@ -9489,6 +9493,36 @@ migoto::DrawInfo skinInputDraw(const SharedSkin& profile,const SkinLogicPass& ro
  }
  return d;
 }
+// A sibling IB may consume globals set by Position before this mesh's first
+// indexed draw. Observe an unambiguous, recorded producer once, retaining its
+// bindings for the usual indexed path. IB-derived aliases must wait for the IB.
+void observeRecordedSkinInput(TintDevice& device,unsigned id,const SkinSource& source){
+ const auto& skin=sharedSkins[id];
+ if(!skin.logic||skin.animated||skin.frameState||skin.logic->geometrySelector||skin.poseVersion||
+    skin.logicPasses.empty()||!source.revision||!source.vertices)return;
+ const auto& route=skin.logicPasses.front();
+ const auto* input=route.inputPass;
+ if(!route.pass||!input||!input->pairedOutput.empty()||input->bindings.size()!=2)return;
+ for(const auto& other:skin.logicPasses)if(other.inputPass!=input)return;
+ const auto matches=[&](const auto& identity,uint64_t stride,const std::string& slot){
+  const auto binding=input->bindings.find(slot);
+  return binding!=input->bindings.end()&&identity.generation&&identity.hash&&
+         identity.bytes==source.vertices*stride&&identity.bytes<=UINT32_MAX&&
+         (*identity.hash==binding->second||ms::vkcap::pcVertexHash(*identity.hash,uint32_t(identity.bytes))==binding->second);
+ };
+ if(!matches(source.restIdentity,40,skin.inputSlots.first)||!matches(source.blendIdentity,32,skin.inputSlots.second))return;
+ auto& logic=skinLogicFor(device,skin);
+ syncSkinLogic(logic,skin,id);
+ const SkinLogic::InputKey key{source.revision,skin.animationFrame,input};
+ if(logic.skinPasses.count(key))return;
+ auto draw=skinInputDraw(skin,route,source,logic.driver.core());
+ if(draw.bindings.size()!=2)return;
+ migoto::DrawUndo undo;
+ auto related=logic.driver.observe(std::move(draw),&undo);
+ if(!related.unsupported.empty()||related.selected.empty())return;
+ logic.rememberInput(key,std::move(related));
+ undo.commit();
+}
 void recordSharedSkin(VkCommandBuffer cmd,TintCmd& state,TintDevice& d,const PreparedSkinJob& job,const SkinSource& source,PairedDispatch paired={}){
  auto& output=d.skin.sharedOutput.at(job.output);
  if(T().hotReload){
@@ -9775,6 +9809,9 @@ void sharedSkinDispatch(VkDevice device,VkCommandBuffer cmd,TintCmd& state,TintD
  observed.outputIdentity=T().skinProducer(command,gpuHandle(v[3].buffer),v[3].offset,v[3].range);
  for(const auto& job:jobs){recordSharedSkin(cmd,state,d,job,observed,paired);}
  if(paired.pipeline)*issued=true;
+ if(T().hotReload&&observed.outputIdentity.revision&&jobs.size()==1&&candidates.size()==1){
+  observeRecordedSkinInput(d,jobs.front().profile,observed);
+ }
  if(!skinAnimations.empty()&&!jobs.empty()){
   observed.preparedCatalog=d.skinVersion;
   for(const auto& job:jobs){
@@ -16296,9 +16333,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      state.depthWrites.push_back(std::move(write));
     }
     if(pendingRelated){
-     auto& cache=pendingLogic->skinPasses;
-     if(cache.size()>=64){cache.erase(cache.begin());}
-     cache.emplace(pendingRelated->first,std::move(pendingRelated->second));
+     pendingLogic->rememberInput(pendingRelated->first,std::move(pendingRelated->second));
     }
     if(selection.deformed.buffer&&result.repeatableDeform){
      state.deformation=TintCmd::Deformation{result.deformInput,selection.deformed.buffer,source->revision,

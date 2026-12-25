@@ -4579,10 +4579,12 @@ drawindexedinstanced = auto
  std::string ini=R"ini(
 [Constants]
 global $ready = 0
+global $inputs = 0
 global $scope = 0
 global $graphics_resources = 0
 global persist $mode = 0
 [Present]
+post $inputs = 0
 $ready = 1
 [KeyMode]
 key = k
@@ -4667,7 +4669,7 @@ endif
 [TextureOverrideVertex]
 )ini";
  std::snprintf(hashes,sizeof hashes,"hash=%08x\nfilter_index=42\n",hash);ini+=hashes;
- ini+="[TextureOverridePosition]\nhash=11223344\nvb0=ResourcePosition\n"
+ ini+="[TextureOverridePosition]\nhash=11223344\n$inputs = $inputs + 1\nvb0=ResourcePosition\n"
       "[TextureOverrideBlend]\nhash=55667788\nvb1=ResourceBlend\nhandling=skip\ndraw=100000,0\nvb1=null\n";
  ini+="[TextureOverrideOtherGpu]\n";
  std::snprintf(hashes,sizeof hashes,"hash=%08x\n",ms::vkcap::paimonBodyHash);
@@ -4696,11 +4698,25 @@ endif
  logicQueuePresent=+[](VkQueue,const VkPresentInfoKHR*){return VK_SUCCESS;};
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);assert((call==std::vector<uintptr_t>{26226}));
  logicOnQueuePresent(queue,nullptr);
+ // Position can drive a sibling before this IB is drawn. A missing or
+ // mismatched Blend must leave the INI untouched, even with a learned profile.
+ auto producer=state.skinSources.at(output);
+ producer.restIdentity={1,1,40ull*producer.vertices,0x11223344};
+ producer.blendIdentity={2,1,32ull*producer.vertices,0x55667789};
+ auto& session=dev.logic.at(logic.get());
+ observeRecordedSkinInput(dev,1,producer);
+ assert(session.driver.value("$inputs")==0&&session.skinPasses.empty());
+ producer.blendIdentity.hash=0x55667788;
+ observeRecordedSkinInput(dev,1,producer);
+ observeRecordedSkinInput(dev,1,producer);
+ assert(session.driver.value("$inputs")==1&&session.skinPasses.size()==1);
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
  assert((call==std::vector<uintptr_t>{204,204,2000,14,101,200,201,26226,204,204,2000,23,101,200,201}));
+ assert(session.driver.value("$inputs")==1);
  // The key's next result was never converted. Retain the complete original draw.
  T().queueSkinKeys({{"Beta","KeyMode",0}});
  logicOnQueuePresent(queue,nullptr);
+ assert(session.driver.value("$inputs")==0&&session.skinPasses.empty());
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);assert((call==std::vector<uintptr_t>{26226}));
  auto saves=T().logicSaves("fixture/logic-persist/");
  assert(saves.size()==1&&saves.at(profile.persistFile)->values.at("$mode")==1&&saves.at(profile.persistFile)->appEdits.at("$mode")==1);
