@@ -44,7 +44,7 @@ std::string hex(uint64_t v){char b[24];std::snprintf(b,sizeof(b),"0x%llx",static
 // select: a cycle's preset by index (the App's direct choice); hold: 1 down, 2 up (a hold key as an on / off switch).
 struct KeyPress {long long seq=0;size_t file=0;std::string section;bool back=false;int select=-1,hold=0;uint64_t expires=0;bool operator==(const KeyPress& o)const{return expires==o.expires&&seq==o.seq&&file==o.file&&section==o.section&&back==o.back&&select==o.select&&hold==o.hold;}};
 struct TexModControl {std::string paimonTextureMod,paimonMeshMod;bool capture=false,paimonTint=false;vkcap::Mode hash=vkcap::Mode::Off;std::vector<std::string> vulkanCompatibility;};
-struct ControlState {int sceneDistancePercent=100;std::string loadingFit="original";cameraFade::Mode cameraFadeMode=cameraFade::Mode::Original;TexModControl tex;bool enabled=false,hideUid=false,synthesisButton=false;int logLevel=int(Level::Info);std::vector<std::string> selected;long long exportBones=0,refreshBones=0,gimiGuideRequest=0;unsigned refreshBonesCharacter=0;std::map<std::string,std::map<std::string,int>> variables;std::map<std::string,std::vector<KeyPress>> keys;vkcap::SkinChoiceEdits variableEdits;};
+struct ControlState {bool vulkanPerf=false;int sceneDistancePercent=100;std::string loadingFit="original";cameraFade::Mode cameraFadeMode=cameraFade::Mode::Original;TexModControl tex;bool enabled=false,hideUid=false,synthesisButton=false;int logLevel=int(Level::Info);std::vector<std::string> selected;long long exportBones=0,refreshBones=0,gimiGuideRequest=0;unsigned refreshBonesCharacter=0;std::map<std::string,std::map<std::string,int>> variables;std::map<std::string,std::vector<KeyPress>> keys;vkcap::SkinChoiceEdits variableEdits;};
 ControlState parseControl(const std::string& raw){
  Json c=JsonParser(raw).parse();require(c.type==Json::Object,"control.json 不是对象");ControlState s;
  const auto& a=c.at("selected");require(a.type==Json::Array,"selected 列表无效");
@@ -52,6 +52,7 @@ ControlState parseControl(const std::string& raw){
  auto integerOf=[](const Json& j){if(j.type==Json::Null)return 0LL;require(j.type==Json::Number&&std::floor(j.number)==j.number&&std::abs(j.number)<=9007199254740991.,"control.json 计数值无效");return static_cast<long long>(j.number);};
  s.enabled=c.at("enabled").type==Json::Bool&&c.at("enabled").boolean;s.exportBones=integerOf(c.at("exportBones"));
  s.gimiGuideRequest=integerOf(c.at("gimiGuideRequest"));
+ s.vulkanPerf=jbool(c.at("experiments"),"vulkanPerf",false);
  const auto& distance=c.at("sceneDistancePercent");
  if(distance.type==Json::Number)s.sceneDistancePercent=sceneDistance::percent(distance.number);
  if(c.at("cameraFade").type==Json::String)s.cameraFadeMode=cameraFade::fromName(c.at("cameraFade").string);
@@ -151,6 +152,10 @@ template<class Emit> void reportVulkanResources(vkcap::Tracker& capture,Emit emi
 void vulkanSettings(const ControlState& ctl,bool openGuide,bool choicesChanged,bool finishLogic){
  auto& capture=vkcap::tracker();
  std::unique_lock<std::shared_mutex> lock(capture.registryMutex);
+ if(ctl.vulkanPerf&&capture.perf.enabled.load(std::memory_order_relaxed)&&ctl.enabled!=capture.perf.replacing){
+  capture.noteTextureEvent("vulkan-perf",capture.perf.report());
+ }
+ capture.perf.configure(ctl.vulkanPerf,ctl.enabled);
  if(openGuide||!ctl.enabled){capture.openGimiGuide.store(openGuide,std::memory_order_relaxed);}
    if(capture.renderTextures)capture.setRenderReplacement(ctl.enabled,ctl.selected,ctl.loadingFit);
    if(choicesChanged||!std::atomic_load(&capture.skinChoices))capture.setSkinChoices(ctl.variables,ctl.variableEdits);

@@ -925,6 +925,37 @@ int main(){
   }
   resourceOnDestroyQueryPool(device,queries,nullptr);
   assert(tracked.skinQuerySubmits.empty());
+  load(perfCreateQueries,"vkCreateQueryPool");
+  load(perfResetQueries,"vkCmdResetQueryPool");
+  tracked.timestampPeriod=pp.limits.timestampPeriod;
+  tracked.timestampBits[family]=qf[family].timestampValidBits;
+  tracked.families[pool]=family;tracked.unprotectedPools.insert(pool);
+  auto& perf=T().perf;perf.configure(true,true);
+  const VkCommandBufferBeginInfo once{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,nullptr,VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,nullptr};
+  for(unsigned run=0;run<2;++run){
+   VkCommandBuffer sample{};
+   assert(vkAllocateCommandBuffers(device,&ca,&sample)==VK_SUCCESS);
+   assert(vkBeginCommandBuffer(sample,&once)==VK_SUCCESS);
+   TintCmd recording{pool};
+   beginPerfQueries(device,tracked,sample,recording);
+   assert(!recording.perfQueries);
+   recording.beginFlags=once.flags;
+   for(unsigned i=0;i<100&&!recording.perfQueries;i++)beginPerfQueries(device,tracked,sample,recording);
+   assert(recording.perfQueries&&tracked.perfPages.size()==1);
+   {PerfGpuScope skin(sample,recording.perfQueries.get(),RenderPerf::GpuSkin);}
+   {PerfGpuScope draw(sample,recording.perfQueries.get(),RenderPerf::GpuDraw);}
+   assert(vkEndCommandBuffer(sample)==VK_SUCCESS);
+   auto batch=submit;batch.pCommandBuffers=&sample;
+   assert(vkQueueSubmit(queue,1,&batch,VK_NULL_HANDLE)==VK_SUCCESS);
+   recording.perfQueries->submitted=true;
+   assert(vkQueueWaitIdle(queue)==VK_SUCCESS);
+   vkFreeCommandBuffers(device,pool,1,&sample);
+   if(run)perf.configure(true,false);
+   recording.forgetPins();
+   assert(perf.samples[RenderPerf::GpuSkin]==(run?0:1)&&perf.samples[RenderPerf::GpuDraw]==(run?0:1));
+  }
+  perf.configure(false,false);
+  std::cout<<"Vulkan performance diagnostics: PASS (timestamp sampling, page reuse, session isolation)"<<std::endl;
   state.commands.erase(cb);state.queues.erase(queue);state.devices.erase(device);
   std::cout<<"Vulkan timestamp scope: PASS (GPU query pair, resubmission, newer pose preserved, pool retired)"<<std::endl;
  }

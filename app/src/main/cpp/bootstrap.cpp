@@ -233,7 +233,6 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
    tracker.setDrawHashes(probes);
    ms::vkhook::configureVulkanProbes(probes);
    install();
-   tracker.perf.enabled.store(installed,std::memory_order_relaxed);
    if(installed)try{
     ms::vkhook::stageVulkanRegistry(sharedDir(pkg),selected,compatibility);
     for(const auto& note:ms::vkhook::publishVulkanRegistry(master,selected,compatibility,loadingFit)){

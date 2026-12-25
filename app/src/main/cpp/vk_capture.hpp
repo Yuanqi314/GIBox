@@ -675,21 +675,37 @@ inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t wor
 // into an index buffer (read when the copy is recorded), or an index buffer in mapped memory (read at its first bind).
 struct RenderPerf {
  using Clock=std::chrono::steady_clock;
- enum Time { Resources,Ini,Plan,LockWait,LockHeld,Unity,Submit,MappedCompare,TimeCount };
+ enum Time { Resources,Ini,Plan,LockWait,LockHeld,Unity,Submit,MappedCompare,DrawMatch,BufferTrack,SkinDispatch,SkinInput,Descriptor,Upload,GpuSkin,GpuDraw,TimeCount };
  enum Count { CrcCalls,CrcBytes,CrcNs,MappedEqual,MappedResourceEqual,MappedCompareBytes,SkinHit,SkinMiss,SkinUnmatched,
-              DrawHit,DrawMiss,DrawBinding,DrawContent,DrawOverflow,CountCount };
+              DrawHit,DrawMiss,DrawBinding,DrawContent,DrawOverflow,Uploads,UploadBytes,SkinJobs,SkinVertices,DrawCalls,DrawIndices,CountCount };
  std::atomic<bool> enabled{false};
  std::array<std::atomic<uint64_t>,CountCount> counts{};
  std::array<std::atomic<uint64_t>,TimeCount> samples{},times{};
  std::array<std::atomic<uint64_t>,513> frames{};
- std::atomic<uint64_t> previousPresent{0},frameNs{0};
+ std::atomic<uint64_t> previousPresent{0},frameNs{0},session{0};
+ bool replacing=false; // configuration and reporting run on the control thread
+ void configure(bool on,bool active){
+  if(enabled.load(std::memory_order_relaxed)==on&&replacing==active)return;
+  enabled.store(false,std::memory_order_relaxed);
+  session.fetch_add(1,std::memory_order_relaxed);
+  previousPresent=0;frameNs=0;
+  for(auto& value:counts)value=0;
+  for(auto& value:samples)value=0;
+  for(auto& value:times)value=0;
+  for(auto& value:frames)value=0;
+  replacing=active;
+  enabled.store(on,std::memory_order_relaxed);
+ }
  static uint64_t nanos(){return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();}
  void count(Count id,uint64_t value=1){
   if(enabled.load(std::memory_order_relaxed)){counts[id].fetch_add(value,std::memory_order_relaxed);}
  }
+ static constexpr unsigned interval(Time id){
+  return id==Unity||id==Upload||id==SkinInput||id==Descriptor||id==MappedCompare||id==Ini?1:64;
+ }
  bool sample(Time id)const{
   static thread_local std::array<unsigned,TimeCount> sequence{};
-  return enabled.load(std::memory_order_relaxed)&&(!(sequence[id]++&63u)||id==Unity);
+  return enabled.load(std::memory_order_relaxed)&&(interval(id)==1||!(sequence[id]++&63u));
  }
  void duration(Time id,uint64_t ns){
   samples[id].fetch_add(1,std::memory_order_relaxed);times[id].fetch_add(ns,std::memory_order_relaxed);
@@ -709,9 +725,10 @@ struct RenderPerf {
  }
  std::string report(){
   constexpr const char* names[]={"mapped_crc_calls","mapped_crc_bytes","mapped_crc_ns","mapped_unchanged","mapped_resource_unchanged","mapped_compare_range_bytes",
-   "skin_cache_hit","skin_cache_miss","skin_unmatched","draw_cache_hit","draw_cache_miss","draw_binding_changed","draw_resource_changed","draw_overflow"};
+   "skin_cache_hit","skin_cache_miss","skin_unmatched","draw_cache_hit","draw_cache_miss","draw_binding_changed","draw_resource_changed","draw_overflow","upload_images","upload_bytes","skin_jobs","skin_vertices","packed_draws","packed_indices"};
   static_assert(std::size(names)==CountCount);
-  constexpr const char* timing[]={"collect","ini","plan","lock_wait","lock_held","unity_scan","submit","mapped_compare"};
+  constexpr const char* timing[]={"collect","ini","plan","lock_wait","lock_held","unity_scan","submit","mapped_compare",
+                                  "draw_match","buffer_track","skin_dispatch","skin_input","descriptor_clone","upload","gpu_skin","gpu_draw"};
   static_assert(std::size(timing)==TimeCount);
   std::string line;
   std::array<uint64_t,CountCount> measured{};
@@ -721,13 +738,19 @@ struct RenderPerf {
   }
   const auto rate=[&](Count hit,Count miss){const auto n=measured[hit]+measured[miss];return n?measured[hit]*100/n:0;};
   line+="skin_cache_hit_pct="+std::to_string(rate(SkinHit,SkinMiss))+" draw_cache_hit_pct="+std::to_string(rate(DrawHit,DrawMiss))+" ";
-  for(size_t i=0;i<times.size();i++){
-   const auto n=samples[i].exchange(0,std::memory_order_relaxed),ns=times[i].exchange(0,std::memory_order_relaxed);
-   line+=std::string(timing[i])+"_samples="+std::to_string(n)+" "+timing[i]+"_avg_us="+std::to_string(n?ns/n/1000:0)+" ";
-  }
   std::array<uint64_t,513> histogram{};
   uint64_t total=0;
   for(size_t i=0;i<frames.size();i++){histogram[i]=frames[i].exchange(0,std::memory_order_relaxed);total+=histogram[i];}
+  line+="replacement="+std::to_string(replacing)+" ";
+  for(size_t i=0;i<times.size();i++){
+   const auto n=samples[i].exchange(0,std::memory_order_relaxed),ns=times[i].exchange(0,std::memory_order_relaxed);
+   line+=std::string(timing[i])+"_samples="+std::to_string(n)+" "+timing[i]+"_avg_us="+std::to_string(n?ns/n/1000:0)+" ";
+   // CPU scopes may overlap. Extrapolate only periodic CPU samples, never GPU timestamps.
+   if(i<GpuSkin&&total){
+    const auto step=interval(Time(i));
+    line+=std::string(timing[i])+(step==1?"_us_per_frame=":"_est_us_per_frame=")+std::to_string(ns*step/total/1000)+" ";
+   }
+  }
   auto percentile=[&](unsigned p){
    if(!total)return uint64_t(0);
    const auto target=(total*p+99)/100;uint64_t accumulated=0;
@@ -2769,6 +2792,7 @@ public:
    mappedHashBytes-=it->second.data.size();it=mappedHashes.erase(it);
   }}
  void bound(uint64_t buffer,uint64_t memory,uint64_t offset){
+  RenderPerf::Scope measure(perf,RenderPerf::BufferTrack);
   std::lock_guard<std::mutex> l(m);auto b=buffers.find(buffer);if(b==buffers.end())return;
   unindexBinding(buffer,b->second);
   if(b->second.bound){b->second.matches.clear();b->second.origins.clear();b->second.captured=false;}
@@ -2776,11 +2800,13 @@ public:
   ++b->second.skinRevision;b->second.signatures.clear();b->second.readVersion=++resourceVersion;b->second.skinWriteEpoch=skinWriteEpoch;
   auto& aliases=bindingsByMemory[memory];aliases.offsets.emplace(offset,buffer);aliases.widest=std::max(aliases.widest,b->second.size);
  }
- void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){std::lock_guard<std::mutex> l(m);
+ void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){
+  RenderPerf::Scope measure(perf,RenderPerf::BufferTrack);std::lock_guard<std::mutex> l(m);
   mappedMemory[memory].record(offset,size,1+skinMapEpoch.fetch_add(1,std::memory_order_release));
   maps[memory]={static_cast<const uint8_t*>(p),offset,size,++resourceVersion};
  }
  void unmapped(uint64_t memory){
+  RenderPerf::Scope measure(perf,RenderPerf::BufferTrack);
   std::lock_guard<std::mutex> l(m);
   const auto at=maps.find(memory);
   if(at==maps.end())return;
@@ -2795,6 +2821,7 @@ public:
  }
  // A copy into an index buffer: each region's source bytes, as written into the staging memory before the copy.
  void copied(uint64_t src,uint64_t dst,const Copy* regions,uint32_t count,uintptr_t command=0){
+  RenderPerf::Scope measure(perf,RenderPerf::BufferTrack);
   std::lock_guard<std::mutex> l(m);auto d=buffers.find(dst);if(d==buffers.end())return;auto s=buffers.find(src);
   if(gpuBuffersEnabled()&&(d->second.usage&(resourceUsages|transferDst)))for(uint32_t i=0;i<count;i++){
    const auto& r=regions[i];if(!r.size||r.dstOffset>d->second.size||r.size>d->second.size-r.dstOffset)continue;
@@ -3072,6 +3099,7 @@ public:
  }
  void updated(uintptr_t command,uint64_t dst,uint64_t offset,uint64_t size,const void* data,
               std::optional<uint32_t> fill={}){
+  RenderPerf::Scope measure(perf,RenderPerf::BufferTrack);
   if(!gpuBuffersEnabled())return;
   std::lock_guard<std::mutex> l(m);auto d=buffers.find(dst);if(d==buffers.end()||offset>=d->second.size)return;
   if(size==~0ull&&!data)size=d->second.size-offset;
@@ -3322,6 +3350,7 @@ public:
   return b.skinCrc==expected;
  }
  int drawIndexed(uintptr_t command,uint32_t count,uint32_t instances,uint32_t first,int32_t baseVertex,uint32_t firstInstance,SkinHit* skin=nullptr,std::vector<IndexIdentity>* identities=nullptr){
+  RenderPerf::Scope measure(perf,RenderPerf::DrawMatch);
   if(!count||!instances)return -1;
   std::lock_guard<std::mutex> l(m);
   if(!st.indexedDraws)indexedDrawSeen.store(true,std::memory_order_relaxed);

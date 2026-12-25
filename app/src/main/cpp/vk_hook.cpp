@@ -749,6 +749,53 @@ struct PublicRecording;
 using SkinQuery=std::pair<VkQueryPool,uint32_t>;
 constexpr size_t maxSkinQueries=8192;
 std::atomic<bool> skinQueriesSeen{false};
+using ms::vkcap::RenderPerf;
+std::atomic<PFN_vkCreateQueryPool> perfCreateQueries{nullptr};
+std::atomic<PFN_vkCmdResetQueryPool> perfResetQueries{nullptr};
+// Private timestamps never enter the game's host synchronization tracker.
+// Reserve 32 indices per endpoint for multiview render passes.
+struct PerfQueries {
+ static constexpr unsigned stride=32;
+ VkDevice device{};
+ VkQueryPool pool{};
+ float period=0;
+ unsigned bits=0;
+ uint64_t session=0;
+ bool submitted=false,skin=false,draw=false;
+ size_t drawGate=SIZE_MAX;
+ ~PerfQueries(){if(pool)gpuDestroyQueryPool.load()(device,pool,nullptr);}
+ void collect()const{
+  auto& perf=T().perf;
+  if(!submitted||!perf.enabled.load(std::memory_order_relaxed)||session!=perf.session.load())return;
+  const auto read=[&](unsigned first,RenderPerf::Time tag){
+   uint64_t ticks[2]{};
+   for(unsigned i=0;i<2;++i){
+    if(gpuGetQueryPoolResults.load()(device,pool,first+i*stride,1,sizeof(uint64_t),ticks+i,sizeof(uint64_t),
+                                    VK_QUERY_RESULT_64_BIT)!=VK_SUCCESS)return;
+   }
+   const auto delta=(ticks[1]-ticks[0])&(UINT64_MAX>>(64-bits));
+   const double ns=double(delta)*period;
+   if(ns<double(UINT64_MAX))perf.duration(tag,uint64_t(ns));
+  };
+  if(skin)read(0,RenderPerf::GpuSkin);
+  if(draw)read(2*stride,RenderPerf::GpuDraw);
+ }
+};
+struct PerfGpuScope {
+ VkCommandBuffer command;
+ VkQueryPool pool{};
+ unsigned first;
+ PerfGpuScope(VkCommandBuffer cmd,PerfQueries* page,RenderPerf::Time tag):command(cmd),first(tag==RenderPerf::GpuSkin?0:2*PerfQueries::stride){
+  if(!page||!T().perf.enabled.load(std::memory_order_relaxed))return;
+  auto& used=first?page->draw:page->skin;
+  if(used)return;
+  used=true;pool=page->pool;
+  gpuCmdWriteTimestamp.load()(command,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,pool,first);
+ }
+ ~PerfGpuScope(){
+  if(pool)gpuCmdWriteTimestamp.load()(command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,pool,first+PerfQueries::stride);
+ }
+};
 struct TintCmd {
  struct DepthWrite {
   VkImageView view;
@@ -809,7 +856,11 @@ struct TintCmd {
  void pinBuffer(VkBuffer value){if(gpuBuffers.insert(value).second){++commandPinsRevision;}}
  void pinCatalog(uint64_t value){if(skinCatalogs.insert(value).second){++commandPinsRevision;}}
  void pinPipeline(VkPipeline value){if(gpuPipelines.insert(value).second){++commandPinsRevision;}}
- void forgetPins(){if(!gpuSets.empty()||!gpuBuffers.empty()||!skinCatalogs.empty()||!gpuPipelines.empty()){++commandPinsRevision;}}
+ std::shared_ptr<PerfQueries> perfQueries{};
+ void forgetPins(){
+  // Reset/free is the first point where the application guarantees completion.
+  if(perfQueries){perfQueries->collect();perfQueries.reset();}
+  if(!gpuSets.empty()||!gpuBuffers.empty()||!skinCatalogs.empty()||!gpuPipelines.empty()){++commandPinsRevision;}}
 };
 struct TextureGpu {
  VkImage image{};VkDeviceMemory memory{};VkImageView view{};uint64_t bytes=0;
@@ -2390,6 +2441,10 @@ customShader::BuildApi shaderBuildApi(){
 // Pipeline creation on the worker can consume these game handles until the corresponding destroy hook.
 std::shared_mutex shaderObjects;
 struct TintDevice {
+ std::map<uint32_t,unsigned> timestampBits;
+ float timestampPeriod=0;
+ unsigned perfSequence=0;
+ std::vector<std::shared_ptr<PerfQueries>> perfPages;
  // A borrowed skinned range is readable only during its own planning scope.
  const migoto::Ref* skinRead=nullptr;
  uint64_t scratchWrites=0;
@@ -2700,7 +2755,6 @@ std::vector<TextureProgram> texturePrograms;
 std::shared_ptr<const PublicIni> publicObservers;
 uint64_t textureKey(unsigned profile){return T().hotReload?texturePrograms.at(profile).resourceVersion:profile;}
 using ms::vkcap::Profiles;
-using ms::vkcap::RenderPerf;
 std::map<uint32_t,Profiles> textureIBPrograms;
 std::unordered_map<uint32_t,Profiles> textureHashPrograms;
 std::unordered_map<uint32_t,Profiles> textureWidthPrograms,textureHeightPrograms,textureFormatPrograms,textureBufferPrograms,textureBufferBindPrograms;
@@ -3568,6 +3622,7 @@ struct SampledUpload {
 };
 bool stageSampledImages(VkDevice d,VkQueue queue,uint32_t family,TextureUpload& u,
                         const std::vector<SampledUpload>& lookup,uint64_t budget){
+ RenderPerf::Scope perfTimer(T().perf,RenderPerf::Upload);
  if(lookup.empty())return false;
  u.images.resize(lookup.size());VkDeviceSize size=0;std::vector<std::vector<VkBufferImageCopy>> regions(lookup.size());
  for(size_t i=0;i<u.images.size();i++){
@@ -3620,7 +3675,8 @@ bool stageSampledImages(VkDevice d,VkQueue queue,uint32_t family,TextureUpload& 
   barrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,nullptr,0,nullptr,uint32_t(barriers.size()),barriers.data());
  }))return false;
  const auto submitted=textureNow();
- for(auto& image:u.images){image.submittedAt=submitted;}
+ T().perf.count(RenderPerf::Uploads,u.images.size());
+ for(auto& image:u.images){image.submittedAt=submitted;T().perf.count(RenderPerf::UploadBytes,image.payload);}
  u.usedFamily=family;u.queued=true;return true;
 }
 bool stageSkinImages(VkDevice device,VkQueue queue,uint32_t family,TextureUpload& upload,
@@ -5142,6 +5198,10 @@ const char* unsupportedDescriptorState(const VkDeviceCreateInfo& create,uint32_t
    if(q.flags||q.queueCount!=1||f>=n||!(props[f].queueFlags&VK_QUEUE_GRAPHICS_BIT)||(T().skinnedModel&&!(props[f].queueFlags&VK_QUEUE_COMPUTE_BIT)))continue;
    unsigned same=0;for(uint32_t j=0;j<c->queueCreateInfoCount;j++)same+=c->pQueueCreateInfos[j].queueFamilyIndex==f;
    if(same==1)u.families.insert(f);
+   if(same==1&&props[f].timestampValidBits&&properties.limits.timestampComputeAndGraphics){
+    device.timestampBits[f]=props[f].timestampValidBits;
+    device.timestampPeriod=properties.limits.timestampPeriod;
+   }
    if(same==1&&(props[f].queueFlags&VK_QUEUE_COMPUTE_BIT)){device.shaders.computeFamilies.insert(f);}
   }
  });
@@ -5762,6 +5822,11 @@ void submittedCommand(VkQueue queue,VkCommandBuffer command,bool supported,SkinS
   auto& dev=s.devices.at(q->second.first);if(!dev.upload.queued||dev.upload.usedFamily!=q->second.second)return;
   auto it=s.commands.find(command);if(it==s.commands.end()||it->second.first!=q->second.first)return;
   const auto& recorded=it->second.second;
+  if(auto* page=recorded.perfQueries.get()){
+   page->submitted=supported;
+   if(page->drawGate!=SIZE_MAX)page->draw=recorded.skinGates&&page->drawGate<recorded.skinGates->gates.size()&&
+      recorded.skinGates->gates[page->drawGate].replacement;
+  }
   publishDepth(dev,recorded,supported);
   if(it->second.second.waitsForHost){T().skinHostSync(SkinSync::HostWait);}
   for(auto b:it->second.second.skinProduced){auto o=dev.skin.output.find(b);if(o!=dev.skin.output.end())o->second.queued=true;}
@@ -7185,8 +7250,38 @@ void tintOnDestroyDevice(VkDevice d,const VkAllocationCallbacks* a){
   for(auto j=s.commands.begin();j!=s.commands.end();)if(j->second.first==d){j->second.second.forgetPins();j=s.commands.erase(j);}else ++j;
  });tintDestroyDevice.load()(d,a);
 }
+void beginPerfQueries(VkDevice device,TintDevice& dev,VkCommandBuffer command,TintCmd& state){
+ if(state.level!=VK_COMMAND_BUFFER_LEVEL_PRIMARY||state.beginFlags!=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT||
+    !dev.unprotectedPools.count(state.pool)||!perfCreateQueries.load()||!perfResetQueries.load()||
+    !gpuCmdWriteTimestamp.load()||!gpuGetQueryPoolResults.load()||!gpuDestroyQueryPool.load())return;
+ const auto family=dev.families.find(state.pool);
+ if(family==dev.families.end())return;
+ const auto bits=dev.timestampBits.find(family->second);
+ if(bits==dev.timestampBits.end()||!bits->second||bits->second>64||!(dev.timestampPeriod>0))return;
+ // Vary the sample phase so repeated command sequences don't always hit the same pass.
+ dev.perfSequence=dev.perfSequence*1664525u+1013904223u;
+ if(dev.perfSequence>>29)return;
+ auto& pages=dev.perfPages;
+ auto page=std::find_if(pages.begin(),pages.end(),[](const auto& item){return item.use_count()==1;});
+ constexpr uint32_t count=4*PerfQueries::stride;
+ if(page==pages.end()){
+  if(pages.size()>=16)return;
+  auto next=std::make_shared<PerfQueries>();
+  const VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,nullptr,0,VK_QUERY_TYPE_TIMESTAMP,count,0};
+  VkQueryPool pool{};
+  if(perfCreateQueries.load()(device,&info,nullptr,&pool)!=VK_SUCCESS)return;
+  next->device=device;next->pool=pool;
+  pages.push_back(std::move(next));page=std::prev(pages.end());
+ }
+ auto& q=**page;
+ q.period=dev.timestampPeriod;q.bits=bits->second;q.session=T().perf.session.load();
+ q.submitted=q.skin=q.draw=false;q.drawGate=SIZE_MAX;
+ state.perfQueries=*page;
+ perfResetQueries.load()(command,q.pool,0,count);
+}
 void tintBegin(VkCommandBuffer c,VkCommandBufferUsageFlags flags=0){tintObserve([&](auto& s){auto i=s.commands.find(c);if(i!=s.commands.end()){
  auto& state=i->second.second;state.forgetPins();state=TintCmd{state.pool,state.level};state.beginFlags=flags;
+ if(T().perf.enabled.load(std::memory_order_relaxed))beginPerfQueries(i->second.first,s.devices.at(i->second.first),c,state);
  }});}
 ::VkResult tintOnEndCommandBuffer(VkCommandBuffer command){
  recordPublicReads(command);
@@ -7542,6 +7637,8 @@ struct PairedDispatch {
  uint32_t nativeGroups=0;
 };
 void issueSkin(VkCommandBuffer cmd,TintCmd& cstate,VkDescriptorSet set,VkDescriptorSet uniform,const SkinBuffer& out,uint32_t vertices,SkinTail tail={},PairedDispatch paired={}){
+ PerfGpuScope timer(cmd,cstate.perfQueries.get(),RenderPerf::GpuSkin);
+ T().perf.count(RenderPerf::SkinJobs);T().perf.count(RenderPerf::SkinVertices,vertices+tail.vertices);
  if(T().hotReload){cstate.pinBuffer(out.buffer);cstate.pin(set);}
  auto barrier=upCmdPipelineBarrier.load();VkBufferMemoryBarrier memory{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,nullptr,VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,
   VK_ACCESS_SHADER_WRITE_BIT,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,out.buffer,0,out.size};
@@ -9497,6 +9594,7 @@ migoto::DrawInfo skinInputDraw(const SharedSkin& profile,const SkinLogicPass& ro
 // indexed draw. Observe an unambiguous, recorded producer once, retaining its
 // bindings for the usual indexed path. IB-derived aliases must wait for the IB.
 void observeRecordedSkinInput(TintDevice& device,unsigned id,const SkinSource& source){
+ RenderPerf::Scope perfTimer(T().perf,RenderPerf::SkinInput);
  const auto& skin=sharedSkins[id];
  if(!skin.logic||skin.animated||skin.frameState||skin.logic->geometrySelector||skin.poseVersion||
     skin.logicPasses.empty()||!source.revision||!source.vertices)return;
@@ -9826,6 +9924,7 @@ void sharedSkinDispatch(VkDevice device,VkCommandBuffer cmd,TintCmd& state,TintD
  if(candidates.empty()){T().perf.count(RenderPerf::SkinUnmatched);}
 }
 void skinOnCmdDispatch(VkCommandBuffer cmd,uint32_t x,uint32_t y,uint32_t z){
+ RenderPerf::Scope perfTimer(T().perf,RenderPerf::SkinDispatch);
  auto dispatch=upCmdDispatch.load();
  std::shared_lock<std::shared_mutex> catalog(T().registryMutex);
  if(T().inspectShaders&&T().evidenceActive()){
@@ -9976,6 +10075,7 @@ bool tintPool(VkDevice device,TintDevice& dev){
 VkDescriptorSet tintClone(VkDevice d,TintDevice& dev,TintSet& target,TintImg* image,unsigned part,const TintViews& overrides,
                          const TintSamplers& samplers={},TintCmd* command=nullptr,const TintBuffers& buffers={},
                          uint32_t temporaryViews=0){
+ RenderPerf::Scope perfTimer(T().perf,RenderPerf::Descriptor);
  const bool preset=std::any_of(overrides.begin(),overrides.end(),[](auto view){return bool(view);})||
                    std::any_of(buffers.begin(),buffers.end(),[](const auto& buffer){return bool(std::get<0>(buffer));});
  if(!preset&&!image)return {};
@@ -15257,6 +15357,7 @@ void resourceBatchedDraw(VkCommandBuffer command,const ms::vkcap::RenderDraw& dr
  recordRenderDraw(command,draw);
 }
 struct TintDraw {
+ PerfQueries* perfQueries=nullptr;
  struct Pass {
   ms::Submesh range;VkDescriptorSet material;RegexDraw shader;
   ms::LogicDriver::IndexedInstances instances{};
@@ -16122,7 +16223,13 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
   };
   bool regexPlanned=false;
   SkinOutput* drawnPose=nullptr;
-  auto publish=[&]{published=true;plan.attachments.pin(state);result=std::move(plan);};
+  auto publish=[&]{
+   if(shared&&plan.bindings&&state.perfQueries&&!state.perfQueries->draw){
+    plan.perfQueries=state.perfQueries.get();
+    if(plan.gateBuffer&&state.skinGates)plan.perfQueries->drawGate=state.skinGates->gates.size()-1;
+   }
+   published=true;plan.attachments.pin(state);result=std::move(plan);
+  };
   auto finish=[&]{
    if(!plan.deferredSkin.empty()&&(!callerGeometry||!prepareSkinGate(i->second.first,d,state,plan,*callerGeometry,shared.profile,shared.slot))){
     if(const auto effects=skinGateEffects(plan)){T().noteSkinBranch(effects);}
@@ -16927,6 +17034,7 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
   }
   if((active||plan.gateBuffer)&&(plan.callerShader.pipeline||plan.replacement||!plan.attachments.empty()||
              (shared&&((plan.bindings&&plan.slot.count)||!plan.draws.empty())))){
+   PerfGpuScope timer(command,plan.perfQueries,RenderPerf::GpuDraw);
    const auto order=shared&&(previousBlend||plan.constantBlend)&&(!texture||texture->passive())?
     planBlendOrder(command,plan,shared,previousBlend):BlendOrder{};
    VkDeviceSize indirectOffset=plan.gateOffset;
@@ -16976,6 +17084,14 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
           bindVertices(plan.oldVertex,plan.oldOffsets);}
     };
     auto original=[&]{bindGeometry(false);bindMaterial(overlay?overlay->replacement:plan.original);drawWithShader(plan.callerShader,render);};
+    if(T().perf.enabled.load(std::memory_order_relaxed)&&shared){
+     uint64_t calls=0,indices=0;
+     if(plan.draws.empty()){calls=1;indices=uint64_t(plan.slot.count)*instances;}
+     for(const auto& pass:plan.draws)if(pass.instances.packedGeometry()&&pass.range.count){
+      ++calls;indices+=uint64_t(pass.range.count)*pass.instances.count;
+     }
+     T().perf.count(RenderPerf::DrawCalls,calls);T().perf.count(RenderPerf::DrawIndices,indices);
+    }
     if(plan.draws.empty()){
      bindGeometry(true);bindMaterial(plan.replacement);
      drawWithShader(plan.callerShader,{true,plan.slot.count,instances,plan.slot.start,firstInstance,0});
@@ -20718,6 +20834,7 @@ static bool installLoader(std::string& detail,InstallTrace& trace,PageReservatio
  if(vkcap::tracker().tintHooks||vkcap::tracker().gpuEnabled()){
   if(vkcap::tracker().allSkins||vkcap::tracker().renderTextures){
    get(logicQueuePresent,"vkQueuePresentKHR");
+   get(perfCreateQueries,"vkCreateQueryPool");get(perfResetQueries,"vkCmdResetQueryPool");
    get(gpuCreateSemaphore,"vkCreateSemaphore");get(gpuDestroySemaphore,"vkDestroySemaphore");
   }
 #define TINT_LOAD(F) get(tint##F,"vk" #F);if(vkcap::tracker().tintHooks&&!tint##F.load()){detail="Vulkan 替换缺少 vk" #F;vkcap::tracker().installed(false,detail);return false;}

@@ -7,6 +7,22 @@
 using namespace ms::vkcap;
 int main(){
  {
+  RenderPerf perf;
+  assert(!perf.sample(RenderPerf::DrawMatch));
+  perf.configure(true,false);
+  perf.duration(RenderPerf::DrawMatch,2000);perf.duration(RenderPerf::Upload,40000);
+  perf.frames[80]=2;perf.frameNs=40000000;perf.previousPresent=1;
+  const auto line=perf.report();
+  assert(line.find("replacement=0 ")!=line.npos&&line.find("frame_avg_us=20000 ")!=line.npos);
+  assert(line.find("draw_match_est_us_per_frame=64 ")!=line.npos&&line.find("upload_us_per_frame=20 ")!=line.npos);
+  perf.count(RenderPerf::Uploads,3);perf.configure(true,false);
+  assert(perf.counts[RenderPerf::Uploads]==3);
+  perf.configure(true,true);
+  assert(!perf.previousPresent&&!perf.counts[RenderPerf::Uploads]);
+  perf.configure(false,true);perf.present();
+  assert(!perf.previousPresent&&!perf.sample(RenderPerf::Unity));
+ }
+ {
   Tracker t;t.enabled=t.hotReload=t.observeVertexInputs=true;
   for(unsigned i=1;i<=4;i++){t.created(i,512,0xa3);t.bound(i,i+10,0);}
   const auto pos=*t.skinBufferView(1,16,120,32),blend=*t.skinBufferView(2,32,96,32);

@@ -4,17 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.provider.MediaStore
 import android.widget.Toast
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -210,12 +201,12 @@ private fun SceneDistanceRow(state: AppState, target: String?) {
     val title = "场景渲染距离"
     val saved = remember(state.game, state.revision) { state.sceneDistance() }
     var open by rememberSaveable(state.game) { mutableStateOf(false) }
-    fun number(percent: Int) = (percent / 100.0).toString()
-    fun label(percent: Int) = if (percent == Control.DISTANCE_DEFAULT) "1.0×（原版）" else "${number(percent)}×"
-    var input by rememberSaveable(state.game) { mutableStateOf(number(saved)) }
-    val draft = remember(input) { Control.parseSceneDistance(input) }
+    fun label(percent: Int) = if (percent == Control.DISTANCE_DEFAULT) "1.0×（原版）" else "${percent / 100.0}×"
+    // Keep the raw drag position. Feeding the rounded multiplier back interrupts COUI slider motion.
+    var position by rememberSaveable(state.game) { mutableStateOf(Control.distancePosition(saved)) }
+    val draft = Control.distanceAt(position)
     ActionRow(title, label(saved), showNext = true, modifier = focusRow(title, target)) {
-        input = number(saved)
+        position = Control.distancePosition(saved)
         open = true
     }
     if (!hasBeenShown(open)) return
@@ -226,43 +217,26 @@ private fun SceneDistanceRow(state: AppState, target: String?) {
         confirmAction = primaryDialogAction("确定") {
             if (draft != saved) state.setSceneDistance(draft)
             open = false
-        }.copy(enabled = draft != 0),
+        },
     ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = CouiDialogDefaults.contentPadding)
             .padding(bottom = CouiDialogDefaults.messageBottom)) {
-            val colors = CouiTheme.colorScheme
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(text = "自定义倍率", kind = CouiTextKind.ItemTitle, modifier = Modifier.weight(1f))
-                BasicTextField(
-                    value = input, onValueChange = { input = it }, singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    cursorBrush = SolidColor(colors.accent),
-                    textStyle = rememberCouiTextStyle(CouiTextKind.ItemTitle).copy(
-                        color = colors.onSurface, textAlign = TextAlign.Center),
-                    modifier = Modifier.width(96.dp).background(colors.onSurface.copy(alpha = .08f), RoundedCornerShape(12.dp))
-                        .padding(horizontal = 8.dp, vertical = 12.dp).semantics { contentDescription = "自定义倍率" },
-                )
-                Text(text = "×", kind = CouiTextKind.ItemTitle, modifier = Modifier.padding(start = 8.dp))
-            }
-            if (draft == 0) Text(text = "请输入 1 到 20 之间的数，最多两位小数", kind = CouiTextKind.ItemSummary)
-            val shown = if (draft == 0) saved else draft
+            Text(text = label(draft), kind = CouiTextKind.ItemTitle)
             Slider(modifier = Modifier.fillMaxWidth().semantics {
                 contentDescription = title
-                stateDescription = label(shown)
-            }, value = Control.distancePosition(shown), valueRange = 0f..1f, showTickMarks = false,
-                onValueChange = { input = number(Control.distanceAt(it)) })
+                stateDescription = label(draft)
+            }, value = position, valueRange = 0f..1f, showTickMarks = false,
+                onValueChange = { position = it })
             Row(Modifier.fillMaxWidth()) {
                 Text(text = "1×", kind = CouiTextKind.ItemSummary, modifier = Modifier.weight(1f))
                 Text(text = "20×", kind = CouiTextKind.ItemSummary)
             }
-            Text(text = "调整远景区块切换距离和场景模型细节。实际效果受场景限制，部分区域需传送后刷新。建议从 1.25× 试起，高倍率可能导致卡顿或闪退。",
-                kind = CouiTextKind.ItemSummary, color = CouiTheme.colorScheme.onSurfaceVariant)
         }
         ResetAction(
             modifier = Modifier.fillMaxWidth().padding(horizontal = CouiDialogDefaults.buttonEdgePadding),
             text = "恢复原版", surface = CouiTheme.colorScheme.onSurface.copy(alpha = .08f),
             ink = CouiDialogDefaults.themeColors().action, enabled = open && draft != Control.DISTANCE_DEFAULT,
-        ) { input = number(Control.DISTANCE_DEFAULT) }
+        ) { position = Control.distancePosition(Control.DISTANCE_DEFAULT) }
     }
 }
 
@@ -424,7 +398,11 @@ internal fun DebugScreen(state: AppState, target: String?) {
         val revision = state.revision
         val skip3dm = remember(state.game, revision) { state.experiment("skip3dmConversion") }
         val keySteps = remember(state.game, revision) { state.experiment("keySteps") }
+        val perf = remember(state.game, revision) { state.experiment("vulkanPerf") }
         Group {
+            ToggleRow("Vulkan 性能诊断", perf, "每 5 秒将帧耗时、蒙皮、绘制和贴图上传统计写入信息级日志",
+                modifier = focusRow("Vulkan 性能诊断", target)) { state.setExperiment("vulkanPerf", it) }
+            Divider()
             ToggleRow("不使用 3DMigoto 转换", skip3dm, "开启后使用内置转换器。应用到已有 MOD 需重新转换",
                 modifier = focusRow("不使用 3DMigoto 转换", target)) { state.setExperiment("skip3dmConversion", it) }
             Divider()
