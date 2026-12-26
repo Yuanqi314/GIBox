@@ -11,6 +11,24 @@ final class ExternalLibraries {
 
     interface Source { void copyTo(File target)throws Exception; }
 
+    // Keep the original filename for implicit namespaces. Stage single files
+    // through the same catalog transaction as archives, including on updates.
+    static void copyIni(File target,String name,InputStream input)throws IOException{
+        DocumentPaths.name(name);
+        Json.check(name.toLowerCase(Locale.ROOT).endsWith(".ini"),"请选择 INI 文件");
+        Files.createDirectory(target.toPath());
+        try(OutputStream output=Files.newOutputStream(new File(target,name).toPath(),StandardOpenOption.CREATE_NEW)){
+            byte[] chunk=new byte[8192];
+            int total=0;
+            for(int n;(n=input.read(chunk))!=-1;){
+                total+=n;
+                Json.check(total<=ModConfig.MAX_INI_BYTES,"INI 文件过大");
+                output.write(chunk,0,n);
+            }
+            Json.check(total>0,"INI 文件为空");
+        }
+    }
+
     ExternalLibraries(File files){live=new File(files,"external-libraries");}
     File sources(){return new File(live,"Libraries");}
 

@@ -18,7 +18,7 @@ import java.io.FileOutputStream
 @Composable
 internal fun ExternalLibrariesScreen(state: AppState) {
     var update by rememberSaveable { mutableStateOf<String?>(null) }
-    val zip = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    val document = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) state.importLibrary(uri, false, update)
         update = null
     }
@@ -30,12 +30,15 @@ internal fun ExternalLibrariesScreen(state: AppState) {
         if (!state.storage) state.needStorage()
         else {
             update = name
-            if (directory) folder.launch(null) else zip.launch(zipTypes + "application/octet-stream")
+            // Android providers assign different MIME types to INI files.
+            if (directory) folder.launch(null) else document.launch(arrayOf("*/*"))
         }
     }
     PreferencePage("第三方公共库", state::back) {
         Group {
-            ActionRow("导入 ZIP") { choose(null, false) }
+            ActionRow("内置公共库", "已包含 TexFX 和 ORFix，无需重复安装。镜头靠近时角色消失，可在辅助功能中开启「取消角色渐隐」。")
+            Divider()
+            ActionRow("导入 INI 或 ZIP", "单文件库可直接选择 INI。含贴图或着色器的库请导入完整压缩包或文件夹。") { choose(null, false) }
             Divider()
             ActionRow("导入文件夹") { choose(null, true) }
         }
@@ -43,7 +46,7 @@ internal fun ExternalLibrariesScreen(state: AppState) {
             Group {
                 ActionRow(name)
                 Divider()
-                ActionRow("从 ZIP 更新") { choose(name, false) }
+                ActionRow("从 INI 或 ZIP 更新") { choose(name, false) }
                 Divider()
                 ActionRow("从文件夹更新") { choose(name, true) }
                 Divider()

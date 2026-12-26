@@ -300,11 +300,12 @@ final class ModConfig {
         for(Map.Entry<Integer,String> entry:additions.entrySet())lines[entry.getKey()-1]+=entry.getValue();
         return String.join("\n",lines);
     }
+    static final int MAX_INI_BYTES = 4 << 20;
     static String source(File file) {return source(file,null);}
     static String source(File file,Set<String> notes) {return source(file,notes,Collections.emptyMap());}
     static String source(File file,Set<String> notes,Map<String,String[]> skin) {
         try {
-            if (file.length() > 4L * 1024 * 1024) throw new IllegalArgumentException("INI 文件过大：" + file);
+            if (file.length() > MAX_INI_BYTES) throw new IllegalArgumentException("INI 文件过大：" + file);
             return streamFallback(file.getParentFile(),conversionSource(new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8).replace("\uFEFF", "")),notes,skin);
         } catch (IOException e) { throw new IllegalArgumentException("无法读取 INI：" + file, e); }
     }

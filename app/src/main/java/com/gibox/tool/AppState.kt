@@ -240,10 +240,18 @@ class AppState private constructor(private val context: Context) {
             installDefaultLibraries(pkg)
             val resolver = context.contentResolver
             val folder = if (directory) LibraryFolder(resolver, uri) else null
-            val archive = if (directory) null else SafSource(resolver, uri, context.cacheDir)
-            val name = update ?: folder?.name() ?: archive!!.name().substringBeforeLast(".")
+            val document = if (directory) null else SafSource(resolver, uri, context.cacheDir)
+            val file = document?.name()
+            val name = update ?: folder?.name() ?: requireNotNull(file).substringBeforeLast(".")
             val source = ExternalLibraries.Source { target ->
-                if (folder != null) folder.copyTo(target) else archive!!.copyTo(target, log)
+                when {
+                    folder != null -> folder.copyTo(target)
+                    file != null && file.endsWith(".ini", ignoreCase = true) -> {
+                        val input = resolver.openInputStream(uri) ?: error("无法读取所选 INI")
+                        input.use { ExternalLibraries.copyIni(target, file, it) }
+                    }
+                    else -> requireNotNull(document).copyTo(target, log)
+                }
             }
             externalLibraries.change(name, source, update != null, gameRoots(pkg).map(Control::shared), decoder, log)
         }, done = ::librariesChanged)

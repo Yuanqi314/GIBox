@@ -1,6 +1,7 @@
 package com.gibox.tool;
 
 import java.io.File;
+import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -47,6 +48,27 @@ public final class ExternalLibrariesTest {
             require(libs.change("Shared Menu",null,true,games,decoder,new StringBuilder()).isEmpty());
             require(libs.names().isEmpty());
             require(!new String(Files.readAllBytes(catalog.toPath()),StandardCharsets.UTF_8).contains("Panel.ini"));
+            byte[] script="namespace = Standalone\n[CommandListRun]\n$flag = 1\n[Constants]\nglobal $flag = 0\n".getBytes(StandardCharsets.UTF_8);
+            ExternalLibraries.Source single=target->ExternalLibraries.copyIni(target,"Helper.INI",new ByteArrayInputStream(script));
+            require(libs.change("Helper",single,false,games,decoder,new StringBuilder()).isEmpty());
+            File saved=new File(libs.sources(),"Helper/Helper.INI");
+            require(Arrays.equals(script,Files.readAllBytes(saved.toPath())));
+            byte[] one=Files.readAllBytes(catalog.toPath());
+            require(new String(one,StandardCharsets.UTF_8).contains("Helper.INI"));
+            require(Arrays.equals(one,Files.readAllBytes(new File(global,".vulkan-managed-libraries/texture.json").toPath())));
+            for(String bad:Arrays.asList("../Helper.ini","empty.ini","large.ini")){
+                byte[] bytes=bad.equals("empty.ini")?new byte[0]:bad.equals("large.ini")?new byte[ModConfig.MAX_INI_BYTES+1]:script;
+                try{
+                    libs.change("Helper",target->ExternalLibraries.copyIni(target,bad,new ByteArrayInputStream(bytes)),true,games,decoder,new StringBuilder());
+                    throw new AssertionError("invalid INI accepted");
+                }catch(java.io.IOException|IllegalArgumentException expected){
+                    require(Arrays.equals(one,Files.readAllBytes(catalog.toPath()))&&Arrays.equals(script,Files.readAllBytes(saved.toPath())));
+                }
+            }
+            byte[] newer="[Constants]\nglobal $flag = 1\n".getBytes(StandardCharsets.UTF_8);
+            require(libs.change("Helper",target->ExternalLibraries.copyIni(target,"Helper.INI",new ByteArrayInputStream(newer)),
+                true,games,decoder,new StringBuilder()).isEmpty());
+            require(Arrays.equals(newer,Files.readAllBytes(saved.toPath())));
             System.out.println("Public libraries: PASS (retained source tree, shared deployment, rollback, and delete)");
         }finally{ModelConverter.remove(root);}
     }
