@@ -138,7 +138,7 @@ public final class ModelConverter {
                 }
                 else if(key.startsWith("key")&&previous.lines.equals(s.lines))compatibility.add("已忽略完全相同的重复按键段："+s.name);
                 // 3DMigoto (IniHandler) parses only the first of two sections with one name and warns about the rest.
-                else compatibility.add("重复的 INI 段 ["+s.name+"]：与 3DMigoto 一样只用第一个，后面的忽略");
+                else compatibility.add("重复的 INI 段 ["+s.name+"] 后面的段将被忽略");
             }
         }
         Ini(File root)throws Exception {this(root,null);}
@@ -264,7 +264,7 @@ public final class ModelConverter {
         }
         Set<Integer> unmatched(Section s){
             Set<Integer> out=unmatchedLines(s);
-            if(!out.isEmpty())compatibility.add("["+s.name+"] 的 if / endif 不成对：与 3DMigoto 一样，多余的 endif / else 忽略，缺 endif 的 if 不起作用（其后的行总是执行）");
+            if(!out.isEmpty())compatibility.add("["+s.name+"] 的 if / endif 不成对 多余的 endif / else 将被忽略，缺 endif 的 if 不起作用（其后的行总是执行）");
             return out;}
         private final Map<String,Expr> expressions=new LinkedHashMap<>();
         Expr formula(String text){
@@ -4234,9 +4234,9 @@ public final class ModelConverter {
                 }
                 else if(ini.geometrySelector!=null||(o.sharedIni&&!staticBundlePart(ini,b)))throw new IllegalArgumentException("多 INI 蒙皮部件缺少可对应的实时绘制记录，见转换日志");
                 else if(independentLayers)throw new IllegalArgumentException("TexFx 透明部件缺少可对应原始 INI 的绘制入口，见转换日志");
-                else if(localShaderCalls)throw new IllegalArgumentException("模型 CustomShader 缺少可对应原始 INI 的绘制记录，见转换日志中的逻辑核心诊断");
-                else if(runtimeDraw)throw new IllegalArgumentException("模型绘制缺少可对应原始 INI 的实时记录，见转换日志中的逻辑核心诊断");
-                else if(driven!=null)log.append("逻辑核心数据未写入（原因见上）：此 MOD 只能按款式表手动切换\n");}
+                else if(localShaderCalls)throw new IllegalArgumentException("模型 CustomShader 缺少可对应原始 INI 的绘制记录，见转换日志");
+                else if(runtimeDraw)throw new IllegalArgumentException("模型绘制缺少可对应原始 INI 的实时记录，见转换日志");
+                else if(driven!=null)log.append("逻辑核心数据未写入 原因如上 此 MOD 只能按款式表手动切换\n");}
             if(projected!=null){
                 check(manifest.containsKey("logic"),"运行时几何缺少实时 INI");
                 log.append("运行时几何：按原始 INI 执行 ").append(ini.runtimeDraws.size()).append(" 条已打包的绘制，无需枚举款式或预演动画帧\n");
