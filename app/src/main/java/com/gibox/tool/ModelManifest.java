@@ -65,6 +65,8 @@ public final class ModelManifest {
      *  is not its input. */
     public boolean driven;
     public int mainKeyFile = -1;
+    /** Display the author's INI name without exposing its namespace or source directory. */
+    public String mainIniName = "";
     /** A texture-only mod (texture.json, TextureMod): no mesh; variants as in version 2. */
     public boolean textureMod;
     public final List<Key> keys = new ArrayList<>();
@@ -167,6 +169,8 @@ public final class ModelManifest {
                 Map<String, Object> data = Json.obj(logic, "logic");
                 r.driven = Json.bool(data.get("driven"), "logic.driven", false);
                 if (data.get("main") instanceof String && data.get("files") != null) {
+                    String main = ((String)data.get("main")).replace('\\', '/');
+                    r.mainIniName = main.substring(main.lastIndexOf('/') + 1);
                     List<Object> files = Json.arr(data.get("files"), "logic.files", 1, 64);
                     for (int i = 0; i < files.size(); i++) {
                         if (data.get("main").equals(Json.obj(files.get(i), "logic file").get("namespace"))) {
@@ -270,6 +274,7 @@ public final class ModelManifest {
                     remaining -= length;
                     texts.add(ModConfig.source(file));
                 }
+                r.mainIniName = "source.ini";
                 r.mainKeyFile = 0;
                 // source.ini remains the primary file on disk, but Vulkan
                 // numbers key events in the effective recursive load order.

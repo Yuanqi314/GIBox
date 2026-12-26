@@ -85,6 +85,26 @@ internal class GameMenuData(val pkg: String) {
         return Mod(dir, ids, stamp)
     }
 
+    // Only use explicit covers beside the deployed manifest. Arbitrary mod textures
+    // can be very large and are not screenshots of the selected outfit.
+    fun preview(mod: Mod): Bitmap? {
+        val covers = setOf("preview", "cover", "预览图", "封面")
+        val formats = setOf("webp", "png", "jpg", "jpeg")
+        val file = mod.dir.listFiles()?.firstOrNull {
+            it.nameWithoutExtension.lowercase() in covers &&
+                it.extension.lowercase() in formats &&
+                !Files.isSymbolicLink(it.toPath()) && it.isFile && it.length() in 1..(8L shl 20)
+        } ?: return null
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, options)
+        val side = maxOf(options.outWidth, options.outHeight)
+        if (side !in 1..8192) return null
+        options.inJustDecodeBounds = false
+        options.inSampleSize = 1
+        while (side / options.inSampleSize > 384) options.inSampleSize *= 2
+        return BitmapFactory.decodeFile(file.path, options)
+    }
+
     fun scan() = Control.models(pkg).listFiles().orEmpty().asSequence()
         .filter { !it.name.startsWith('.') && ModelManifest.exists(it) }
         .mapNotNull { runCatching { entry(it) }.getOrNull() }
