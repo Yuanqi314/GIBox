@@ -474,8 +474,12 @@ static void pointTrial(VkDevice device,VkPhysicalDevice physical,customShader::B
  };
  auto shader=std::make_shared<customShader::Shader>();
  shader->fragment=load(".frag.spv",VK_SHADER_STAGE_FRAGMENT_BIT);
- shader->geometry=load(".geom.spv",VK_SHADER_STAGE_GEOMETRY_BIT);
+ auto geometry=load(".geom.spv",VK_SHADER_STAGE_GEOMETRY_BIT);
+ geometry->positiveViewport=true;
+ shader->geometry=geometry;
  shader->state.topology=VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+ shader->state.depthTouched=true;
+ shader->state.depthEnable=false;
  VkPhysicalDeviceProperties props{};api.properties(physical,&props);
  if(!enabled){std::cout<<"Geometry shader not enabled, skipping probe\n";return;}
  auto mapped=customShader::pointGeometry(*shader->geometry,2,props.limits);
@@ -517,6 +521,9 @@ static void pointTrial(VkDevice device,VkPhysicalDevice physical,customShader::B
  graphics.samples.sType=VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
  graphics.samples.rasterizationSamples=VK_SAMPLE_COUNT_1_BIT;
  graphics.blend.sType=VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+ graphics.dynamic.sType=VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+ graphics.dynamicStates={VK_DYNAMIC_STATE_STENCIL_REFERENCE,VK_DYNAMIC_STATE_VIEWPORT};
+ graphics.dynamic.dynamicStateCount=2;
  graphics.stages[0].module=load(".vert.spv",VK_SHADER_STAGE_VERTEX_BIT);
  graphics.stages[1].module=shader->fragment;
  for(auto& stage:graphics.stages)stage.entry="main";
@@ -525,7 +532,7 @@ static void pointTrial(VkDevice device,VkPhysicalDevice physical,customShader::B
  api.features.geometryShader=VK_TRUE;
  auto ready=create();
  if(!ready.handle)std::cerr<<"probe pipeline: "<<ready.reason<<std::endl;
- assert(ready.handle&&ready.extra.size()==2);
+ assert(ready.handle&&ready.extra.size()==2&&ready.positiveViewports==1);
  customShader::release(device,api,ready);vkDestroyRenderPass(device,target.pass,nullptr);
  std::cout<<"Vulkan GS point probe PASS: layout, topology and device features\n";
 }

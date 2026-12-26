@@ -1603,6 +1603,21 @@ static void shaderViewportTrial(){
   customShader::checkBindings(menu,standalone,VK_SHADER_STAGE_FRAGMENT_BIT,0,extra);
   assert(false);
  }catch(const std::runtime_error&){}
+ {
+  TintDevice device{};
+  const auto original=fake<VkPipeline>(9871);
+  device.shaders.originals[original]=std::make_shared<customShader::Graphics>();
+  auto shader=std::make_shared<customShader::Shader>();
+  auto geometry=std::make_shared<customShader::Stage>();
+  geometry->positiveViewport=true;
+  shader->geometry=geometry;
+  ShaderPipelines::Cached* cached=nullptr;
+  std::string reason;
+  const bool tracking=trackShaderViewports.exchange(false);
+  queueShaderPipeline(device,original,{shader},reason,cached);
+  assert(trackShaderViewports.load()&&device.shaders.pending.size()==1);
+  trackShaderViewports=tracking;
+ }
  const VkViewport negative{2,27,8,-16,0.25f,0.75f},positive{1,3,20,25,0,1};
  const std::array<VkViewport,2> mixed{negative,positive};
  RecordedViewports command;
@@ -2217,6 +2232,14 @@ static void attachmentTargetTrial(){
  shader->state.depthTouched=true;shader->state.depthEnable=false;
  auto offscreenDepth=[&](){return customShader::create(device,fake<VkPhysicalDevice>(9677),false,sourcePipeline,{shader},builder,&targetLayout);};
  assert(offscreenDepth().handle==fake<VkPipeline>(9676));
+ // A depth-disabled color probe can inherit dynamic stencil state from the game.
+ sourcePipeline.dynamicStates={VK_DYNAMIC_STATE_STENCIL_REFERENCE,VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+                               VK_DYNAMIC_STATE_STENCIL_WRITE_MASK};
+ sourcePipeline.dynamic.dynamicStateCount=3;
+ assert(offscreenDepth().handle==fake<VkPipeline>(9676));
+ shader->state.stencilEnable=true;
+ assert(offscreenDepth().reason=="离屏模板操作缺少模板附件");
+ shader->state.stencilEnable.reset();
  shader->state.depthEnable=true;
  assert(!offscreenDepth().handle);
  shader->state.depthEnable.reset();shader->state.depthTouched=false;

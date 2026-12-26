@@ -4933,7 +4933,8 @@ VkPipeline queueGraphicsPipeline(TintDevice& device,VkPipeline original,const st
  versions.reserve(stack.size());
  for(const auto& shader:stack){
   versions.push_back(shader->version);
-  if(original&&shader->vertex&&shader->vertex->positiveViewport&&!trackShaderViewports.load(std::memory_order_relaxed)){
+  if(original&&customShader::needsPositiveViewport(shader->vertex.get(),shader->geometry.get())&&
+     !trackShaderViewports.load(std::memory_order_relaxed)){
    trackShaderViewports.store(true,std::memory_order_relaxed);
   }
  }

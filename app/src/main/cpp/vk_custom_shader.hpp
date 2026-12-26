@@ -1022,6 +1022,11 @@ inline Stage pointGeometry(const Stage& src,unsigned set,const VkPhysicalDeviceL
  }
  return result;
 }
+// A point probe keeps the native VS and emits positions from its custom GS.
+// Use the same condition when starting viewport capture and building the variant.
+inline bool needsPositiveViewport(const Stage* vertex,const Stage* geometry){
+ return (vertex&&vertex->positiveViewport)||(geometry&&geometry->positiveViewport);
+}
 inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independentBlend,const Graphics& game,
                       const std::vector<ShaderPtr>& stack,const BuildApi& api,const RenderTarget* target=nullptr,
                       bool standalone=false){
@@ -1123,12 +1128,16 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    if(s.depthTouched){
     depthOverride=true;
     require((target||game.depthPresent)&&!extendedDynamic(),"深度或模板覆盖与游戏管线不兼容");
-    if(!s.depthMerge||s.stencilRead)
-     require(!dynamic({VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK}),"模板读取掩码覆盖与动态状态冲突");
-    if(!s.depthMerge||s.stencilWrite)
-     require(!dynamic({VK_DYNAMIC_STATE_STENCIL_WRITE_MASK}),"模板写入掩码覆盖与动态状态冲突");
-    if(!s.depthMerge||s.stencilRef)
-     require(!dynamic({VK_DYNAMIC_STATE_STENCIL_REFERENCE}),"模板参考值覆盖与动态状态冲突");
+    // A target without a stencil attachment cannot consume inherited dynamic stencil values.
+    // Keep the dynamic declarations intact. The merged state below still rejects stencil tests.
+    if(!target||hasStencil){
+     if(!s.depthMerge||s.stencilRead)
+      require(!dynamic({VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK}),"模板读取掩码覆盖与动态状态冲突");
+     if(!s.depthMerge||s.stencilWrite)
+      require(!dynamic({VK_DYNAMIC_STATE_STENCIL_WRITE_MASK}),"模板写入掩码覆盖与动态状态冲突");
+     if(!s.depthMerge||s.stencilRef)
+      require(!dynamic({VK_DYNAMIC_STATE_STENCIL_REFERENCE}),"模板参考值覆盖与动态状态冲突");
+    }
     if(!s.depthMerge){
      explicitDepthOff=false;
      depth.depthTestEnable=VK_TRUE;depth.depthWriteEnable=VK_TRUE;depth.depthCompareOp=VK_COMPARE_OP_LESS;
@@ -1405,7 +1414,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   }
   auto viewport=game.viewport;viewport.pViewports=game.viewports.empty()?nullptr:game.viewports.data();
   std::vector<VkViewport> corrected;
-  if((vertex&&vertex->positiveViewport)||(geometry&&geometry->positiveViewport)){
+  if(needsPositiveViewport(vertex,geometry)){
    if(dynamic({VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT})){added.setup.viewportWithCount=true;}
    else if(dynamic({VK_DYNAMIC_STATE_VIEWPORT})){
     require(viewport.viewportCount&&viewport.viewportCount<=32,"动态视口数量超出支持范围");
