@@ -5959,6 +5959,73 @@ filename = Color.dds
  std::filesystem::remove_all(shared);
  std::cout<<"Vulkan mixed texture packs: PASS (verified IB spans without an Android texture hash, independent rules, isolated UI roles and ownership)\n";
 }
+static void descriptorPressureTrial(){
+ const auto device=fake<VkDevice>(8060);
+ TintDevice dev{};
+ dev.pool=fake<VkDescriptorPool>(8061);
+ static uintptr_t next;
+ next=9000;
+ const auto allocate=tintAllocateDescriptorSets.exchange(+[](VkDevice,const VkDescriptorSetAllocateInfo*,VkDescriptorSet* out){
+  *out=fake<VkDescriptorSet>(++next);return VK_SUCCESS;
+ });
+ const auto update=tintUpdateDescriptorSets.exchange(+[](VkDevice,uint32_t n,const VkWriteDescriptorSet* writes,uint32_t,const VkCopyDescriptorSet*){
+  assert(n==1&&writes[0].pBufferInfo->range==64);
+ });
+ const auto release=tintFreeDescriptorSets.exchange(+[](VkDevice,VkDescriptorPool,uint32_t,const VkDescriptorSet*){return VK_SUCCESS;});
+ ShaderPipelines::Cached pipeline{};
+ pipeline.variant.setLayout=fake<VkDescriptorSetLayout>(8062);
+ pipeline.variant.extra.push_back({0,VK_SHADER_STAGE_COMPUTE_BIT,{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,64,0,0,0,0,0}});
+ ShaderPipelines::Cached::Values values{};
+ std::get<2>(values[0])=fake<VkBuffer>(8063);
+ std::get<3>(values[0])=64;
+ // Each pass reads a different slice of the game's world buffer. Retain three
+ // frames of commands and a stable descriptor across cache and pool turnover.
+ std::array<std::set<VkDescriptorSet>,3> frames;
+ VkDescriptorSet stable{};
+ unsigned misses=0,replaced=0;
+ for(unsigned frame=0;frame<600;frame++){
+  ++dev.upload.clock;
+  CommandPins pins;
+  for(const auto& sets:frames)pins.sets.insert(sets.begin(),sets.end());
+  if(dev.upload.clock%60==0||descriptorMaintenance(dev.allocated,dev.upload.clock))collectGpuResources(device,dev,pins);
+  for(auto set:pins.sets)assert(dev.clones.count(set));
+  TintCmd command{};
+  auto bind=[&](unsigned slice){
+   std::get<6>(values[0])=slice*256;
+   const auto set=extraShaderSet(device,dev,pipeline,values,command);
+   if(!set)++misses;
+   return set;
+  };
+  const auto current=bind(0);
+  if(!frame)stable=current;
+  if(current!=stable)++replaced;
+  for(unsigned pass=1;pass<=3;pass++)bind(frame*3+pass);
+  frames[frame%frames.size()]=command.gpuSets;
+  assert(dev.allocated==dev.clones.size()&&dev.allocated<=tintSetLimit&&pipeline.descriptors.size()<=tintSetLimit);
+ }
+ // Exhaustion with every set pinned must still fail safely, then recover.
+ TintCmd held{};
+ for(unsigned i=0;dev.allocated<tintSetLimit;i++){
+  std::get<6>(values[0])=(2000+i)*256;
+  assert(extraShaderSet(device,dev,pipeline,values,held));
+ }
+ CommandPins all;
+ for(const auto& row:dev.clones)all.sets.insert(row.first);
+ collectDescriptorClones(device,dev,all);
+ assert(dev.allocated==tintSetLimit);
+ std::get<6>(values[0])=3000*256;
+ assert(!extraShaderSet(device,dev,pipeline,values,held));
+ std::get<6>(values[0])=0;
+ assert(extraShaderSet(device,dev,pipeline,values,held)==stable);
+ collectDescriptorClones(device,dev,CommandPins{held.gpuSets,{},{}});
+ assert(dev.allocated==tintSetTarget&&dev.clones.count(stable));
+ for(auto set:held.gpuSets)assert(dev.clones.count(set));
+ std::get<6>(values[0])=3000*256;
+ assert(extraShaderSet(device,dev,pipeline,values,held));
+ tintAllocateDescriptorSets=allocate;tintUpdateDescriptorSets=update;tintFreeDescriptorSets=release;
+ std::cout<<"Vulkan descriptor pressure: 600 frames, misses="<<misses<<" stable changes="<<replaced<<std::endl;
+ assert(!misses&&!replaced);
+}
 static void gpuLifetimeTrial(){
  const auto device=fake<VkDevice>(8001);
  const auto parent=fake<VkCommandBuffer>(8002),child=fake<VkCommandBuffer>(8003);
@@ -7587,7 +7654,7 @@ int main(){
  ordinaryTextureTrial();
  registryReloadTrial();
  partialTextureTrial();
- gpuLifetimeTrial();
+ descriptorPressureTrial();gpuLifetimeTrial();
  earlySkinTrial();
  renderKeyTrial();
  skinWorkTrial();

@@ -495,6 +495,10 @@ void serviceUploads(VkQueue queue);
 }
 
 constexpr size_t tintBindings=12,tintSetLimit=256;
+constexpr size_t tintSetPressure=tintSetLimit*7/8,tintSetTarget=tintSetLimit*3/4;
+bool descriptorMaintenance(size_t allocated,uint64_t clock){
+ return allocated>=tintSetLimit||(allocated>=tintSetPressure&&clock%4==0);
+}
 using TintViews=std::array<VkImageView,tintBindings>;
 using TintSamplers=std::array<VkSampler,tintBindings>;
 using TintBuffers=std::array<std::tuple<VkBuffer,VkDeviceSize,VkDeviceSize>,tintBindings>;
@@ -4785,6 +4789,28 @@ void serviceStagedCatalog(VkDevice device,TintDevice& dev){
  if(ready)next->gpuPrepared.store(true,std::memory_order_release);
  else for(unsigned id:dev.preparedImages){queueWarmImage(upload,id);}
 }
+// Several compute passes may need new uniform offsets before the next submission.
+// Reclaim a batch between submissions, never a set referenced by a recorded or pending command.
+void collectDescriptorClones(VkDevice device,TintDevice& dev,const CommandPins& pins){
+ const bool pressure=dev.allocated>=tintSetPressure;
+ std::vector<VkDescriptorSet> retired;
+ std::vector<decltype(dev.clones)::const_iterator> candidates;
+ for(auto it=dev.clones.cbegin();it!=dev.clones.cend();++it){
+  if(pins.sets.count(it->first))continue;
+  if(!it->second.valid||dev.upload.clock-it->second.used>=120)retired.push_back(it->first);
+  else if(pressure)candidates.push_back(it);
+ }
+ if(pressure&&dev.allocated>tintSetTarget+retired.size()){
+  const auto count=std::min(candidates.size(),dev.allocated-tintSetTarget-retired.size());
+  std::partial_sort(candidates.begin(),candidates.begin()+count,candidates.end(),[](auto a,auto b){
+   return std::tie(a->second.used,a->second.serial)<std::tie(b->second.used,b->second.serial);
+  });
+  for(size_t i=0;i<count;++i)retired.push_back(candidates[i]->first);
+ }
+ if(retired.empty()||tintFreeDescriptorSets.load()(device,dev.pool,uint32_t(retired.size()),retired.data())!=VK_SUCCESS)return;
+ for(auto set:retired)dev.clones.erase(set);
+ dev.allocated-=retired.size();
+}
 void collectGpuResources(VkDevice device,TintDevice& dev,const CommandPins& pins){
  auto& skin=dev.skin;
  auto& text=dev.textLayouts;
@@ -4853,12 +4879,7 @@ void collectGpuResources(VkDevice device,TintDevice& dev,const CommandPins& pins
   if(pins.buffers.count(it->buffer)){++it;continue;}
   releaseSkinBuffer(device,*it);it=skin.retired.erase(it);
  }
- for(auto it=dev.clones.begin();it!=dev.clones.end();){
-  const auto current=it++;
-  if(!pins.sets.count(current->first)&&(!current->second.valid||dev.allocated>=tintSetLimit||dev.upload.clock-current->second.used>=120)){
-   freeClone(device,dev,current);
-  }
- }
+ collectDescriptorClones(device,dev,pins);
  if(!dev.ownedSamplers.empty()&&dev.upload.clock%60==0){
   std::set<VkSampler> used;
   for(const auto& entry:dev.clamped){used.insert(entry.second);}
@@ -5289,7 +5310,7 @@ void serviceUploads(VkQueue queue){
    refreshWarmSelection(it->second);
    const auto [seen,textured]=T().takeIndexUploads();
    const auto& skin=it->second.skin;
-   const bool pressure=u.meshDemand||it->second.allocated>=tintSetLimit||skin.allocated>=maxSkinSets;
+   const bool pressure=u.meshDemand||descriptorMaintenance(it->second.allocated,u.clock)||skin.allocated>=maxSkinSets;
    const bool budgetChanged=std::exchange(it->second.budget.dirty,false);
    const bool maintenance=budgetChanged||u.clock%60==0||pressure;
    const auto staged=std::atomic_load(&stagedCatalog);
@@ -10402,12 +10423,26 @@ VkSampler iniSampler(VkDevice device,ShaderPipelines& shaders,const std::pair<Vk
 }
 VkDescriptorSet extraShaderSet(VkDevice device,TintDevice& dev,ShaderPipelines::Cached& pipeline,
                                const ShaderPipelines::Cached::Values& values,TintCmd& command){
- if(pipeline.descriptors.size()>=tintSetLimit){pipeline.descriptors.clear();}
- auto& saved=pipeline.descriptors[values];
- if(auto at=dev.clones.find(saved.set);at!=dev.clones.end()&&at->second.valid&&at->second.serial==saved.serial){
-  at->second.used=dev.upload.clock;command.pin(saved.set);return saved.set;
+ auto& cache=pipeline.descriptors;
+ const auto live=[&](const TintSet::Cache& saved){
+  auto at=dev.clones.find(saved.set);
+  return at!=dev.clones.end()&&at->second.valid&&at->second.serial==saved.serial?&at->second:nullptr;
+ };
+ if(auto at=cache.find(values);at!=cache.end()){
+  if(auto* clone=live(at->second)){
+   clone->used=dev.upload.clock;command.pin(at->second.set);return at->second.set;
+  }
+  cache.erase(at);
  }
  if(dev.allocated>=tintSetLimit||!tintPool(device,dev))return {};
+ // Dynamic offsets churn through keys. Drop only stale entries, checking
+ // serials because Vulkan can reuse a freed descriptor handle.
+ if(cache.size()>=tintSetLimit){
+  for(auto it=cache.begin();it!=cache.end();){
+   if(!live(it->second))it=cache.erase(it);
+   else ++it;
+  }
+ }
  const auto& shader=pipeline.variant;
  const VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,nullptr,dev.pool,1,&shader.setLayout};
  VkDescriptorSet set{};
@@ -10426,7 +10461,7 @@ VkDescriptorSet extraShaderSet(VkDevice device,TintDevice& dev,ShaderPipelines::
  }
  tintUpdateDescriptorSets.load()(device,uint32_t(shader.extra.size()),writes.data(),0,nullptr);
  dev.clones.emplace(set,clone);++dev.allocated;
- saved={set,0,clone.serial};command.pin(set);
+ cache.emplace(values,TintSet::Cache{set,0,clone.serial});command.pin(set);
  return set;
 }
 IniGeometryAsset shaderParameters(TintDevice& device,ms::Bytes data){
