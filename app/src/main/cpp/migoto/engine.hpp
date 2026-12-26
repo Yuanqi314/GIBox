@@ -69,9 +69,15 @@ struct Ref {
  uint64_t owner=0;
  AttachmentRef attachment{};
  std::shared_ptr<const void> attachmentLease{};
+ // A private snapshot is not visible until the producing command buffer is submitted.
+ std::shared_ptr<uint64_t> depthPublication{};
  BufferRef buffer{};
  std::shared_ptr<const void> bufferLease{};
  uint64_t bindingVersion=0;
+ std::optional<uint32_t> worldOffset{};
+ // Immutable source of a full file-to-UAV initialization, never a claim
+ // that the mutable buffer still has the same bytes as its source.
+ std::shared_ptr<const std::string> fileSeed{};
  // Namespace lifetime and GPU retirement are independent. Recording retains
  // the strong lease even if the defining program has since been replaced.
  std::weak_ptr<const uint64_t> session{};
@@ -84,13 +90,17 @@ struct Ref {
  static Ref game(uint32_t h){Ref r;r.kind=Game;r.hash=h;return r;}
  static Ref mod(const std::string& k){Ref r;r.kind=Mod;r.resource=k;return r;}
  static Ref attached(AttachmentRef view){Ref r;r.kind=Attachment;r.hashKnown=false;r.attachment=view;return r;}
- bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown&&owner==o.owner&&attachment==o.attachment&&buffer==o.buffer;}
+ bool operator==(const Ref& o)const{return kind==o.kind&&hash==o.hash&&resource==o.resource&&hashKnown==o.hashKnown&&owner==o.owner&&attachment==o.attachment&&buffer==o.buffer&&worldOffset==o.worldOffset;}
  bool operator!=(const Ref& o)const{return !(*this==o);}
 };
-struct ResourceAllocation {Ref ref;const char* error=nullptr;};
+struct ResourceAllocation {
+ Ref ref;
+ const char* error=nullptr;
+ bool pending=false; // A retryable, queued allocation, never a usable resource.
+};
 using AttachmentAllocation=ResourceAllocation;
 
-enum class BufferTexel {None,Float,UInt,SInt};
+enum class BufferTexel {None,Float,UInt,SInt,Float4};
 struct BufferDeclaration {
  uint64_t size=0;
  uint32_t stride=0;
@@ -163,7 +173,8 @@ inline std::optional<BufferDeclaration> bufferDeclaration(const ResourceDef& def
   if(format=="r32_float")texel=BufferTexel::Float;
   else if(format=="r32_uint")texel=BufferTexel::UInt;
   else if(format=="r32_sint")texel=BufferTexel::SInt;
-  else return BufferDeclaration{0,0,"声明式 Typed Buffer 暂仅支持 R32_FLOAT、R32_UINT 和 R32_SINT"};
+  else if(format=="r32g32b32a32_float")texel=BufferTexel::Float4;
+  else return BufferDeclaration{0,0,"声明式 Typed Buffer 暂仅支持 R32_FLOAT、R32_UINT、R32_SINT 和 R32G32B32A32_FLOAT"};
  }else if(kind!="structuredbuffer"&&kind!="rawbuffer")return {};
  for(const auto& field:fields){
   const auto& name=field.first;
@@ -181,10 +192,11 @@ inline std::optional<BufferDeclaration> bufferDeclaration(const ResourceDef& def
   const auto result=std::from_chars(value.data(),end,out);
   return result.ec==std::errc{}&&result.ptr==end?out:0;
  };
- const auto stride=number("stride",kind=="structuredbuffer"?0:4);
+ const unsigned unit=texel==BufferTexel::Float4?16:4;
+ const auto stride=number("stride",kind=="structuredbuffer"?0:unit);
  const auto length=number("array",0);
  const uint64_t size=fields.count("byte_width")?number("byte_width",0):uint64_t(stride)*length;
- if(!stride||stride%4||(kind=="structuredbuffer"&&stride>2048)||(kind!="structuredbuffer"&&stride!=4)||!size||size%stride){
+ if(!stride||stride%4||(kind=="structuredbuffer"&&stride>2048)||(kind!="structuredbuffer"&&stride!=unit)||!size||size%stride){
   return BufferDeclaration{0,0,"声明式 Vulkan Buffer 的 stride、array 或 byte_width 无效"};
  }
  return BufferDeclaration{size,stride,nullptr,kind=="structuredbuffer"?0x40u:kind=="rawbuffer"?0x20u:0u,texel};
@@ -218,6 +230,8 @@ struct DrawInfo {
  std::optional<DrawArguments> callerGeometry{};
  bool live=false;
  bool presentGraphics=false;
+ bool isolateComposites=false;
+ std::function<AttachmentAllocation(uint64_t,const ResourceDef&)> presentTarget{};
  bool shaderParams=false;
  std::function<bool(const std::vector<std::string>&)> skinShaderResources{};
  bool shaderRegex=false;
@@ -225,11 +239,19 @@ struct DrawInfo {
  bool offsetRegex=false;
  // Device-proven equivalents of public API lists. Author lists retain their original identity.
  const std::map<const ListSection*,ListSection*>* nativeLists=nullptr;
+ // A verified material-only replacement. Never changes shader filter values.
+ const std::map<const ListSection*,ListSection*>* materialLists=nullptr;
  bool packedMaterials=false;
+ unsigned reflectedMaterials=0;
+ std::array<unsigned,3> sampledRoles{~0u,~0u,~0u};
  bool packedSkinInputs=false;
+ bool deformSkin=false;
+ BufferRef priorDeformation{};
  std::string vulkanMatch{};
  std::vector<std::string> shaderLists{};
  std::map<std::string,std::vector<std::pair<uint32_t,std::string>>> vulkanSlotMatches{};
+ // Only for a verified, image-only alias. Ordinary ps-t0 writes are literal.
+ std::string diffuseOverride{};
  std::map<std::string,ImageDimensions> sampledShapes{};
  std::map<std::string,BufferDescription> bufferShapes{};
  std::function<std::optional<ImageDimensions>(const Ref&)> describeSampled{};
@@ -238,6 +260,7 @@ struct DrawInfo {
  // A missing sample must not roll back preceding INI instructions (e.g. counts).
  std::function<bool(std::string_view,uint32_t,const Var&)> observedStore{};
  std::function<Ref(const std::string&)> bufferAt{};
+ std::function<std::optional<Ref>(const std::vector<std::string>&,const std::string&)> worldAt{};
  std::function<Ref(const std::string&)> sampledAt{};
  std::function<ResourceAllocation(const Ref&)> resolveBuffer{};
  std::function<ResourceAllocation(uint64_t,const std::string&,const Ref&)> allocateBuffer{};
@@ -299,6 +322,7 @@ struct IssuedDraw {std::string kind,where,line;std::vector<float> args;bool auto
  std::optional<std::array<uint32_t,2>> viewport{};
  std::map<std::pair<int,char>,float> shaderParams{};
  ShaderRegexInputs shaderRegex{};
+ bool probePoint=false;
  bool autoVertices()const{return kind=="draw"&&automatic;}
  bool scopedNonIndexed()const{
   return !shaderStack.empty()&&!automatic&&!fromCaller&&(kind=="draw"||kind=="drawinstanced");
@@ -345,6 +369,7 @@ struct AttachmentClear {
  std::string where;
  Ref buffer{};
  uint32_t bufferPattern=0;
+ bool privateScratch=false;
 };
 struct ResourceCopy {
  Ref source,destination;
@@ -361,6 +386,7 @@ struct AttachmentBinding {
  std::string where;
 };
 struct DrawResult {
+ bool baseSkin=false,missingMaterial=false,reflectedMaterial=false;
  struct TransparencyRequest {
   IssuedDraw draw;
   size_t beforeDraw;
@@ -373,6 +399,13 @@ struct DrawResult {
  bool unsupported=false;
  bool pointerRead=false;
  std::vector<std::string> unsupportedCommands;
+ std::vector<std::string> omittedComposites{};
+ struct Composite {
+  size_t beforeDraw,order;
+  std::shared_ptr<DrawResult> plan;
+  std::string where;
+ };
+ std::vector<Composite> composites{};
  std::map<std::string,Ref> bindings;     // the slots after the pre lists
  std::vector<std::string> matched;       // TextureOverride sections run (pre), in order
  std::vector<std::string> customShaders; // run = CustomShader...: recorded, not executed
@@ -399,6 +432,8 @@ struct PresetTriggers {
 };
 using ResourceBindings=std::map<std::string,Ref>;
 struct DrawUndo {
+ // A speculative resource selection must never consume the real random stream.
+ bool probing=false,indeterminate=false;
  Engine* engine=nullptr;
  bool persistDirty=false;
  bool publicPersistDirty=false;
@@ -419,7 +454,7 @@ struct DrawUndo {
 };
 struct RunState;
 // kind: what a command is, for the parser's endif and the import scan (no RTTI: the Android build may not have it).
-enum class Kind {Other,Check,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Clear,Preset,Skip,Unported};
+enum class Kind {Other,Check,Assign,Else,If,Run,Bind,Draw,CustomShader,Store,Clear,Preset,Skip,Unported,Unbind};
 struct Command {std::string line;virtual ~Command()=default;virtual void run(RunState&)=0;virtual Kind kind()const{return Kind::Other;}};
 using CommandPtr=std::shared_ptr<Command>;
 struct CommandList {std::vector<CommandPtr> commands;bool post=false;std::string section,unavailable{};bool captureTexFxDraw=false;};
@@ -555,11 +590,20 @@ struct KeySection {
  std::string section()const{return ns.empty()?name:name.substr(0,3)+name.substr(ns.size()+5);}
 };
 
+struct PackedDrawPolicy {
+ std::set<const Command*> omit,optionalFilters;
+ std::map<const CommandList*,std::string> probeTargets;
+ std::map<const Command*,std::pair<unsigned,float>> materialSelectors;
+};
 struct RunState:Context {
- Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;
+ const PackedDrawPolicy* packedPolicy=nullptr;
+ bool optionalFilter=false,probe=false;
+ Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;bool diffuseTarget=false;
  DrawUndo* undo=nullptr;
  bool observing=false,afterCaller=false;
  bool captureTexFxDraw=false;
+ const std::string* localTarget=nullptr;
+ const Ref* localImage=nullptr;
  bool targetSizeRead=false;
  std::optional<std::array<uint32_t,2>> targetSize{};
  std::map<std::string,Ref> material;
@@ -567,6 +611,17 @@ struct RunState:Context {
  std::optional<std::array<uint32_t,2>> viewport;
  using BufferContents=std::variant<Ref,uint32_t,std::monostate>;
  std::map<std::pair<uint64_t,uint64_t>,BufferContents> bufferWrites;
+ // A failed preflight may still request downstream scratch of the same
+ // shape. These sources are never installed as bindings or copied.
+ std::map<std::string,Ref> pendingShapes;
+ std::map<std::string,unsigned> copyOccurrences;
+ std::string scratchKey(const std::string& where,const std::string& slot){
+  // Other commands may be conditional, cold, or emit attachment copies.
+  // Only repetitions of this same site need distinct scratch identities.
+  auto key="@copy/"+where+"/"+slot;
+  const auto index=copyOccurrences[key]++;
+  return key+"/"+std::to_string(index);
+ }
  std::vector<std::string> shaderStack;
  BufferContents bufferContents(const Ref& ref)const{
   if(ref.kind==Ref::Buffer){
@@ -629,9 +684,32 @@ public:
  enum class KeyResult {Rejected,Blocked,Applied,Expired};
  uint64_t appSeq=0;KeyResult appResult=KeyResult::Rejected;
  bool sampleKeyGuards=false;
+ bool traceKeyGuard=false;
+ std::string blockedGuard;
  void appRequest(uint64_t seq,bool expired=false){
   if(!seq)return;
+  blockedGuard.clear();
   appSeq=seq;appResult=expired?KeyResult::Expired:KeyResult::Rejected;
+ }
+ // Capture at rejection, before another key, a transition or Present post
+ // can change the values. Never re-evaluate an expression for logging.
+ void describeBlockedGuard(const KeySection& key,const Preset& preset){
+  blockedGuard="seq="+std::to_string(appSeq)+" frame="+std::to_string(frameNumber)+
+   " key="+key.section().substr(0,128)+" condition="+preset.condition.text.substr(0,192);
+  if(!preset.inspectable)return;
+  std::array<const Var*,8> seen{};
+  unsigned count=0;
+  const auto visit=[&](auto&& self,const Node* node,unsigned depth)->void{
+   if(!node||depth>=32||count==seen.size())return;
+   if(node->kind==Node::Variable&&node->var&&std::find(seen.begin(),seen.end(),node->var)==seen.end()){
+    seen[count++]=node->var;
+    const auto& name=node->var->name;
+    const auto split=name.rfind('\\');
+    blockedGuard+=" "+(split==std::string::npos?name.substr(0,96):"$"+name.substr(split+1,96))+"="+std::to_string(node->var->value);
+   }
+   self(self,node->lhs.get(),depth+1);self(self,node->rhs.get(),depth+1);
+  };
+  visit(visit,preset.condition.root.get(),0);
  }
 
  void note(Event::Kind k,const std::string& where,const std::string& detail,float before=0,float after=0){if(trace)trace->push_back({k,where,detail,before,after});}
@@ -928,7 +1006,7 @@ public:
  DrawResult planPublicCpuPresent(const DrawInfo& context,DrawUndo& undo);
  void advanceFrame();
  void finishFrame();
- DrawResult draw(const DrawInfo& d,DrawUndo* undo=nullptr);
+ DrawResult draw(const DrawInfo& d,DrawUndo* undo=nullptr,const PackedDrawPolicy* policy=nullptr);
  struct CallerReplay {size_t count=0;bool skip=false;};
  std::string observe(const std::string& name,const DrawInfo& info,bool post,CallerReplay* replay=nullptr,std::vector<std::pair<std::string,float>>* changes=nullptr);
  void keyDown(const std::string& section){queue(section,Input::Down);}
@@ -995,12 +1073,33 @@ public:
  // whether an activate key's assignments are all in effect, whether a toggle / hold is on.
  struct KeyState {std::string name,type;int current=-1;bool active=false,matches=false;int available=-1,choices=0;};
  bool matchesCurrent(const Preset& p){if(p.vars.empty()&&p.params.empty())return false;for(auto& v:p.vars)if(v.second!=currentOrTarget(v.first))return false;for(auto& v:p.params)if(v.second!=currentOrTarget(v.first))return false;return true;}
+ // A cycle may reset a notification flag to the same value in every
+ // position. Present can immediately change it. Only the UI indicator
+ // ignores constant columns, and only when one position remains possible.
+ int varyingChoice(const KeySection& key){
+  const auto& first=key.presets.front();
+  if(first.vars.size()<2||!first.params.empty())return -1;
+  std::vector<Var*> varying;
+  for(const auto& column:first.vars){
+   if(std::any_of(key.presets.begin()+1,key.presets.end(),[&](const Preset& p){return p.vars.at(column.first)!=column.second;}))
+    varying.push_back(column.first);
+  }
+  if(varying.empty()||varying.size()==first.vars.size())return -1;
+  int candidate=-1;
+  for(size_t i=0;i<key.presets.size();++i){
+   if(!std::all_of(varying.begin(),varying.end(),[&](Var* v){return key.presets[i].vars.at(v)==currentOrTarget(v);}))continue;
+   if(candidate!=-1)return -1;
+   candidate=int(i);
+  }
+  return candidate;
+ }
  std::vector<KeyState> keyStates(){std::vector<KeyState> out;
   for(auto& k:keys){KeyState st;st.name=k.name;st.type=k.type;
    st.available=k.available;
-   if(directCycle(k)&&k.presets.size()<=4096)st.choices=int(k.presets.size());
+   if(directCycle(k)&&k.presets.size()<=size_t(INT32_MAX-2))st.choices=int(k.presets.size());
    if(k.type=="cycle"){if(k.current>=0&&size_t(k.current)<k.presets.size()&&matchesCurrent(k.presets[size_t(k.current)]))st.current=k.current;
-    else for(size_t i=0;i<k.presets.size();i++)if(matchesCurrent(k.presets[i])){st.current=int(i);break;}}
+    else for(size_t i=0;i<k.presets.size();i++)if(matchesCurrent(k.presets[i])){st.current=int(i);break;}
+    if(st.current<0&&st.choices>1)st.current=varyingChoice(k);}
    else if(!k.presets.empty()){st.active=k.presets[0].active;st.matches=matchesCurrent(k.presets[0]);}
    out.push_back(st);}
   return out;}
@@ -1030,7 +1129,11 @@ public:
   const bool capture=s.captureTexFxDraw;
   s.captureTexFxDraw|=l.captureTexFxDraw;
   if(recursive)s.recursion++;
-  for(size_t i=0;i<l.commands.size()&&!s.aborted;i++)l.commands[i]->run(s);
+  for(size_t i=0;i<l.commands.size()&&!s.aborted;i++){
+   const auto* cmd=l.commands[i].get();
+   if(s.packedPolicy&&!(s.draw&&s.draw->deformSkin)&&s.packedPolicy->omit.count(cmd)){s.result->baseSkin=true;continue;}
+   l.commands[i]->run(s);
+  }
   if(recursive)s.recursion--;
   s.captureTexFxDraw=capture;}
  void checkSlot(RunState& s,const std::string& slot,bool together,const std::string& where);
@@ -1164,16 +1267,51 @@ inline void add(CommandPtr c,CommandList* explicitList,CommandList* sensible,Com
  if(explicitList)explicitList->commands.push_back(c);else if(sensible)sensible->commands.push_back(c);else{pre.commands.push_back(c);post.commands.push_back(c);}}
 
 struct Assign:Command {Kind kind()const override{return Kind::Assign;}Var* var=nullptr;int index=0;char comp='x';bool param=false;Expression value;std::string where;
- void run(RunState& s)override{float v=value(s);if(param){auto k=std::make_pair(index,comp);
+ void run(RunState& s)override{
+  s.optionalFilter=s.packedPolicy&&s.packedPolicy->optionalFilters.count(this);
+  float v=value(s);
+  if(s.optionalFilter&&s.draw&&s.draw->reflectedMaterials&&s.result&&v==0){
+   const auto use=s.packedPolicy->materialSelectors.find(this);
+   if(use!=s.packedPolicy->materialSelectors.end()&&(s.draw->reflectedMaterials&(1u<<use->second.first))){
+    v=use->second.second;
+    s.result->reflectedMaterial=true;
+   }
+  }
+  s.optionalFilter=false;
+  if(param){auto k=std::make_pair(index,comp);
   const auto old=s.e.params.find(k);
   if(s.undo){s.undo->params.try_emplace(k,old==s.e.params.end()?std::nullopt:std::optional<float>(old->second));}
   float b=s.e.params[k];s.e.params[k]=v;s.e.note(Event::Assign,where,std::string(1,comp)+std::to_string(index),b,v);return;}
   if(s.undo){s.undo->vars.try_emplace(var,var->value);}
   float b=var->value;var->value=v;s.e.note(Event::Assign,where,var->name,b,v);if(v!=b){s.e.dirty(var);}}};
 struct ElsePlaceholder:Command {Kind kind()const override{return Kind::Else;}void run(RunState&)override{}};
+inline void resourceUnsupported(RunState&,const std::string&,const char*);
 struct If:Command {Kind kind()const override{return Kind::If;}Expression cond;CommandList truePre,truePost,falsePre,falsePost;bool preDone=false,postDone=false,elseIf=false,nested=false;std::string where;
  void run(RunState& s)override{bool yes=cond(s)!=0;if(s.e.trace)s.e.note(Event::Branch,where,line+(yes?" : true":" : false"),0,yes);
-  CommandList& l=yes?(s.post?truePost:truePre):(s.post?falsePost:falsePre);s.e.runList(l,s,false);}};
+  CommandList& l=yes?(s.post?truePost:truePre):(s.post?falsePost:falsePre);
+  if(s.packedPolicy&&!s.packedPolicy->probeTargets.empty()){
+   const auto probe=s.packedPolicy->probeTargets.find(&l);
+   if(probe!=s.packedPolicy->probeTargets.end()){
+    const auto& name=probe->second;
+    const auto* def=s.e.resourceDefinition(name);
+    if(!s.draw||!s.draw->deformSkin||!s.draw->presentTarget||!def||s.localTarget){
+     s.result->omittedComposites.push_back(name+"：Geometry Shader 探针缺少可用的蒙皮输入或独立附件");return;
+    }
+    auto image=s.draw->presentTarget(s.e.runtimeResourceScope(),*def);
+    if(image.error||image.ref.kind!=Ref::Attachment||!image.ref.attachmentLease){
+     resourceUnsupported(s,name,image.error?image.error:"探针附件未就绪");return;
+    }
+    // Keep scratch GS/CS slots (including explicit post unbinds) local.
+    // Named resources and the simulation's global flags still escape.
+    auto local=*s.bindings;auto* outer=s.bindings;s.bindings=&local;
+    s.localTarget=&name;s.localImage=&image.ref;s.probe=true;
+    s.e.runList(l,s,false);
+    s.localTarget=nullptr;s.localImage=nullptr;s.probe=false;s.bindings=outer;
+    return;
+   }
+  }
+  s.e.runList(l,s,false);}};
+inline bool planIndependentComposite(RunState& s,ListSection& list);
 struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection* target=nullptr;bool together=false;std::string where;
  void run(RunState& s)override{if(s.e.trace)s.e.note(Event::Run,where,target->name+(together?" (pre+post)":s.post?" (post)":" (pre)"));
   auto* list=target;
@@ -1181,6 +1319,11 @@ struct RunList:Command {Kind kind()const override{return Kind::Run;}ListSection*
    const auto at=s.draw->nativeLists->find(target);
    if(at!=s.draw->nativeLists->end())list=at->second;
   }
+  if(s.draw&&s.draw->materialLists&&s.shaderStack.empty()&&list==target){
+   const auto at=s.draw->materialLists->find(target);
+   if(at!=s.draw->materialLists->end())list=at->second;
+  }
+  if(s.draw&&s.draw->isolateComposites&&!together&&planIndependentComposite(s,*list))return;
   if(together){bool saved=s.post;s.post=false;s.e.runList(list->pre,s);s.post=true;s.e.runList(list->post,s);s.post=saved;}
   else s.e.runList(s.post?list->post:list->pre,s);}};
 inline void resourceUnsupported(RunState& s,const std::string& line,const char* why){
@@ -1349,6 +1492,7 @@ inline void CustomShaderRun::run(RunState& s){
  s.outputs=std::move(savedOutputs);s.viewport=savedViewport;
 }
 struct UnbindOutputs:Command {
+ Kind kind()const override{return Kind::Unbind;}
  std::string where;
  void run(RunState& s)override{
   if(!s.draw||!s.result||!s.draw->attachmentAt){resourceUnsupported(s,where,"需要可跟踪的 Vulkan 附件绑定");return;}
@@ -1503,6 +1647,7 @@ struct PoolCopy:Command {
  }
 };
 inline Ref resolveResource(RunState& s,const std::string& source){
+ if(s.localTarget&&source==*s.localTarget)return *s.localImage;
  if(source=="null")return Ref{Ref::Null,0,{}};
  if(slotName(source)||source=="this"){
   const auto& slot=source=="this"?s.thisSlot:source;
@@ -1631,6 +1776,7 @@ struct ClearAttachment:Command {
    op.beforeDraw=s.result->draws.size();
    op.order=s.result->nextAttachmentOrder();
    op.afterCaller=s.afterCaller;
+   op.privateScratch=s.probe&&s.localTarget&&slot==*s.localTarget;
    s.result->clears.push_back(std::move(op));
    return;
   }
@@ -1720,10 +1866,34 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    dynamicSource=index?source->key(*index):source->definition.name;
   }
   const auto& from=source?dynamicSource:(sourceSlot=="this"?s.thisSlot:sourceSlot);
-  const auto& to=destination?dynamicDestination:(targetSlot=="this"?s.thisSlot:targetSlot);
+  const auto& to=destination?dynamicDestination:((targetSlot=="this"||(s.diffuseTarget&&targetSlot=="ps-t0"))?s.thisSlot:targetSlot);
   const bool live=vulkanCopies||(s.draw&&s.draw->live);
   const bool description=has(CopyDescription);
-  Ref r=resolveResource(s,sourceSlot=="this"?sourceSlot:from);
+  // Once an allocation is pending, this plan must fall back. Never
+  // resolve its dependants against an old binding from the last draw.
+  if(!s.pendingShapes.empty()&&!source&&!destination){
+   const auto pending=s.pendingShapes.find(from);
+   if(pending!=s.pendingShapes.end()){
+    if(s.pendingShapes.size()<128&&s.draw&&s.draw->allocateBuffer&&s.result&&s.result->unsupported){
+     if(plainCopy()&&!dstResource&&(startsWith(to,"cs-u")||startsWith(to,"cs-t"))){
+      // The backend derives usage/stride from a live source. Request the
+      // allocation only. The successful retry must re-resolve all data.
+      s.draw->allocateBuffer(s.e.runtimeResourceScope(),s.scratchKey(where,to),pending->second);
+     }
+     if(plainCopy()||has(CopyReference))s.pendingShapes.insert_or_assign(to,pending->second);
+    }
+    return;
+   }
+   s.pendingShapes.erase(to);
+  }
+  // Only an explicit INI binding takes precedence over a reflected matrix.
+  // The descriptor at the same numeric ordinal can be an unrelated UBO.
+  std::optional<Ref> world;
+  if(live&&s.draw&&s.draw->worldAt&&from=="vs-cb2"&&startsWith(to,"cs-cb")&&
+     has(CopyReference)&&!s.shaderStack.empty()&&!s.bindings->count(from)){
+   world=s.draw->worldAt(s.shaderStack,to);
+  }
+  Ref r=world?*world:resolveResource(s,sourceSlot=="this"?sourceSlot:from);
   if(backBufferSlot(to)){resourceUnsupported(s,where,"交换链目标只能作为源资源引用");return;}
   if(backBufferSlot(from)&&r.kind!=Ref::Attachment){
    resourceUnsupported(s,where,from=="fakeswapchain"?"Vulkan 后端没有上游的 FakeSwapChain":"当前 Vulkan 绘制未确认交换链图像");
@@ -1768,7 +1938,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    const bool setViewport=has(CopySetViewport);
    const bool presentViewport=s.draw&&s.draw->presentGraphics&&to=="o0"&&backBufferSlot(from)&&setViewport;
    if(setViewport&&!presentViewport){
-    if(s.shaderStack.empty()||s.draw->presentGraphics||r.kind!=Ref::Attachment||!s.draw->describeAttachment){
+    if(s.shaderStack.empty()||(s.draw->presentGraphics&&!s.localTarget)||r.kind!=Ref::Attachment||!s.draw->describeAttachment){
      resourceUnsupported(s,where,"set_viewport 需要可恢复的 CustomShader 和已跟踪附件");return;
     }
     const auto extent=s.draw->describeAttachment(r.attachment);
@@ -1786,7 +1956,11 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   if(live&&has(CopySetViewport)&&r.kind!=Ref::Null){
    resourceUnsupported(s,where+" "+line,"当前 Vulkan 后端仅支持 Present 交换链目标的 set_viewport");return;
   }
-  const bool attachmentCopy=live&&dstResource&&r.kind==Ref::Attachment&&(plainCopy()||(resolve&&!description));
+  const bool snapshot=s.probe&&live&&dstResource&&from=="od"&&has(CopyReference);
+  if(snapshot&&(r.kind!=Ref::Attachment||r.attachmentLease)){
+   resourceUnsupported(s,where,"探针需要当前绘制的原生深度附件");return;
+  }
+  const bool attachmentCopy=live&&dstResource&&r.kind==Ref::Attachment&&(snapshot||plainCopy()||(resolve&&!description));
   bool bufferOperation=false;
   // File assets are immutable seeds. A UAV reference materialises a private instance;
   // an explicit slot copy is independent of the source resource's mutable identity.
@@ -1799,7 +1973,9 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    if(found.ref.buffer){
     const auto* definition=dstResource?s.e.resourceDefinition(to):nullptr;
     const auto* declared=definition&&definition->buffer?&*definition->buffer:nullptr;
-    if((dstResource&&(!definition||(!definition->values.empty()&&!declared)))||!s.draw->allocateBuffer){
+    const bool inferred=definition&&definition->values.size()==1&&definition->values.count("type")&&
+                        bufferKind(definition->values.at("type"))=="buffer"&&plainCopy();
+    if((dstResource&&(!definition||(!definition->values.empty()&&!declared&&!inferred)))||!s.draw->allocateBuffer){
      resourceUnsupported(s,where,"Buffer 操作需要可由后端创建的资源定义");return;
     }
     if(declared&&(declared->error||!s.draw->declaredBuffer||declared->size!=found.ref.buffer.size)){
@@ -1812,15 +1988,25 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
      if(const char* error=s.draw->checkBufferCopy(found.ref)){resourceUnsupported(s,where,error);return;}
     }
     const auto key=dstResource?to:privateView?r.resource:
-                   "@copy/"+where+"/"+to+"/"+std::to_string(s.result?s.result->copies.size():0);
+                   s.scratchKey(where,to);
     auto& refs=dstResource||privateView?s.e.resourceBindings(key):s.e.customResources;
     auto& scope=&refs==&s.e.customResources?s.e:*s.e.publicScope;
     auto allocation=declared?s.draw->declaredBuffer(scope.runtimeResourceScope(),key,*declared):
                              s.draw->allocateBuffer(scope.runtimeResourceScope(),key,found.ref);
-    if(allocation.error){resourceUnsupported(s,where,allocation.error);return;}
+    if(allocation.error){
+     if(allocation.pending&&s.result&&plainCopy()&&!declared&&!source&&!destination&&s.pendingShapes.size()<128)
+      s.pendingShapes.insert_or_assign(to,found.ref);
+     resourceUnsupported(s,where,allocation.error);return;
+    }
     if(!description){
      if(found.ref.buffer.handle==allocation.ref.buffer.handle){resourceUnsupported(s,where,"Buffer 不能复制到自身");return;}
      const auto& target=allocation.ref.buffer;
+     const auto& input=found.ref.buffer;
+     if(plainCopy()&&startsWith(to,"cs-u")&&found.ref.kind==Ref::Mod&&
+        !found.ref.owner&&input&&target&&!input.offset&&!target.offset&&input.size&&
+        input.size==target.size&&input.stride&&input.stride==target.stride&&input.format==target.format){
+      allocation.ref.fileSeed=std::make_shared<const std::string>(found.ref.resource);
+     }
      // Keep the source at this copy, even if an INI command later overwrites its temporary Buffer.
      s.bufferWrites.insert_or_assign({target.handle,target.generation},s.bufferContents(found.ref));
      s.result->copies.push_back({std::move(found.ref),allocation.ref,s.afterCaller,s.result->draws.size(),
@@ -1855,6 +2041,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    scope.ownAllocation(allocation.ref);
    if(attachmentCopy){
     if(r.attachment==allocation.ref.attachment){resourceUnsupported(s,where,"附件不能复制到自身");return;}
+    if(snapshot)allocation.ref.depthPublication=std::make_shared<uint64_t>(0);
     s.result->copies.push_back({r,allocation.ref,s.afterCaller,s.result->draws.size(),
                                 s.result->nextAttachmentOrder(),where,resolve});
    }
@@ -1901,7 +2088,19 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
   (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
  std::string argumentBuffer;
- void run(RunState& s)override{IssuedDraw d;d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;for(auto& a:args)d.args.push_back(a(s));d.bindings=*s.bindings;d.bindings.insert(s.material.begin(),s.material.end());d.shaderStack=s.shaderStack;
+ void run(RunState& s)override{IssuedDraw d;d.probePoint=s.probe&&type=="drawindexed";d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;
+  // XXMI DrawCommand::eval_args converts the final expression result to INT.
+  // Indirect arguments here are byte offsets, checked separately below.
+  for(auto& a:args){
+   const float value=a(s);
+   if(argumentBuffer.empty()){
+    if(!(double(value)>=INT32_MIN&&double(value)<=INT32_MAX)){
+     resourceUnsupported(s,where+" "+line,"绘制或调度参数超出有符号整数范围");return;
+    }
+    d.args.push_back(float(int32_t(value)));
+   }else{d.args.push_back(value);}
+  }
+  d.bindings=*s.bindings;d.bindings.insert(s.material.begin(),s.material.end());d.shaderStack=s.shaderStack;
   if(!argumentBuffer.empty()){
    const double offset=d.args.front();
    const auto invalid=where+" "+line;
@@ -1968,6 +2167,77 @@ struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string
   }
   if(s.e.trace){std::string detail=type+(automatic?" = auto":fromCaller?" = from_caller":"");for(size_t i=0;i<d.args.size();i++)detail+=(i?",":" = ")+std::to_string(d.args[i]);
   s.e.note(Event::Draw,where,detail);}if(s.result)s.result->draws.push_back(d);else s.e.limitation(where,type+" 位于绘制调用之外：逻辑核心仅记录，不进行绘制");}};
+
+// Present can contain an independent offscreen composite next to CPU
+// animation, Compute and menus. Plan its clear, graphics and final blend
+// as a unit. Reject a group with escaping resources or external writes.
+inline bool planIndependentComposite(RunState& s,ListSection& list){
+ if(!s.draw->presentGraphics||!s.result||s.post||
+    !s.shaderStack.empty()||!list.pre.unavailable.empty())return false;
+ const ClearAttachment* clear=nullptr;
+ bool produced=false,composited=false;
+ for(const auto& command:list.pre.commands){
+  if(command->kind()==Kind::Assign||command->kind()==Kind::Unbind)continue;
+  if(command->kind()==Kind::Clear&&!clear){
+   clear=static_cast<const ClearAttachment*>(command.get());
+   const auto* def=s.e.resourceDefinition(clear->target);
+   // ResourceDef::path identifies the declaring INI, including namespaced packages.
+   if(!def||def->values.count("filename")||def->values.count("data")||!def->values.count("width")||!def->values.count("height")||
+      !def->values.count("type")||lower(trim(def->values.at("type")))!="texture2d"||
+      s.e.resourceBindings(clear->target).count(clear->target))return false;
+   continue;
+  }
+  if(!clear||command->kind()!=Kind::CustomShader)return false;
+  const auto* shader=static_cast<const CustomShaderRun&>(*command).target;
+  if(!shader||shader->limit.maximum||!shader->pre.unavailable.empty()||!shader->post.unavailable.empty())return false;
+  bool writes=false,reads=false,screen=false,draw=false;
+  for(const auto* part:{&shader->pre,&shader->post})for(const auto& op:part->commands){
+   if(op->kind()==Kind::Draw){
+    const auto& call=static_cast<const DrawCmd&>(*op);
+    if(part!=&shader->pre||call.type!="draw")return false;
+    if(writes&&!reads&&!screen&&!composited)produced=true;
+    else if(produced&&screen&&reads&&!writes)composited=true;
+    else return false;
+    draw=true;continue;
+   }
+   if(op->kind()!=Kind::Bind)return false;
+   const auto& b=static_cast<const Bind&>(*op);
+   if(b.dstResource||b.copies()||b.srcPool||b.dstPool)return false;
+   if(b.dst=="o0"&&!draw){
+    writes=b.src==clear->target;screen=backBufferSlot(b.src);
+    if(!writes&&!screen)return false;
+   }else if(startsWith(b.dst,"ps-t")||startsWith(b.dst,"vs-t")){
+    if(b.src==clear->target)reads=true;
+   }else return false;
+  }
+  if(!draw)return false;
+ }
+ if(!composited)return false;
+ const auto& name=clear->target;
+ auto& owner=&s.e.resourceBindings(name)==&s.e.customResources?s.e:*s.e.publicScope;
+ const auto allocation=s.draw->presentTarget?s.draw->presentTarget(owner.runtimeResourceScope(),*s.e.resourceDefinition(name)):
+   AttachmentAllocation{{},"未提供独立离屏附件"};
+ if(allocation.error||allocation.ref.kind!=Ref::Attachment||!allocation.ref.attachmentLease){
+  // Save locals for the paired post list without touching the GPU.
+  for(const auto& command:list.pre.commands)if(command->kind()==Kind::Assign)command->run(s);
+  s.result->omittedComposites.push_back(clear->request.where+"："+(allocation.error?allocation.error:"无效的离屏附件"));
+  return true;
+ }
+ auto plan=std::make_shared<DrawResult>();
+ plan->bindings=*s.bindings;
+ RunState child(s.e);
+ child.draw=s.draw;child.undo=s.undo;child.bindings=&plan->bindings;child.result=plan.get();
+ child.recursion=s.recursion;child.localTarget=&name;child.localImage=&allocation.ref;
+ s.e.runList(list.pre,child);
+ plan->preDraws=plan->draws.size();
+ if(plan->unsupported||!plan->copies.empty()||!plan->customShaders.empty()){
+  s.result->omittedComposites.push_back(plan->unsupportedCommands.empty()?clear->request.where+"：离屏绘制依赖不完整":
+                                        plan->unsupportedCommands.front());
+ }else{
+  s.result->composites.push_back({s.result->draws.size(),s.result->nextAttachmentOrder(),std::move(plan),clear->request.where});
+ }
+ return true;
+}
 
 // Observation rules can publish state independently of a MOD draw. GPU commands still need a draw plan.
 inline bool observationCommands(const ListSection& section,bool nativeCompute=false,bool allowChecks=false){
@@ -2057,6 +2327,7 @@ inline float RunState::slotFilter(const std::string& slot){
  const auto& ref=output||bound==bindings->end()?resolved:bound->second;
  if(named?emptyResource(e,ref):ref.kind==Ref::Null)return -0.0f;
  if(ref.kind==Ref::None){
+  if(optionalFilter&&result){result->missingMaterial=true;return -0.0f;}
   if(draw&&draw->live&&result){resourceUnsupported(*this,slot,"当前 Vulkan 资源绑定未知");}
   return -0.0f;
  }
@@ -2155,7 +2426,10 @@ inline float RunState::poolValue(const std::string& name,std::optional<float> va
  return member==ResourceProperty::Filter?slotFilter(key):resourceProperty(key,member);
 }
 inline float RunState::param(int i,char c){auto it=e.params.find({i,c});return it==e.params.end()?0:it->second;}
-inline float RunState::randomValue(float max){if(max==0)return 0;float sign=max<0?-1.0f:1.0f;float u=e.randomUnit();
+inline float RunState::randomValue(float max){
+ if(max==0)return 0;
+ if(undo&&undo->probing){undo->indeterminate=true;return 0;}
+ float sign=max<0?-1.0f:1.0f;float u=e.randomUnit();
  return float(int(u*16777216.0f)&0x00ffffff)/16777216.0f*std::fabs(max)*sign;}
 
 inline void Engine::checkSlot(RunState& s,const std::string& slot,bool together,const std::string& where){
@@ -2165,8 +2439,14 @@ inline void Engine::checkSlot(RunState& s,const std::string& slot,bool together,
  if(it->second.kind!=Ref::Game&&!resourceVisible(s,it->second,where))return;
  auto found=boundMatches(it->second,s.draw,checked);std::string saved=s.thisSlot;s.thisSlot=checked;
  for(auto* t:found){if(trace)note(Event::Match,where,t->name+(together?" (pre+post)":s.post?" (post)":" (pre)"));if(!s.post&&s.result&&!together)s.result->matched.push_back(t->name);}
- if(together){bool p=s.post;s.post=false;for(auto* t:found)runList(t->list->pre,s);s.post=true;for(auto* t:found)runList(t->list->post,s);s.post=p;}
- else for(auto* t:found)runList(s.post?t->list->post:t->list->pre,s);
+ const bool previous=s.diffuseTarget;
+ auto run=[&](const auto* t){
+  s.diffuseTarget=s.draw&&!s.draw->diffuseOverride.empty()&&s.draw->diffuseOverride==t->name;
+  runList(s.post?t->list->post:t->list->pre,s);
+ };
+ if(together){bool p=s.post;s.post=false;for(auto* t:found)run(t);s.post=true;for(auto* t:found)run(t);s.post=p;}
+ else for(auto* t:found)run(t);
+ s.diffuseTarget=previous;
  s.thisSlot=saved;}
 
 // ------------------------------------------------------------------ parsing
@@ -2941,7 +3221,7 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
  }}
 
 inline void Engine::start(const std::map<std::string,float>& persisted){
- appSeq=0;sampleKeyGuards=false;
+ appSeq=0;sampleKeyGuards=false;traceKeyGuard=false;blockedGuard.clear();
  for(auto& key:keys)key.available=-1;
  if(hasFrameLimits){
   for(auto& row:lists)row.second->limit.used=0;
@@ -3038,29 +3318,26 @@ inline DrawResult Engine::planPublicCpuPresent(const DrawInfo& context,DrawUndo&
  return result;
 }
 inline void Engine::advanceFrame(){
- if(sampleKeyGuards){
-  sampleKeyGuards=false;
-  for(auto& key:keys){
-   key.available=-1;
-   if(key.presets.empty())continue;
-   auto& guard=key.presets.front();
-   if(key.presets.size()>1&&!key.singleGuard&&std::any_of(key.presets.begin(),key.presets.end(),[](const auto& p){return p.conditional;}))continue;
-   if(!guard.conditional){key.available=1;continue;}
-   if(guard.inspectable){RunState s(*this);s.bindings=&contextBindings;key.available=guard.condition(s)!=0;}
-  }
- }
  auto events=queued;queued.clear();
  for(auto& in:events){KeySection& k=keys[in.key];if(k.presets.empty())continue;
   const auto result=[&](bool applied){
-   if(in.seq&&in.seq==appSeq&&appResult!=KeyResult::Applied)appResult=applied?KeyResult::Applied:KeyResult::Blocked;
+   if(!in.seq||in.seq!=appSeq||appResult==KeyResult::Applied)return;
+   appResult=applied?KeyResult::Applied:KeyResult::Blocked;
+   if(applied){blockedGuard.clear();}
+   else if(traceKeyGuard&&blockedGuard.empty()){
+    const int index=k.type!="cycle"?0:in.kind==Input::Select?in.index:k.current;
+    if(index>=0&&size_t(index)<k.presets.size())describeBlockedGuard(k,k.presets[size_t(index)]);
+   }
   };
   if(k.type=="cycle"){
    auto matchesCurrent=[&](Preset& p){for(auto& v:p.vars)if(v.second!=currentOrTarget(v.first))return false;for(auto& v:p.params)if(v.second!=currentOrTarget(v.first))return false;return true;};
    if(in.kind==Input::Up)continue;
    if(in.kind==Input::Select){if(in.index<0||size_t(in.index)>=k.presets.size())continue;
     // Each position carries its own guard, including a repeated single condition.
-    k.current=in.index;
-    note(Event::Key,k.name,"select -> "+std::to_string(k.current));result(activate(k.name,k.presets[size_t(k.current)],false));continue;}
+    note(Event::Key,k.name,"select -> "+std::to_string(in.index));
+    const bool applied=activate(k.name,k.presets[size_t(in.index)],false);
+    if(applied)k.current=in.index;
+    result(applied);continue;}
    if(k.smart&&!(k.current>=0&&size_t(k.current)<k.presets.size()&&matchesCurrent(k.presets[size_t(k.current)])))
     for(size_t i=0;i<k.presets.size();i++)if(int(i)!=k.current&&matchesCurrent(k.presets[i])){k.current=int(i);break;}
    int n=int(k.presets.size());
@@ -3076,6 +3353,7 @@ inline void Engine::advanceFrame(){
    else if(k.type=="hold"){result(p.active||activate(k.name,p,true));}
    else result(activate(k.name,p,false));}
   else if(k.type=="hold"){deactivate(p);result(true);}}
+ traceKeyGuard=false;
  // XXMI updates named presets in section order after input events and before stepping transitions.
  for(auto& [name,preset]:framePresets){
   const bool enabled=preset.triggers.triggered&&!preset.triggers.excluded;
@@ -3084,6 +3362,19 @@ inline void Engine::advanceFrame(){
   preset.triggers={};
  }
  updateTransitions();
+ // Report committed key/transition state, before Present post clears
+ // per-draw flags. The input itself always uses its actual execution guard.
+ if(sampleKeyGuards){
+  sampleKeyGuards=false;
+  for(auto& key:keys){
+   key.available=-1;
+   if(key.presets.empty())continue;
+   auto& guard=key.presets.front();
+   if(key.presets.size()>1&&!key.singleGuard&&std::any_of(key.presets.begin(),key.presets.end(),[](const auto& p){return p.conditional;}))continue;
+   if(!guard.conditional){key.available=1;continue;}
+   if(guard.inspectable){RunState s(*this);s.bindings=&contextBindings;key.available=guard.condition(s)!=0;}
+  }
+ }
  frameNumber++;   // G->frame_no++ at the end of RunFrameActions, before the game's Present
 }
 inline void Engine::finishFrame(){
@@ -3204,7 +3495,7 @@ inline void pairTexFxTransparency(DrawResult& result,const DrawInfo& caller){
  }
 }
 
-inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
+inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo,const PackedDrawPolicy* policy){
  DrawResult r;r.bindings=d.bindings;
  std::optional<DrawUndo> localUndo;
  if(!undo&&d.live&&(hasFrameLimits||hasRuntimeResources||hasStoreCommands||publicScope||!framePresets.empty())){undo=&localUndo.emplace();}
@@ -3220,7 +3511,7 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  const float outlineOverride=regex&&effects.texFxOutlineOverride?effects.texFxOutlineOverride->value:0;
  // BeforeDraw: the host lists' checktextureoverride lines, pre. One state for the whole draw (the host's lists are
  // modelled as one list; upstream gives each shader stage's list its own state, which matters only for abort).
- RunState pre(*this);pre.draw=&d;pre.result=&r;pre.undo=undo;pre.bindings=&r.bindings;
+ RunState pre(*this);pre.packedPolicy=policy;pre.draw=&d;pre.result=&r;pre.undo=undo;pre.bindings=&r.bindings;
  if(regex){
   // These virtual TexFx slots start empty unless a public command or the MOD fills them.
   for(const auto* slot:{"ps-t69","ps-t70"}){r.bindings.try_emplace(slot,Ref{Ref::Null,0,{}});}
@@ -3233,8 +3524,19 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo){
  // AfterDraw: the post lists, looked up again by what each slot holds now.
  {
   RunState s(*this);s.material=std::move(pre.material);s.outputs=std::move(pre.outputs);
+  s.pendingShapes=std::move(pre.pendingShapes);s.copyOccurrences=std::move(pre.copyOccurrences);
   s.bufferWrites=std::move(pre.bufferWrites);s.post=true;s.afterCaller=true;s.draw=&d;s.result=&r;s.undo=undo;
-  auto after=r.bindings;s.bindings=&after;
+  // A fully replaced draw often has only MOD and null bindings left.
+  // checkSlot still reports notices, but cannot execute a list for those.
+  // Any possible post writer gets an isolated copy of the pre-draw state.
+  ResourceBindings after;
+  const bool readOnly=d.packedMaterials&&!regex&&!d.offsetRegex&&d.shaderLists.empty()&&
+   std::all_of(r.bindings.begin(),r.bindings.end(),[](const auto& entry){
+    const auto kind=entry.second.kind;
+    return kind==Ref::Mod||kind==Ref::Null||kind==Ref::None;
+   });
+  if(readOnly)s.bindings=&r.bindings;
+  else{after=r.bindings;s.bindings=&after;}
   for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");
   shaders(s);
   if(regex){

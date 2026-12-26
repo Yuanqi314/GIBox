@@ -15,6 +15,8 @@ def main():
     parser.add_argument("--spirv-tools", required=True, type=Path, help="SPIRV-Tools library")
     parser.add_argument("--library-pack", type=Path, help="Built GIMI library package to test")
     parser.add_argument("--gpu-loader", type=Path, help="Also run the offscreen branch test with this Vulkan loader")
+    parser.add_argument("--skin-capture", type=Path,
+                        help="Optional captured shader, rest, weights, palette-current and palette-previous .bin directory")
     parser.add_argument("--gpu-wrapper", type=Path,
                         help="Optional launcher for device-side validation layers, applied only to Vulkan tests")
     parser.add_argument("--public-gpu", action="store_true",
@@ -33,6 +35,12 @@ def main():
         parser.error("--buffer-spv requires --gpu-loader")
     if args.gpu_wrapper and not args.gpu_loader:
         parser.error("--gpu-wrapper requires --gpu-loader")
+    if args.skin_capture:
+        if not args.gpu_loader:
+            parser.error("--skin-capture requires --gpu-loader")
+        for name in ("shader", "rest", "weights", "palette-current", "palette-previous"):
+            if not (args.skin_capture / (name + ".bin")).is_file():
+                parser.error(f"Missing skin capture file {name}.bin")
     root = Path(__file__).resolve().parents[1]
     out = args.out.resolve() if args.out else root / "build" / "host"
     out.mkdir(parents=True, exist_ok=True)
@@ -71,7 +79,8 @@ def main():
     if args.gpu_loader:
         gpu = out / "vk_branch_test"
         build("tests/vk_branch_test.cpp", gpu, str(args.gpu_loader.resolve()), "-ldl")
-        if not run_gpu(str(gpu), skip_missing=True):
+        skin_env = {"GIBOX_TEST_SKIN_CAPTURE": str(args.skin_capture.resolve())} if args.skin_capture else {}
+        if not run_gpu(str(gpu), skip_missing=True, **skin_env):
             print("Offscreen Vulkan test skipped. No usable device or Vulkan instance.")
         else:
             if args.public_gpu:

@@ -64,7 +64,7 @@ final class LoadingImages {
     }
     private static Map<String,Object> writeImage(File image,File dir,String file,ModelConverter.TextureDecoder decoder,StringBuilder log,String avatarColorSpace,float aspect)throws Exception {
         Json.check(image.isFile()&&image.length()<=64L<<20,"图片不存在或过大："+image.getName());
-        String ext=image.getName().toLowerCase(Locale.ROOT);Json.check(ext.endsWith(".dds")||ext.endsWith(".png"),"图片仅支持 DDS / PNG");
+        String ext=image.getName().toLowerCase(Locale.ROOT);Json.check(ConversionTextures.supported(ext),"图片仅支持 DDS / PNG / JPEG");
         if(decoder.cacheRoot()!=null){
             boolean linear=avatarColorSpace!=null&&avatarLinear(ConversionTextures.header(image),avatarColorSpace);
             int color="linear".equalsIgnoreCase(avatarColorSpace)?1:"srgb".equalsIgnoreCase(avatarColorSpace)?2:0;
@@ -100,7 +100,7 @@ final class LoadingImages {
         if(avatarColorSpace!=null)row.put("linear",linear);
         int color="linear".equalsIgnoreCase(avatarColorSpace)?1:"srgb".equalsIgnoreCase(avatarColorSpace)?2:0;
         if(aspect<.25f||aspect>4.f||!Float.isFinite(aspect))aspect=0;
-        GpuTextures.write(dir,"ui-"+file.substring(7,file.length()-5),row,decoder,source,ext.endsWith(".dds")?null:raw,
+        GpuTextures.write(dir,"ui-"+file.substring(7,file.length()-5),row,decoder,source,ConversionTextures.dds(source)?null:raw,
                           linear,color,GpuTextures.UI,true,avatarColorSpace!=null,aspect,true);
         return row;
     }

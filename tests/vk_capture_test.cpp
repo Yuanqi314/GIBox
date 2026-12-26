@@ -7,6 +7,22 @@
 using namespace ms::vkcap;
 int main(){
  {
+  RenderPerf perf;
+  assert(!perf.sample(RenderPerf::DrawMatch));
+  perf.configure(true,false);
+  perf.duration(RenderPerf::DrawMatch,2000);perf.duration(RenderPerf::Upload,40000);
+  perf.frames[80]=2;perf.frameNs=40000000;perf.previousPresent=1;
+  const auto line=perf.report();
+  assert(line.find("replacement=0 ")!=line.npos&&line.find("frame_avg_us=20000 ")!=line.npos);
+  assert(line.find("draw_match_est_us_per_frame=64 ")!=line.npos&&line.find("upload_us_per_frame=20 ")!=line.npos);
+  perf.count(RenderPerf::Uploads,3);perf.configure(true,false);
+  assert(perf.counts[RenderPerf::Uploads]==3);
+  perf.configure(true,true);
+  assert(!perf.previousPresent&&!perf.counts[RenderPerf::Uploads]);
+  perf.configure(false,true);perf.present();
+  assert(!perf.previousPresent&&!perf.sample(RenderPerf::Unity));
+ }
+ {
   Tracker t;t.enabled=t.hotReload=t.observeVertexInputs=true;
   for(unsigned i=1;i<=4;i++){t.created(i,512,0xa3);t.bound(i,i+10,0);}
   const auto pos=*t.skinBufferView(1,16,120,32),blend=*t.skinBufferView(2,32,96,32);
@@ -346,6 +362,77 @@ int main(){
   roles=slots();assert(roles[0]->set==2&&roles[0]->binding==3&&roles[1]->binding==1&&roles[2]->binding==2&&!roles[3]);
   texture("_LightMap",6,0,0);
   roles=slots();assert(roles[0]->binding==3&&!roles[1]&&roles[2]->binding==2&&!roles[3]);
+  auto reflect=[&](std::vector<std::string> names,bool array=false,bool secondEntry=false,bool split=false){
+   shader={0x07230203u,0x10000,0,64,0,(5u<<16)|15u,4,1,0x6e69616d,0};
+   if(secondEntry)shader.insert(shader.end(),{(5u<<16)|15u,4,2,0x6e69616d,0});
+   for(uint32_t i=0;i<names.size();++i)texture(names[i].c_str(),10+i,split&&i==1,i);
+   shader.insert(shader.end(),{(9u<<16)|25u,3,2,1,0,uint32_t(array),0,1,0,(3u<<16)|27u,4,3,(4u<<16)|32u,5,0,4});
+   for(uint32_t i=0;i<names.size();++i)shader.insert(shader.end(),{(4u<<16)|59u,5,10+i,0});
+   return slots();
+  };
+  std::vector<std::string> lnd{"_LightMapTex","_BumpMap","_MainTex","_PackedShadowRampTex","_NormalTex"};
+  auto result=reflect(lnd);
+  assert(result.order==30&&result[2]&&result[2]->binding==1&&!result[3]);
+  assert(!reflect(lnd,true).order&&!reflect(lnd,false,true).order&&!reflect(lnd,false,false,true).order);
+  assert(reflect({"_MainTex","_LightMapTex"}).order==9);
+  assert(reflect({"_MainTex"}).order==1&&reflect({"_MainTex","_BumpMap"}).order==13);
+  auto sparse=reflect({"_LightMapTex","_MainTex","shadow","noise","detail","ramp","_NormalPackageMap"});
+  assert(sparse.order==(6u|(3u<<12))&&sparse.requiredImages()==0x43);
+  // Reproduce both captured four-tap UV layouts with only the normal
+  // descriptor's OpName missing. The binding is independent of the layout.
+  auto anonymous=[&](unsigned binding,bool alternate,bool otherName=false,bool duplicate=false){
+   reflect({"_LightMapTex","_MainTex"});
+   const auto declarations=shader;
+   shader.resize(10);
+   if(otherName)texture("_OtherMask",12,0,binding);
+   shader.insert(shader.end(),declarations.begin()+10,declarations.end());
+   auto descriptor=[&](unsigned id,unsigned slot){
+    if(!otherName)shader.insert(shader.end(),{(4u<<16)|71u,id,34,0,(4u<<16)|71u,id,33,slot});
+    shader.insert(shader.end(),{(4u<<16)|59u,5,id,0});
+   };
+   descriptor(12,binding);
+   if(duplicate)descriptor(13,binding+1);
+   shader.insert(shader.end(),{(5u<<16)|54u,2,1,0,3});
+   auto taps=[&](unsigned id,unsigned base){
+    for(unsigned i=0;i<4;i++){
+     const unsigned x=i<2?0:i==2?(alternate?0:2):(alternate?3:1);
+     const unsigned y=i<2?1:i==2?(alternate?2:0):(alternate?1:3);
+     const unsigned v=base+5*i;
+     shader.insert(shader.end(),{(4u<<16)|61u,4,v,id,(4u<<16)|61u,6,v+1,i<2?14u:15u,
+       (7u<<16)|79u,7,v+2,v+1,v+1,x,y,(5u<<16)|87u,6,v+3,v,v+2,
+       ((i?8u:7u)<<16)|79u,i?8u:7u,v+4,v+3,v+3,0,i?1u:2u});
+     if(i)shader.push_back(2);
+    }
+   };
+   taps(12,20);
+   if(duplicate)taps(13,40);
+   shader.push_back((1u<<16)|56u);
+   return slots();
+  };
+  for(unsigned binding:{4u,6u,7u,9u})for(bool alternate:{false,true}){
+   auto inferred=anonymous(binding,alternate);
+   assert(inferred.inferredNormal&&inferred.order==(6u|(3u<<(binding*2))));
+   assert(inferred.named(2)&&inferred.named(2)->binding==binding);
+   inferred.invalidateRoute();assert(!inferred.named(2)&&!inferred.order&&inferred[0]);
+   shader[shader.size()-2]=3; // wrong final colour swizzle
+   assert(!slots()[2]&&slots().order==6);
+   shader.resize(shader.size()-9); // truncated last tap
+   assert(!slots()[2]);
+  }
+  assert(!anonymous(7,false,true)[2]);
+  assert(!anonymous(6,true,false,true)[2]);
+  assert(!anonymous(1,false)[2]);
+  assert(!reflect({"_MainTex","_BumpMap","_NormalPackageMap"}).order);
+  auto outline=reflect({"_MainTex","_NyxStateOutlineNoise","_NyxStateOutlineColorRamp"});
+  assert(outline.named(3)&&outline.named(3)->binding==2&&!outline.named(4)&&!outline[3]);
+  auto surface=reflect({"_LightMapTex","_BumpMap","_MainTex","_NyxStateOutlineNoise","_NyxStateOutlineColorRamp","_TempNyxStatePaintMaskTex"});
+  assert(surface.order==30&&!surface.named(3)&&surface.named(4)&&surface.named(4)->binding==5);
+  assert(!reflect({"_MainTex","_NyxStateOutlineColorRamp"}).named(3));
+  assert(!reflect({"_MainTex","_LightMapTex","_TempNyxStatePaintMaskTex"}).named(4));
+  surface.invalidateRoute();assert(!surface.order&&!surface.named(4)&&surface[0]);
+  assert(!reflect({"_MainTex","_LightMapTex","_LightMap"}).order);
+  assert(!reflect({"_MainTex","_LightMapTex","_NormalTex","_BumpMap"}).order);
+  assert(!reflect({"_MainTex","_LightMapTex","_BumpMap","_NormalMap"}).order);
  }
  {Tracker probe;probe.allForms=false;probe.probeOnly=true;probe.setDrawHashes({hs[1].value});
   probe.created(1,64,0x40);probe.created(2,32,0x1);probe.bound(1,10,0);probe.bound(2,9,0);probe.mapped(9,0,32,staging);
@@ -496,9 +583,38 @@ int main(){
   gpu.copied(1,6,&vertex,1,9);gpu.submitted(9);
   gpu.boundDrawResources(8,observed);assert(observed.size()==bindings);
   assert(gpu.perf.counts[RenderPerf::DrawMiss]==misses&&gpu.perf.counts[RenderPerf::DrawHit]==hits+2);
-  gpu.bindDescriptors(8,false,40,0,sets,1,&wrong,1);
+  // Changing a dynamic offset does not change public texture matches.
+  // A full resource request must still see the newly selected constant.
+  const std::set<uint32_t> watched{texture};
+  for(unsigned i=0;i<1000;++i){
+   gpu.bindDescriptors(8,false,40,0,sets,1,i%2?&wrong:&offset,1);
+   gpu.boundObservationResources(8,watched,observed);
+   assert(observed.size()==1&&observed.front().hash==texture);
+  }
+  assert(gpu.perf.counts[RenderPerf::DrawMiss]==misses&&gpu.perf.counts[RenderPerf::DrawHit]==hits+1002);
   gpu.boundDrawResources(8,observed);
   assert(gpu.perf.counts[RenderPerf::DrawMiss]==misses+1);
+  assert(!matched(8));
+  gpu.bindVertex(8,31,3,0);
+  gpu.boundObservationResources(8,watched,observed);
+  assert(observed.size()==1);
+  gpu.boundDrawResources(8,observed);
+  assert(std::any_of(observed.begin(),observed.end(),[&](const auto& r){
+   return r.slot.kind==ResourceKind::Vertex&&r.slot.binding==31&&r.hash==hash(6,8);
+  }));
+  gpu.bindVertex(8,31,0,0);
+  gpu.updated(81,4,4,4,stagingBytes.data()+4);
+  gpu.updated(81,4,8,4,stagingBytes.data()+8);
+  for(auto value:{offset,wrong}){
+   bind(81,value);
+   gpu.boundObservationResources(81,watched,observed);
+   assert(observed.size()==1&&observed.front().hash==texture);
+   gpu.boundDrawResources(81,observed);
+   assert(std::any_of(observed.begin(),observed.end(),[&](const auto& r){
+    return r.slot.kind==ResourceKind::Constant&&r.hash==hash(4+value,4);
+   }));
+  }
+  gpu.beginCommands(81);
   bind(8,offset);
   gpu.descriptorWrite(44,0,0,{ResourceKind::Texture,21});
   gpu.descriptorCopy(44,0,0,42,0,0,1);assert(matched(8).slot==3);
@@ -563,6 +679,54 @@ int main(){
   mapped.mapped(11,0,vertices.size(),vertices.data());
   mapped.beginCommands(1);
   assert(mapped.skinInput(1,1,40,true,40).hash!=tail.hash);
+ }
+ {Tracker matched;matched.hotReload=true;matched.inspectShaders=true;
+  const uint32_t values[]={7,11,13,17};
+  matched.created(31,sizeof values,0x12);matched.allocatedDedicatedBuffer(32,31);matched.bound(31,32,0);
+  matched.descriptorLayout(33,{},{{0,1}});matched.descriptorAllocated(34,35,33);
+  matched.pipelineCreated(36,37,{});
+  const uint64_t set=34;
+  matched.descriptorWrite(set,0,0,{ResourceKind::Constant,31,4,8});
+  matched.bindPipeline(40,false,36);matched.bindDescriptors(40,false,37,0,&set,1,nullptr,0);
+  matched.updated(40,31,0,sizeof values,values);
+  EvidenceCall call{};call.kind=EvidenceCall::DrawIndexed;call.command=40;call.pipeline=36;call.arguments={9,1,3};
+  matched.noteShaderDraw({},call);
+  matched.updated(40,31,4,8,nullptr);
+  matched.noteShaderDraw({},call);
+  call.pipeline=38;matched.noteShaderDraw({},call);
+  const auto samples=matched.takeShaderDraws();
+  assert(samples.size()==3&&samples[0].evidence&&samples[1].evidence&&!samples[2].evidence);
+  const auto& first=*samples[0].evidence;
+  assert(first.window->label=="matched-draw"&&first.arguments[2]==3&&first.bindings.size()==1);
+  const auto& source=first.bindings.front();
+  assert(source.set==34&&source.words.size()==2&&source.words[0]==11&&source.words[1]==13);
+  assert(samples[1].evidence->bindings.front().words.empty());
+ }
+ {Tracker matched;matched.hotReload=true;matched.inspectShaders=true;
+  std::array<uint32_t,512> data{};
+  matched.created(31,sizeof data,0x10);matched.bound(31,32,0);
+  matched.allocatedCoherent(32);matched.mapped(32,0,sizeof data,data.data());
+  matched.descriptorLayout(33,{{0,0}},{{0,1}});matched.descriptorAllocated(34,35,33);
+  matched.pipelineCreated(36,37,{});
+  matched.descriptorWrite(34,0,0,{ResourceKind::Constant,31,0,1536});
+  const uint64_t set=34;const uint32_t offset=256;
+  const auto sample=[&](uintptr_t command){
+   matched.bindPipeline(command,false,36);
+   matched.bindDescriptors(command,false,37,0,&set,1,&offset,1);
+   EvidenceCall call{};call.command=command;call.pipeline=36;
+   matched.noteShaderDraw({},call);
+   return *matched.takeShaderDraws().front().evidence;
+  };
+  auto first=sample(40);auto block=first.bindings.at(0).uniform;
+  assert(block&&block->words.size()==384&&!first.recording->submitUs.load());
+  data[64+300]=99;
+  matched.executeCommands(41,40);matched.submitted(41,4);
+  assert(first.recording->submitUs.load()&&std::string_view(block->source)=="coherent-submit"&&block->words[300]==99);
+  data[64+300]=0;matched.submitted(41,4);assert(block->words[300]==99);
+  auto reset=sample(42);matched.beginCommands(42);matched.submitted(42,4);
+  assert(!reset.recording->submitUs.load());
+  auto stale=sample(43);matched.unmapped(32);matched.submitted(43,4);
+  assert(std::string_view(stale.bindings.at(0).uniform->source)=="unmapped");
  }
  {Tracker audit;audit.hotReload=true;audit.publicAudit.enabled=true;audit.inspectShaders=true;
   uint32_t data[]={0,1,2,3};
@@ -815,6 +979,13 @@ int main(){
   tracker.unmapped(101);tracker.mapped(101,0,input.size(),input.data());
   assert(tracker.boundResource(12,{ResourceKind::Vertex,0,1})==changed);
   assert(tracker.perf.counts[RenderPerf::CrcCalls].load()==4);
+  tracker.bindVertex(12,2,100,0,bytes);
+  uint64_t span=0;
+  const auto rigid=tracker.skinVertexHashes<8>(12,false,span);
+  assert(rigid[0]==expected&&rigid[1]==changed&&rigid[2]==expected&&!rigid[3]);
+  input[bytes+123]^=1;
+  const auto skinned=tracker.skinVertexHashes<8>(12,true,span);
+  assert(!skinned[0]&&skinned[1]==crc32c(0,input.data()+bytes,bytes)&&!skinned[2]);
   tracker.destroyed(100);tracker.freedMemory(101);
   std::cout<<"Vulkan mapped resource CRC: PASS (6480 identical reads, two CRCs, byte change and remap revalidated)\n";
  }

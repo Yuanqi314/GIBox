@@ -110,7 +110,7 @@ public final class Importer {
         if(GliderMod.ini(mod)!=null){Characters.Guess g=new Characters.Guess();g.recommended.add(Characters.SCENE_AVATAR);g.evidence="按角色切换的风之翼贴图";return g;}
         String other=LoadingImages.ini(mod)!=null?"加载图片列表":LoadingImages.Profile.ini(mod)!=null?"头像和名片规则":"";
         if(!other.isEmpty()){Characters.Guess g=new Characters.Guess();g.recommended.add(Characters.LOADING_AVATAR);g.evidence=other;return g;}
-        try { File ini = ModLibrary.schemes(mod).size() > 1 && !ModLibrary.overrides(mod).containsKey("ini") ? ModConfig.geometryInis(mod).get(0) : ModLibrary.mainIni(mod);
+        try { File ini = ModLibrary.mainIni(mod);
             if(SceneModels.otherHashes(ModelConverter.overrideHashes(ini.getParentFile(),ini))){Characters.Guess g=new Characters.Guess();g.recommended.add(Characters.LOADING_AVATAR);g.evidence="天空门或浪船的网格哈希";return g;}
             Characters.Guess g = Characters.guess(ini.getParentFile(), ini, importedAs, ModLibrary.library(boneRoot));
             // The INI's hashes, where this device's hash map or the PC database names their character, weigh more than names.
@@ -131,12 +131,21 @@ public final class Importer {
      */
     /** The model INIs to choose from (relative paths); fewer than two: nothing to choose. */
     public static List<String> schemes(File mod) { try { File glider=GliderMod.ini(mod);if(glider!=null)return Collections.singletonList(ModConfig.relative(mod,glider));File other=ModLibrary.otherImageIni(mod);if(other!=null)return Collections.singletonList(ModConfig.relative(mod,other));return ModLibrary.schemes(mod); } catch (Exception e) { return new ArrayList<>(); } }
-    /** The chosen scheme, or "" when the package has only one. */
-    /** The scheme in effect: the one chosen, else the only model INI XXMI would load (the switched-off ones offered
-     *  beside it are a choice, not a question); "" when there is no single one. */
-    public static String scheme(File mod) { File glider=GliderMod.ini(mod);if(glider!=null)return ModConfig.relative(mod,glider);File other=ModLibrary.otherImageIni(mod);if(other!=null)return ModConfig.relative(mod,other);String s = ModLibrary.overrides(mod).get("ini"); if (s != null) return s;
-        try { List<File> on = ModConfig.geometryInis(mod); return on.size() == 1 ? ModConfig.relative(mod, on.get(0)) : ""; } catch (Exception e) { return ""; } }
+    /** Empty means use the recursive PC load set, without a geometry filter. */
+    public static String iniOverride(File mod) {
+        String selected=ModLibrary.overrides(mod).get("ini");
+        return ModConfig.scheme(mod,selected)==null?"":selected;
+    }
+    public static String scheme(File mod) {
+        String selected=iniOverride(mod);
+        if(!selected.isEmpty())return selected;
+        File glider=GliderMod.ini(mod);if(glider!=null)return ModConfig.relative(mod,glider);
+        File other=ModLibrary.otherImageIni(mod);if(other!=null)return ModConfig.relative(mod,other);
+        List<File> on=ModConfig.geometryInis(mod);
+        return on.size()==1?ModConfig.relative(mod,on.get(0)):"";
+    }
     public static void setScheme(File mod, String rel) throws Exception {
+        if("".equals(rel)){ModLibrary.setOverride(mod,"ini",null);return;}
         File glider=GliderMod.ini(mod);if(glider!=null&&ModConfig.relative(mod,glider).equals(rel)){ModLibrary.setOverride(mod,"ini",rel);return;}
         File other=ModLibrary.otherImageIni(mod);if(other!=null&&ModConfig.relative(mod,other).equals(rel)){ModLibrary.setOverride(mod,"ini",rel);return;}
         if (ModConfig.scheme(mod, rel) == null) throw new IllegalArgumentException("不是此 MOD 中的模型 INI：" + rel);
@@ -158,26 +167,38 @@ public final class Importer {
         String name=ModLibrary.modelName(ModLibrary.overrides(mod).getOrDefault("name",mod.getName()));
         File dest=new File(modelsRoot,name);
         List<File> entries=new ArrayList<>();
-        for(File ini:ModConfig.activeInis(mod))if(ModConfig.executable(ini))entries.add(ini);
+        List<File> active=ModConfig.activeInis(mod);
+        for(File ini:active)if(ModConfig.executable(ini))entries.add(ini);
         File glider=GliderMod.ini(mod), loading=LoadingImages.ini(mod), profile=LoadingImages.Profile.ini(mod);
         int dedicated=(glider!=null?1:0)+(loading!=null?1:0)+(profile!=null?1:0);
         Set<File> dedicatedInis=new HashSet<>(Arrays.asList(glider,loading,profile));
         dedicatedInis.remove(null);
+        // The glider installer consumes all matching entries in a single package.
+        if(glider!=null)for(File entry:entries)if(GliderMod.member(entry))dedicatedInis.add(entry);
         if(dedicated==1&&entries.stream().allMatch(ini->dedicatedInis.contains(ini)&&!ModConfig.geometry(ini))){
             if(glider!=null)return GliderMod.install(mod,dest,decoder,log);
             if(loading!=null)return LoadingImages.install(mod,dest,decoder,log);
             return LoadingImages.Profile.install(mod,profile,dest,decoder,log);
         }
         Json.check(!entries.isEmpty()||dedicated!=0,"未找到可执行的 MOD INI");
-        List<File> meshes=new ArrayList<>();
+        List<File> meshes=new ArrayList<>(),textureOwners=new ArrayList<>();
         for(File ini:entries){
             if(!ModConfig.geometry(ini))continue;
             ModelConverter.Ini parsed=new ModelConverter.Ini(ini.getParentFile(),ini);
-            if(!ModelConverter.independentGeometry(parsed))meshes.add(ini);
+            if(!ModelConverter.independentGeometry(parsed)){
+                meshes.add(ini);
+                if(ModConfig.standaloneTextures(parsed))textureOwners.add(ini);
+            }
+        }
+        if(meshes.size()>1){
+            String range=ModConfig.sharedRange(meshes);
+            if(range!=null&&!range.isEmpty()&&!ModelConverter.sharedGeometrySelector(meshes))
+                log.append("多个 INI 匹配同一 IB 分段 ").append(range)
+                   .append("，已全部加载。若为互斥版本，可在详情页的 INI 冲突管理中单选。\n");
         }
         File main=meshes.isEmpty()?(entries.isEmpty()?null:entries.get(0)):meshes.get(0);
         if(meshes.isEmpty()&&dedicated==0){
-            ModelConverter.Options options=directOptions(mod,main,shared,use3dm,false);
+            ModelConverter.Options options=directOptions(mod,main,shared,use3dm,active.size()>1);
             options.allTextureInis=true;
             File src=ModConfig.switchedOn(mod,main);
             Result result=new Result();
@@ -185,7 +206,7 @@ public final class Importer {
             result.summary="已安装 MOD，按 INI 匹配资源";
             return result;
         }
-        if(meshes.size()==1&&entries.size()==1&&dedicated==0&&!ModConfig.standaloneTextures(main)){
+        if(meshes.size()==1&&entries.size()==1&&dedicated==0&&textureOwners.isEmpty()){
             File src=ModConfig.switchedOn(mod,main);
             if(SceneModels.otherHashes(ModelConverter.overrideHashes(src,main))){
                 return SceneModels.convert(mod,src,main,dest,shared,decoder,log,review);
@@ -218,7 +239,7 @@ public final class Importer {
                 break;
             }
             File companion=main!=null&&!dedicatedInis.contains(main)&&!meshes.contains(main)?main:
-                meshes.stream().filter(ModConfig::standaloneTextures).findFirst().orElse(null);
+                textureOwners.stream().findFirst().orElse(null);
             if(companion!=null){
                 String path=Integer.toString(parts.size());
                 File src=ModConfig.switchedOn(mod,companion);
@@ -318,6 +339,8 @@ public final class Importer {
         options.indexedVulkan=true;options.resourceOnly=true;options.sharedIni=multiple;
         ModTargets.Index resourceIndex=ModTargets.index(shared);
         options.deviceBones=resourceIndex.deviceBones;
+        options.auxiliarySlots=resourceIndex.auxiliarySlots;
+        options.materialLayouts=resourceIndex.materialLayouts;
         options.pcSkin=resourceIndex.skin;options.pcMatrixViews=resourceIndex.pcMatrixViews;
         options.lodTargets=ModTargets.lodTargets(ini,resourceIndex);
         options.pcTextures(DeviceHashes.pcTextures(shared));
@@ -354,6 +377,12 @@ public final class Importer {
     private static Result convert(File mod,int id,File modelsRoot,File boneRoot,ModelConverter.TextureDecoder decoder,
                                   StringBuilder log,boolean use3dm,boolean saveSelection,ModelConverter.BoneReview review) throws Exception {
         if (!Characters.isScene(id) && !Characters.isLoading(id) && (id < 10000000 || id > 10001999)) throw new IllegalArgumentException("角色 ID 无效：" + id);
+        // Old imports may still carry an avatar id. It is not an INI selector.
+        if(ModConfig.activeInis(mod).stream().filter(ModConfig::executable).limit(2).count()>1){
+            Result result=convertAuto(mod,modelsRoot,boneRoot,decoder,log,use3dm,review);
+            result.id=id;
+            return result;
+        }
         if(saveSelection)TextureMod.prepareComponents(boneRoot.getAbsoluteFile().getParentFile(),decoder,log);
         if(GliderMod.ini(mod)!=null){Json.check(Characters.isScene(id),"此风之翼包请导入到场景 MOD");Map<String,String> o=ModLibrary.overrides(mod);String name=ModLibrary.modelName(o.getOrDefault("name",mod.getName()));if(saveSelection)ModLibrary.setOverride(mod,"id",Integer.toString(id));return GliderMod.install(mod,new File(modelsRoot,name),decoder,log);}
         File ini = ModLibrary.mainIni(mod), src = ModConfig.switchedOn(mod, ini);
@@ -395,7 +424,10 @@ public final class Importer {
         ModelConverter.Options opt = new ModelConverter.Options().mapping(o.containsKey("map") ? o.get("map") : "").variants(true).replace(true).fallback("Body").ini(ini);
         opt.indexedVulkan=true;
         opt.review=review;
-        if(review!=null)opt.deviceBones=ModTargets.index(sharedDir).deviceBones;
+        ModTargets.Index resourceIndex=ModTargets.index(sharedDir);
+        if(review!=null)opt.deviceBones=resourceIndex.deviceBones;
+        opt.materialLayouts=resourceIndex.materialLayouts;
+        opt.auxiliarySlots=resourceIndex.auxiliarySlots;
         opt.shaderLibraryRoot=sharedDir;
         File modLibrary=mod.getAbsoluteFile().getParentFile();
         if(modLibrary!=null&&modLibrary.getParentFile()!=null&&Control.mods(modLibrary.getParentFile()).equals(modLibrary)){
@@ -410,7 +442,7 @@ public final class Importer {
             opt.core(opt.transparencyCore);
             opt.rehearsal(opt.transparencyRehearsal);
         }
-        if (o.containsKey("ini")) log.append("INI 方案：").append(o.get("ini")).append('\n');
+        if (o.containsKey("ini") && !iniOverride(mod).isEmpty()) log.append("手动指定模型 INI：").append(o.get("ini")).append('\n');
         opt.source(mod.getAbsolutePath(), ModLibrary.signature(mod));
         if (outfit != null) { opt.outfit(outfit.prefab); log.append("手动衣装：").append(outfit.name).append('\n'); }
         Result r = new Result(); r.id = id; r.library = recorded != null;

@@ -1161,4 +1161,195 @@ struct Patch : Module {
  }
 };
 
+// Only called for the already verified skin kernel. Retain its arithmetic and
+// count guards verbatim. A vertex can feed both outputs only if all 18 source
+// words match at GPU execution time, including normal, tangent and Blend.
+inline std::vector<uint32_t> pairedSkin(const std::vector<uint32_t>& code,bool compact=false){
+ Module m(code,"main",SpvExecutionModelGLCompute);
+ const auto& ops=m.instructions;
+ const auto check=[](bool ok){if(!ok)throw std::runtime_error("蒙皮输入、输出或控制流无法验证");};
+ const auto id=[&](){return m.bounds++;};
+ const auto emit=Patch::emit;
+ std::map<uint32_t,uint32_t> sets,slots,types,constants,rebase;
+ uint32_t invocation=0,word=0,boolean=0,none=0;
+ bool local=false;
+ for(size_t i=0;i<m.function;++i){
+  const auto& x=ops[i];
+  if(x.is(SpvOpExecutionMode,6)&&x[1]==m.main&&x[2]==SpvExecutionModeLocalSize)
+   local=x[3]==64&&x[4]==1&&x[5]==1;
+  if(x.is(SpvOpTypeBool,2))boolean=x[1];
+  if(x.is(SpvOpTypeVoid,2))none=x[1];
+  if(x.is(SpvOpTypeInt,4)&&x[2]==32&&!x[3])word=x[1];
+  if(x.is(SpvOpConstant,4))constants[x[2]]=x[3];
+  if(x.is(SpvOpVariable,4))types[x[2]]=x[1];
+  if(!x.is(SpvOpDecorate,4))continue;
+  if(x[2]==SpvDecorationDescriptorSet)sets[x[1]]=x[3];
+  if(x[2]==SpvDecorationBinding)slots[x[1]]=x[3];
+  if(x[2]==SpvDecorationBuiltIn&&x[3]==SpvBuiltInGlobalInvocationId)invocation=x[1];
+ }
+ check(m.entries==1&&local&&invocation&&word&&boolean&&none&&sets.size()==5&&slots.size()==5);
+ std::vector<uint32_t> annotations,declarations,clone;
+ uint32_t position=0,blend=0,palette=0,out=0,count=0;
+ for(auto [var,set]:sets){
+  const auto slot=slots.at(var);
+  check(set==0?slot<4:set==1&&slot==0);
+  if(set==1)count=var;
+  else if(slot==0)position=var;
+  else if(slot==1)blend=var;
+  else if(slot==2){palette=var;continue;} // both use the original matrix view
+  else out=var;
+  const auto copy=id();rebase[var]=copy;
+  emit(annotations,SpvOpDecorate,{copy,SpvDecorationDescriptorSet,set+2});
+  emit(annotations,SpvOpDecorate,{copy,SpvDecorationBinding,slot});
+  if(compact&&set==1){
+   // Only the private set 3 changes. The stock set 1 and unsplit shader
+   // still take their original one-word count.
+   const auto block=id(),pointer=id();
+   emit(annotations,SpvOpDecorate,{block,SpvDecorationBlock});
+   for(uint32_t member=0;member<3;member++)
+    emit(annotations,SpvOpMemberDecorate,{block,member,SpvDecorationOffset,member*4});
+   emit(declarations,SpvOpTypeStruct,{block,word,word,word});
+   emit(declarations,SpvOpTypePointer,{pointer,SpvStorageClassUniform,block});
+   emit(declarations,SpvOpVariable,{pointer,copy,SpvStorageClassUniform});
+  }else emit(declarations,SpvOpVariable,{types.at(var),copy,SpvStorageClassUniform});
+ }
+ check(position&&blend&&palette&&out&&count);
+ // Clone the straight-line body for unmatched vertices. Only function-local
+ // IDs are renamed. Shuffle masks, extraction indices and control flags are literals.
+ std::set<uint32_t> axis,indices;
+ std::map<uint32_t,Instruction> access;
+ std::map<std::pair<uint32_t,uint32_t>,std::pair<Instruction,uint32_t>> inputs,outputs;
+ uint32_t index=0,countPtr=0,zero=0,limit=0;
+ size_t early=0,last=0,guard=0;
+ for(size_t i=m.function;i<ops.size();++i){
+  const auto& x=ops[i];uint32_t result=0;
+  switch(SpvOp(x[0]&65535)){
+   case SpvOpFunction:check(i==m.function&&x[2]==m.main&&x[1]==none);result=x[2];break;
+   case SpvOpFunctionEnd:check(i+1==ops.size());break;
+   case SpvOpLabel:result=x[1];break;
+   case SpvOpBranchConditional:check(x.length==4&&!early);break;
+   case SpvOpSelectionMerge:check(x.length==3);break;
+   case SpvOpReturn:check(!last);if(!early)early=i;else last=i;break;
+   case SpvOpAccessChain:
+    access.emplace(x[2],x);result=x[2];
+    if(x[3]==invocation){check(x.length==5&&!constants.at(x[4]));axis.insert(x[2]);}
+    if(x[3]==count){check(x.length==5&&!constants.at(x[4]));countPtr=x[1];zero=x[4];}
+    break;
+   case SpvOpLoad:{
+    check(x.length==4);result=x[2];
+    if(axis.count(x[3])){indices.insert(result);if(!index)index=result;}
+    const auto at=access.find(x[3]);
+    if(at!=access.end()){
+     const auto& a=at->second;
+     if(a[3]==count)limit=result;
+     if(a[3]==position||a[3]==blend){
+      check(early&&x[1]==word&&a.length==8&&indices.count(a[5])&&!constants.at(a[4])&&!constants.at(a[6]));
+      const auto field=constants.at(a[7]);check(field<(a[3]==position?10u:8u));
+      inputs.emplace(std::make_pair(a[3],field),std::make_pair(a,result));
+     }
+    }
+    break;
+   }
+   case SpvOpStore:{
+    check(x.length==3);
+    const auto at=access.find(x[1]);
+    if(at!=access.end()&&at->second[3]==out){
+     const auto& a=at->second;
+     check(early&&a.length==8&&indices.count(a[5])&&!constants.at(a[4])&&!constants.at(a[6])&&constants.at(a[7])<10);
+     outputs.emplace(std::make_pair(out,constants.at(a[7])),std::make_pair(a,x[2]));
+    }
+    break;
+   }
+   case SpvOpUGreaterThanEqual:check(!guard&&x[3]==index&&x[4]==limit);guard=i;result=x[2];break;
+   case SpvOpBitcast:case SpvOpCompositeConstruct:case SpvOpCompositeExtract:case SpvOpVectorShuffle:
+   case SpvOpFAdd:case SpvOpFMul:case SpvOpDot:result=x[2];break;
+   default:check(false);
+  }
+  if(result)rebase.emplace(result,id());
+ }
+ check(index&&limit&&countPtr&&zero&&guard&&early&&last&&inputs.size()==18&&outputs.size()==10);
+ // Compact invocation x refers to x in the first span and x + gap in
+ // the second. The original count checks use logical x. Rebase only the
+ // MOD's Position, Blend and Output accesses, never the palette or game.
+ uint32_t leftMember=0,gapMember=0;
+ if(compact){
+  leftMember=id();gapMember=id();
+  emit(declarations,SpvOpConstant,{word,leftMember,1});
+  emit(declarations,SpvOpConstant,{word,gapMember,2});
+ }
+ const auto physical=[&](std::vector<uint32_t>& dst,uint32_t logical){
+  if(!compact)return logical;
+  const auto member=[&](uint32_t n){
+   const auto pointer=id(),value=id();
+   emit(dst,SpvOpAccessChain,{countPtr,pointer,rebase.at(count),n});
+   emit(dst,SpvOpLoad,{word,value,pointer});
+   return value;
+  };
+  const auto left=member(leftMember),gap=member(gapMember);
+  const auto first=id(),right=id(),translated=id();
+  emit(dst,SpvOpULessThan,{boolean,first,logical,left});
+  emit(dst,SpvOpIAdd,{word,right,logical,gap});
+  emit(dst,SpvOpSelect,{word,translated,first,logical,right});
+  return translated;
+ };
+ uint32_t mapped=0;
+ for(size_t i=m.function;i<ops.size();++i){
+  const auto& x=ops[i];const auto op=SpvOp(x[0]&65535);
+  const bool stream=compact&&op==SpvOpAccessChain&&(x[3]==position||x[3]==blend||x[3]==out);
+  if(stream)check(mapped&&x.length==8&&indices.count(x[5]));
+  clone.push_back(x[0]);
+  for(unsigned j=1;j<x.length;++j){
+   if(stream&&j==5){clone.push_back(mapped);continue;}
+   const bool literal=(op==SpvOpVectorShuffle&&j>=5)||(op==SpvOpCompositeExtract&&j>=4)||
+                      (op==SpvOpFunction&&j==3)||(op==SpvOpSelectionMerge&&j==2);
+   const auto at=rebase.find(x[j]);clone.push_back(!literal&&at!=rebase.end()?at->second:x[j]);
+  }
+  if(i==guard)mapped=physical(clone,rebase.at(index));
+ }
+ Module::Insertions after;
+ // A larger MOD can introduce workgroups the original dispatch never had.
+ // The descriptor length is an independent upper bound on all native streams.
+ const auto capacity=id(),shorter=id(),bounded=id();
+ emit(after[guard-1],SpvOpArrayLength,{word,capacity,position,0});
+ emit(after[guard-1],SpvOpULessThan,{boolean,shorter,limit,capacity});
+ emit(after[guard-1],SpvOpSelect,{word,bounded,shorter,limit,capacity});
+ // An invocation beyond the original count can still be inside the MOD.
+ emit(after[early-1],SpvOpFunctionCall,{none,id(),rebase.at(m.main)});
+ auto& body=after[last-1];
+ const auto ptr=id(),size=id(),inside=id(),compare=id(),done=id();
+ emit(body,SpvOpAccessChain,{countPtr,ptr,rebase.at(count),zero});
+ emit(body,SpvOpLoad,{word,size,ptr});
+ emit(body,SpvOpULessThan,{boolean,inside,index,size});
+ emit(body,SpvOpSelectionMerge,{done,0});
+ emit(body,SpvOpBranchConditional,{inside,compare,done});
+ emit(body,SpvOpLabel,{compare});
+ const auto modIndex=physical(body,index);
+ const auto address=[&](const Instruction& a){
+  const auto p=id();
+  emit(body,SpvOpAccessChain,{a[1],p,rebase.at(a[3]),a[4],modIndex,a[6],a[7]});
+  return p;
+ };
+ uint32_t same=0;
+ for(const auto& pair:inputs){
+  const auto& [a,value]=pair.second;
+  const auto loaded=id(),equal=id();
+  emit(body,SpvOpLoad,{word,loaded,address(a)});
+  emit(body,SpvOpIEqual,{boolean,equal,value,loaded});
+  if(same){const auto both=id();emit(body,SpvOpLogicalAnd,{boolean,both,same,equal});same=both;}
+  else same=equal;
+ }
+ const auto copy=id(),different=id(),join=id();
+ emit(body,SpvOpSelectionMerge,{join,0});
+ emit(body,SpvOpBranchConditional,{same,copy,different});
+ emit(body,SpvOpLabel,{copy});
+ for(const auto& pair:outputs)emit(body,SpvOpStore,{address(pair.second.first),pair.second.second});
+ emit(body,SpvOpBranch,{join});
+ emit(body,SpvOpLabel,{different});
+ emit(body,SpvOpFunctionCall,{none,id(),rebase.at(m.main)});
+ emit(body,SpvOpBranch,{join});
+ emit(body,SpvOpLabel,{join});
+ emit(body,SpvOpBranch,{done});
+ emit(body,SpvOpLabel,{done});
+ return m.rewrite(annotations,declarations,clone,after,{{{guard,4},bounded}});
+}
 } // namespace ms::vkshader::regex

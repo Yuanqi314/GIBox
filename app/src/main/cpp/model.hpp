@@ -17,7 +17,7 @@
 #include <memory>
 namespace ms {
 namespace model {
-inline constexpr unsigned maxParts=64,maxBones=512,maxVertices=500000,maxIndices=15000000,maxDraws=64,maxSlot=64,maxMaterials=256,maxTexture=4096,maxCombos=32,maxVars=16,maxPartDraws=1024,maxAllow=4096;
+inline constexpr unsigned maxParts=64,maxBones=512,maxVertices=500000,maxIndices=15000000,maxDraws=64,maxSlot=64,maxMaterials=256,maxTexture=4096,maxCombos=32,maxVars=16,maxPartDraws=1024;
 inline constexpr uint64_t maxBlob=768ull*1024*1024;
 }
 
@@ -51,7 +51,12 @@ inline Variants variantsOf(const Json& o,unsigned version){Variants v;
  if(o.type==Json::Null){if(version==1)v.combos.push_back({});return v;}
  require(o.type==Json::Object,"variants 不是对象");
  for(auto& x:jarr(o,"vars",0,model::maxVars)){auto n=jstr(x,"name",64);require(n.size()>1&&n[0]=='$',"款式变量名无效："+n);for(auto& y:v.vars)require(y.first!=n,"款式变量重复："+n);
-  std::vector<int> values;for(auto& k:jarr(x,"values",1,64)){int value=jint(k,"款式变量取值");require(std::find(values.begin(),values.end(),value)==values.end(),"款式变量取值重复："+n);values.push_back(value);}v.vars.push_back({n,values});}
+  std::vector<int> values;std::set<int> unique;
+  for(auto& k:jarr(x,"values",1,version==1?64:SIZE_MAX)){
+   int value=jint(k,"款式变量取值");require(unique.insert(value).second,"款式变量取值重复："+n);values.push_back(value);
+  }
+  v.vars.emplace_back(n,std::move(values));
+ }
  auto assignment=[&](const Json& c,const char* what){require(c.type==Json::Object,std::string(what)+"不是对象");Assignment m;
   for(auto& kv:c.object){auto* values=valuesOf(v,kv.first);require(values!=nullptr,"款式变量未声明："+kv.first);int x=jint(kv.second,"款式变量取值");require(std::find(values->begin(),values->end(),x)!=values->end(),"款式变量取值未列出："+kv.first);m[kv.first]=x;}
   require(m.size()==v.vars.size(),std::string(what)+"须为每个变量赋值");return m;};
@@ -62,7 +67,8 @@ inline Variants variantsOf(const Json& o,unsigned version){Variants v;
 // Version 2 "when": declared variables, each once; tuples of their listed values.
 inline When whenOf(const Json& w,const Variants& v,const std::string& what){When out;if(w.type==Json::Null)return out;require(w.type==Json::Object,what+"：when 不是对象");
  for(auto& n:jarr(w,"vars",1,model::maxVars)){require(n.type==Json::String&&valuesOf(v,n.string)!=nullptr,what+"：when 引用了未声明的变量");require(std::find(out.vars.begin(),out.vars.end(),n.string)==out.vars.end(),what+"：when 中变量重复");out.vars.push_back(n.string);}
- for(auto& t:jarr(w,"allow",1,model::maxAllow)){require(t.type==Json::Array&&t.array.size()==out.vars.size(),what+"：when 的取值个数与变量数不符");std::vector<int> tuple;
+ // The manifest byte budget bounds the table. Validate every tuple against its declared domains.
+ for(auto& t:jarr(w,"allow",1,SIZE_MAX)){require(t.type==Json::Array&&t.array.size()==out.vars.size(),what+"：when 的取值个数与变量数不符");std::vector<int> tuple;
   for(size_t i=0;i<t.array.size();i++){int x=jint(t.array[i],what+" 的 when 取值");auto* values=valuesOf(v,out.vars[i]);require(std::find(values->begin(),values->end(),x)!=values->end(),what+"：when 中的取值未在变量中列出："+out.vars[i]);tuple.push_back(x);}
   out.allow.insert(tuple);}
  return out;}
@@ -275,7 +281,7 @@ struct TransparencyFile : PartGeometry {
  std::vector<Draw> draws;
 };
 struct PartFile : PartGeometry {Part spec;std::vector<DrawSpec> draws,runtimeDraws;std::vector<std::string> sourceBones;std::vector<int> sourceParents;Bytes sourceBinds;
- std::shared_ptr<const TransparencyFile> transparency{};};
+ std::shared_ptr<const TransparencyFile> transparency{};bool splitAttributes=false;};
 // Where a texture sits in model.bin (checked against the file when the manifest is read); its pixels are read only for
 // the materials an assignment draws (readTextures), so a model with many variants does not hold every texture at once.
 struct TexRef {unsigned w=0,h=0;uint64_t off=0,len=0;unsigned mips=1;TextureColor color=TextureColor::Role;
@@ -283,8 +289,8 @@ struct TexRef {unsigned w=0,h=0;uint64_t off=0,len=0;unsigned mips=1;TextureColo
  bool present()const{return len>0;}bool linear(bool fallback)const{return color==TextureColor::Role?fallback:color==TextureColor::Linear;}
  Texture decoded(Bytes data)const{return {w,h,std::move(data),mips,color};}
 };
-struct MaterialFile {bool original=true;std::shared_ptr<Texture> main,light,normal;TexRef mainRef,lightRef,normalRef;
- bool loaded()const{return original||((!mainRef.present()||main)&&(!lightRef.present()||light)&&(!normalRef.present()||normal));}};
+struct MaterialFile {bool original=true;std::shared_ptr<Texture> main,light,normal,glow,tattoo;TexRef mainRef,lightRef,normalRef,glowRef,tattooRef;
+ bool loaded()const{return original||((!mainRef.present()||main)&&(!lightRef.present()||light)&&(!normalRef.present()||normal)&&(!glowRef.present()||glow)&&(!tattooRef.present()||tattoo));}};
 // A texture swap (model.json "textures", optional): the main texture of the character's renderer of that name becomes the
 // material's, its mesh stays the game's (a mod's face texture, which on PC replaces the game's texture wherever it is drawn).
 struct TextureSwap {std::string renderer,material;};
@@ -312,11 +318,19 @@ inline MaterialCalls materialCallsOf(const Json& j){
  return result;
 }
 struct LogicSpec {
+ unsigned sampledSlots=0;
+ bool bindBySlot=false;
+ std::map<std::string,std::string> slotMaterials;
+ std::map<std::string,unsigned> slotRoles; // file identity -> unique packed material channel
  struct Selector {std::string variable;int value;};
  std::optional<Selector> geometrySelector{};
  MaterialCalls materialCalls;
  struct File {std::string ns,file,text;};
- struct Pass {std::string name;std::map<std::string,uint32_t> bindings;std::vector<std::string> checks;std::map<std::string,float> call;};
+ struct Pass {std::string name;std::map<std::string,uint32_t> bindings;std::vector<std::string> checks;std::map<std::string,float> call;
+  // A single checked override may produce a second VB without a second input hash.
+  std::string pairedOutput{};
+  bool provides(const std::string& slot)const{return bindings.count(slot)||(!pairedOutput.empty()&&pairedOutput==slot);}
+ };
  struct Field {std::string name,pass,slot;};
  std::vector<File> files;std::map<std::string,std::string> resources;std::vector<Pass> passes;
  std::map<std::string,std::vector<Field>> parts;            // part -> its fields; the part's pass is the one named like it
@@ -336,6 +350,17 @@ inline const std::vector<std::string>& logicFields(){static const std::vector<st
 inline bool logicSlot(const std::string& s){return !s.empty()&&s.size()<=16&&s.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")==s.npos;}
 inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpec& animation,const Variants& variants){LogicSpec l;const auto& j=m.at("logic");if(j.type==Json::Null)return l;
  require(j.type==Json::Object,"logic：不是对象");
+ if(j.at("sampledSlots").type!=Json::Null)l.sampledSlots=juint(j,"sampledSlots",1,7);
+ const auto& slots=j.at("slotMaterials");
+ if(slots.type!=Json::Null){
+  require(slots.type==Json::Object&&slots.object.size()<=1024,"logic：实时材质表无效");
+  for(const auto& [key,id]:slots.object){
+   require(key.size()<=1024&&key.rfind("file:",0)==0&&id.type==Json::String&&!id.string.empty()&&id.string.size()<=128,
+           "logic：实时材质条目无效");
+   l.slotMaterials.emplace(key,id.string);
+  }
+ }
+ l.bindBySlot=jbool(j,"bindBySlot",false);
  const auto& selector=j.at("geometrySelector");
  if(selector.type!=Json::Null){
   auto variable=jstr(selector,"variable",512);
@@ -357,6 +382,17 @@ inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpe
   for(auto& kv:b.object){require(logicSlot(kv.first)&&kv.second.type==Json::String&&!kv.second.string.empty()&&kv.second.string.size()<=8&&kv.second.string.find_first_not_of("0123456789abcdefABCDEF")==std::string::npos,"logic：绑定无效："+x.name+" "+kv.first);
    x.bindings[kv.first]=uint32_t(std::stoul(kv.second.string,nullptr,16));}
   for(auto& c:jarr(p,"checks",1,32)){require(c.type==Json::String&&logicSlot(c.string),"logic：检查项无效："+x.name);x.checks.push_back(c.string);}
+  if(p.at("pairedOutput").type!=Json::Null){
+   x.pairedOutput=jstr(p,"pairedOutput",16);
+   const auto vertexSlot=[](const std::string& slot){
+    return slot.size()>=3&&slot.size()<=4&&slot.compare(0,2,"vb")==0&&
+           slot.find_first_not_of("0123456789",2)==slot.npos&&
+           (slot.size()==3||(slot[2]!='0'&&slot.compare(2,2,"31")<=0));
+   };
+   require(x.bindings.size()==1&&x.checks.size()==1&&x.bindings.count(x.checks.front())&&
+           vertexSlot(x.checks.front())&&vertexSlot(x.pairedOutput)&&x.checks.front()!=x.pairedOutput,
+           "logic：成对蒙皮输出槽位无效："+x.name);
+  }
   const auto& call=p.at("call");if(call.type!=Json::Null){require(call.type==Json::Object&&call.object.size()<=6,"logic：调用参数无效："+x.name);
    static const std::set<std::string> keys={"vertex_count","index_count","instance_count","first_vertex","first_index","first_instance"};
    for(auto& kv:call.object){require(keys.count(kv.first),"logic：未知的调用参数："+kv.first);x.call[kv.first]=float(jnum(kv.second,0,0xffffffffull,"logic 调用参数 "+kv.first));}}
@@ -406,7 +442,7 @@ inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpe
   for(size_t i=0;i<frames.size();i++){require(jint(jfield(frames[i],"value"),"logic 帧值")==animation.frames[i].value,"logic：帧值与动画不符");l.choices.push_back(partsOf(jfield(frames[i],"draws"),"frame "+std::to_string(i)));}}
  else{
   require(!variants.vars.empty()||jbool(j,"static",false),"logic：仅用于动画或款式模型");
-  for(auto& v:jarr(j,"variants",1,variants.vars.empty()?1:model::maxAllow*variants.vars.size())){const auto& a=jfield(v,"assignment");require(a.type==Json::Object&&a.object.size()==variants.vars.size(),"logic：款式赋值无效");Assignment x;
+  for(auto& v:jarr(j,"variants",1,variants.vars.empty()?1:SIZE_MAX)){const auto& a=jfield(v,"assignment");require(a.type==Json::Object&&a.object.size()==variants.vars.size(),"logic：款式赋值无效");Assignment x;
    for(auto& var:variants.vars){const auto& n=a.at(var.first);int value=jint(n,"logic："+var.first);require(std::find(var.second.begin(),var.second.end(),value)!=var.second.end(),"logic："+var.first+" = "+std::to_string(value)+" 不是已转换的取值");x[var.first]=value;}
    l.assignments.push_back(x);l.choices.push_back(partsOf(jfield(v,"draws"),"outfit "+std::to_string(l.choices.size())));}}
  l.driven=jbool(j,"driven",false);require(!l.driven||(!animation.present()&&!variants.vars.empty()),"logic：driven 仅用于款式模型");
@@ -517,13 +553,17 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
    if(mt.at("main").type!=Json::Null){f.mainRef=detail::textureRef(mt.at("main"),size,name+".main");}
    if(mt.at("lightmap").type!=Json::Null){f.lightRef=detail::textureRef(mt.at("lightmap"),size,name+".lightmap");}
    if(mt.at("normalmap").type!=Json::Null){f.normalRef=detail::textureRef(mt.at("normalmap"),size,name+".normalmap");}
-   require(f.mainRef.present()||f.lightRef.present()||f.normalRef.present(),name+"：没有贴图数据");
-   if(out->diffuseOnly){f.lightRef={};f.normalRef={};f.original=!f.mainRef.present();}
+   if(mt.at("natlanglow").type!=Json::Null)f.glowRef=detail::textureRef(mt.at("natlanglow"),size,name+".natlanglow");
+   if(mt.at("natlantattoo").type!=Json::Null)f.tattooRef=detail::textureRef(mt.at("natlantattoo"),size,name+".natlantattoo");
+   require(f.mainRef.present()||f.lightRef.present()||f.normalRef.present()||f.glowRef.present()||f.tattooRef.present(),name+"：没有贴图数据");
+   if(out->diffuseOnly){f.lightRef={};f.normalRef={};f.glowRef={};f.tattooRef={};f.original=!f.mainRef.present();}
    if(allTextures){
     auto get=[&](const TexRef& ref){return std::make_shared<Texture>(ref.decoded(blob.read(ref.off,ref.len)));};
     if(f.mainRef.present())f.main=get(f.mainRef);
     if(f.lightRef.present())f.light=get(f.lightRef);
-    if(f.normalRef.present())f.normal=get(f.normalRef);}}
+    if(f.normalRef.present())f.normal=get(f.normalRef);
+    if(f.glowRef.present())f.glow=get(f.glowRef);
+    if(f.tattooRef.present())f.tattoo=get(f.tattooRef);}}
   out->materials[name]=f;}
  if(m.at("textures").type!=Json::Null)for(auto& t:jarr(m,"textures",1,8)){TextureSwap x{jstr(t,"renderer",64),jstr(t,"material",64)};auto it=out->materials.find(x.material);
   require(safeName(x.renderer),"贴图替换的渲染器名称无效："+x.renderer);require(it!=out->materials.end()&&it->second.mainRef.present(),"贴图替换的材质无效："+x.material);
@@ -531,7 +571,22 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
   out->swaps.push_back(x);}
  out->blobSize=size;out->blobCrc=crc;
  if(animationFrame<0){
-  try{out->logic=logicOf(m,dir,animation,out->variants);}
+  try{
+   out->logic=logicOf(m,dir,animation,out->variants);
+   for(const auto& [key,id]:out->logic.slotMaterials){
+    const auto it=out->materials.find(id);
+    if(it==out->materials.end())continue;
+    const auto& mat=it->second;
+    const unsigned channels=mat.mainRef.present()+2u*mat.lightRef.present()+4u*mat.normalRef.present();
+    if(channels==1||channels==2||channels==4)out->logic.slotRoles.emplace(key,channels/2);
+   }
+   if(m.at("logic").at("unclassifiedSlots").type!=Json::Null){
+    for(const auto& key:jarr(m.at("logic"),"unclassifiedSlots",0,1024)){
+     require(key.type==Json::String&&out->logic.slotMaterials.count(key.string),"logic：未分类贴图资源无效");
+     out->logic.slotRoles.erase(key.string);
+    }
+   }
+  }
   catch(const std::exception& e){
    if(!allowIncompleteLogic||m.at("logic").at("geometrySelector").type!=Json::Null)throw;
    out->logic.driven=m.at("logic").at("driven").boolean;
@@ -598,6 +653,7 @@ inline std::shared_ptr<ModelFile> loadModelFile(const std::string& dir,bool allT
    for(auto& d:f.draws)if(d.when.allow.size()==out->variants.combos.size()){d.when.vars.clear();d.when.allow.clear();}}
   else for(auto& dr:jarr(p,"draws",1,model::maxPartDraws)){auto d=drawOf(dr);d.when=whenOf(dr.at("when"),out->variants,ps.name);f.draws.push_back(d);}
   if(p.at("runtimeDraws").type!=Json::Null){
+   f.splitAttributes=jbool(p,"splitAttributes",false);
    for(const auto& row:jarr(p,"runtimeDraws",1,model::maxPartDraws)){
     auto draw=drawOf(row);
     require(!draw.resourceKeys.empty()&&row.at("when").type==Json::Null,ps.name+"：运行时几何缺少独立绘制记录");
@@ -615,7 +671,8 @@ inline void readTextures(const std::string& dir,const std::string& generation,ui
  std::ifstream f(dir+"/model.bin",std::ios::binary|std::ios::ate);require(bool(f),"无法读取："+dir+"/model.bin");auto end=f.tellg();require(end>=0&&uint64_t(end)==blobSize,"model.bin 已变化：请重新转换或重新加载");
  auto get=[&](const TexRef& r){Bytes b(size_t(r.len),0);f.seekg(std::streamoff(r.off));f.read(reinterpret_cast<char*>(b.data()),std::streamsize(r.len));require(bool(f),"读取不完整：model.bin");return std::make_shared<Texture>(r.decoded(std::move(b)));};
  for(auto& n:names){auto it=materials.find(n);if(it==materials.end()||it->second.loaded())continue;auto& mf=it->second;
-  if(mf.mainRef.present()){mf.main=get(mf.mainRef);}if(mf.lightRef.present()){mf.light=get(mf.lightRef);}if(mf.normalRef.present()){mf.normal=get(mf.normalRef);}}}
+  if(mf.mainRef.present()){mf.main=get(mf.mainRef);}if(mf.lightRef.present()){mf.light=get(mf.lightRef);}if(mf.normalRef.present()){mf.normal=get(mf.normalRef);}
+  if(mf.glowRef.present()){mf.glow=get(mf.glowRef);}if(mf.tattooRef.present()){mf.tattoo=get(mf.tattooRef);}}}
 // The materials an assignment draws, over all parts.
 inline std::set<std::string> materialsDrawn(const std::vector<PartFile>& parts,const Assignment& a){std::set<std::string> out;std::vector<Submesh> subs;std::vector<Material> rows;
  for(auto& p:parts){activeDraws(p.draws,a,subs,rows);for(auto& r:rows)out.insert(r.name);}return out;}
@@ -755,13 +812,21 @@ inline void validateSkeleton(unsigned id,const std::vector<SkeletonRenderer>& re
 }
 // Read back by the runtime: a character showing only a lower level of detail (the world Traveler on some devices) can
 // build on it when its bones and bindposes are exactly the full mesh's recorded here.
-inline std::vector<SkeletonRenderer> readSkeleton(const std::string& file,std::string* root=nullptr){auto b=read(file,64*1024*1024);auto j=JsonParser(std::string(b.begin(),b.end())).parse();
+inline std::vector<SkeletonRenderer> readSkeleton(const std::string& file,std::string* root=nullptr,unsigned expectedId=0,std::string* build=nullptr){auto b=read(file,64*1024*1024);auto j=JsonParser(std::string(b.begin(),b.end())).parse();
+ if(build)*build=j.at("build").string;
+ if(expectedId)require(juint(j,"id",10000000,10001999)==expectedId,"骨骼库角色不一致");
  if(root){*root=j.at("root").type==Json::String?j.at("root").string:"";}
  require(j.type==Json::Object&&j.at("format").type==Json::String&&j.at("format").string=="gibox-skeleton","skeleton.json：不是 GIBox 骨骼库");std::vector<SkeletonRenderer> out;
  for(auto& r:jarr(j,"renderers",1,64)){SkeletonRenderer x;x.name=jstr(r,"name",256);x.target=fingerprintOf(jfield(r,"target"));
   for(auto& n:jarr(r,"bones",1,512)){require(n.type==Json::String,"skeleton.json：骨骼名称无效");x.bones.push_back(n.string);}
+  if(expectedId)for(const auto& parent:jarr(r,"parents",x.bones.size(),x.bones.size())){
+   require(parent.type==Json::Number&&parent.number>=-1&&parent.number<double(x.bones.size())&&
+           parent.number==std::floor(parent.number),"骨骼库父骨骼编号无效");
+   x.parents.push_back(int(parent.number));
+  }
   for(auto& p:jarr(r,"bindposes",16*x.bones.size(),16*x.bones.size())){require(p.type==Json::Number,"skeleton.json：绑定姿势无效");float f=float(p.number);auto at=x.bindposes.size();x.bindposes.resize(at+4);std::memcpy(x.bindposes.data()+at,&f,4);}
   out.push_back(std::move(x));}
+ if(expectedId)validateSkeleton(expectedId,out);
  return out;}
 // Exact, bounded comparison of successive engine captures; matrix bytes are kept out of JSON work on the Tick.
 inline std::string skeletonStamp(const std::string& root,const std::vector<SkeletonRenderer>& renderers){std::string out=quote(root);

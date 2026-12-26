@@ -5,6 +5,7 @@ import android.content.Context
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -173,6 +174,8 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             ActionRow("打开骨骼库文件夹", showNext = true,
                 modifier = focusRow("打开骨骼库文件夹", target)) { state.openFolder(state.boneRoot) }
             Divider()
+            SceneDistanceRow(state, target)
+            Divider()
             TextureCompressionRow(state, target)
             Divider()
             ChoiceRow("hash 模式", hashMode, listOf("off" to "关闭", "match" to "匹配", "collect" to "采集", "full" to "完整诊断"),
@@ -190,6 +193,50 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             Divider()
             ActionRow("在游戏中打开 GIMI 指南", "运行游戏并启用 MOD 后使用", click = state::openGimiGuide)
         }
+    }
+}
+
+@Composable
+private fun SceneDistanceRow(state: AppState, target: String?) {
+    val title = "场景渲染距离"
+    val saved = remember(state.game, state.revision) { state.sceneDistance() }
+    var open by rememberSaveable(state.game) { mutableStateOf(false) }
+    fun label(percent: Int) = if (percent == Control.DISTANCE_DEFAULT) "1.0×（原版）" else "${percent / 100.0}×"
+    // Keep the raw drag position. Feeding the rounded multiplier back interrupts COUI slider motion.
+    var position by rememberSaveable(state.game) { mutableStateOf(Control.distancePosition(saved)) }
+    val draft = Control.distanceAt(position)
+    ActionRow(title, label(saved), showNext = true, modifier = focusRow(title, target)) {
+        position = Control.distancePosition(saved)
+        open = true
+    }
+    if (!hasBeenShown(open)) return
+    Dialog(
+        visible = open, title = title, placement = CouiDialogPlacement.Bottom, material = dialogMaterial(),
+        onDismissRequest = { open = false },
+        dismissAction = CouiDialogAction("取消", { open = false }),
+        confirmAction = primaryDialogAction("确定") {
+            if (draft != saved) state.setSceneDistance(draft)
+            open = false
+        },
+    ) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = CouiDialogDefaults.contentPadding)
+            .padding(bottom = CouiDialogDefaults.messageBottom)) {
+            Text(text = label(draft), kind = CouiTextKind.ItemTitle)
+            Slider(modifier = Modifier.fillMaxWidth().semantics {
+                contentDescription = title
+                stateDescription = label(draft)
+            }, value = position, valueRange = 0f..1f, showTickMarks = false,
+                onValueChange = { position = it })
+            Row(Modifier.fillMaxWidth()) {
+                Text(text = "1×", kind = CouiTextKind.ItemSummary, modifier = Modifier.weight(1f))
+                Text(text = "20×", kind = CouiTextKind.ItemSummary)
+            }
+        }
+        ResetAction(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = CouiDialogDefaults.buttonEdgePadding),
+            text = "恢复原版", surface = CouiTheme.colorScheme.onSurface.copy(alpha = .08f),
+            ink = CouiDialogDefaults.themeColors().action, enabled = open && draft != Control.DISTANCE_DEFAULT,
+        ) { position = Control.distancePosition(Control.DISTANCE_DEFAULT) }
     }
 }
 
@@ -351,7 +398,11 @@ internal fun DebugScreen(state: AppState, target: String?) {
         val revision = state.revision
         val skip3dm = remember(state.game, revision) { state.experiment("skip3dmConversion") }
         val keySteps = remember(state.game, revision) { state.experiment("keySteps") }
+        val perf = remember(state.game, revision) { state.experiment("vulkanPerf") }
         Group {
+            ToggleRow("Vulkan 性能诊断", perf, "每 5 秒将帧耗时、蒙皮、绘制和贴图上传统计写入信息级日志",
+                modifier = focusRow("Vulkan 性能诊断", target)) { state.setExperiment("vulkanPerf", it) }
+            Divider()
             ToggleRow("不使用 3DMigoto 转换", skip3dm, "开启后使用内置转换器。应用到已有 MOD 需重新转换",
                 modifier = focusRow("不使用 3DMigoto 转换", target)) { state.setExperiment("skip3dmConversion", it) }
             Divider()

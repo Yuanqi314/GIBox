@@ -19,7 +19,270 @@ extern "C" int DobbyCodePatch(void* address,uint8_t* buffer,uint32_t size){
 static uintptr_t target(uint32_t w,uintptr_t at){int64_t imm=int64_t(w&0x03FFFFFFu);if(imm&0x02000000)imm-=0x04000000;return uintptr_t(int64_t(at)+imm*4);}
 #ifdef GIBOX_VK_TINT
 template<class H>static H fake(uintptr_t id){return reinterpret_cast<H>(id);}
+static void blendOrderTrial(){
+ migoto::Section section;
+ for(const auto& line:std::vector<std::pair<std::string,std::string>>{
+    {"blend","ADD BLEND_FACTOR INV_BLEND_FACTOR"},{"blend_factor[0]","0.42"},
+    {"blend_factor[1]","0.42"},{"blend_factor[2]","0.42"},{"blend_factor[3]","1"}}){
+  section.lines.push_back({line.first,line.second,"","","",0,true});
+ }
+ customShader::Shader shader;
+ shader.state=customShader::parseState(section);
+ assert(constantSourceOver(shader));
+ shader.state.depthTouched=true;assert(!constantSourceOver(shader));
+ shader.state.depthTouched=false;shader.state.blendFactors[0]=1.f;assert(!constantSourceOver(shader));
+ const auto device=fake<VkDevice>(75201);
+ const auto cmd=fake<VkCommandBuffer>(75202);
+ auto& state=tintState();auto& dev=state.devices[device];
+ auto& bind=state.commands.try_emplace(cmd,device,TintCmd{}).first->second.second;
+ auto& tracker=T();
+ const uint64_t sets[2]{75203,75204};
+ tracker.descriptorLayout(75205,{},{{0,1}});
+ tracker.descriptorLayout(75206,{{0,0},{3,0}},{{0,1},{3,1}});
+ tracker.descriptorAllocated(sets[0],75207,75205);tracker.descriptorAllocated(sets[1],75207,75206);
+ auto uniforms=[&](uint32_t first){
+  const uint32_t values[2]{first,first+256};
+  tracker.bindDescriptors(gpuHandle(cmd),false,75208,0,sets,2,values,2);
+ };
+ const auto old=gpuCmdDrawIndexedIndirect.exchange(+[](VkCommandBuffer,VkBuffer,VkDeviceSize,uint32_t,uint32_t){});
+ TintDraw plan;plan.layout=fake<VkPipelineLayout>(75208);
+ plan.original=fake<VkDescriptorSet>(sets[0]);plan.originalPipeline=fake<VkPipeline>(75209);
+ plan.newVertex[0]=fake<VkBuffer>(75210);plan.newIndex=fake<VkBuffer>(75211);
+ plan.bindings=1;plan.skinUse={71,11};bind.vertex[0]=fake<VkBuffer>(75212);
+ auto& recipe=dev.shaders.originals[plan.originalPipeline];
+ recipe=std::make_shared<customShader::Graphics>();
+ auto layout=std::make_shared<customShader::PipelineLayout>();layout->sets.resize(2);
+ recipe->layout=layout;recipe->blends.resize(1);recipe->depthPresent=true;
+ recipe->depth.depthTestEnable=recipe->depth.depthWriteEnable=VK_TRUE;recipe->readOnlySceneShaders=true;
+ auto& pass=plan.draws.emplace_back();pass.range.count=12;pass.range.start=7;
+ const auto blend=fake<VkPipeline>(75213);
+ std::array<SkinGateSlot,16> args{};
+ auto page=std::make_shared<SkinGatePage>();page->gpu.buffer=fake<VkBuffer>(75214);page->mapped=args.data();
+ auto& recording=bind.skinGates;
+ auto reset=[&]{
+  args={};recording=std::make_unique<SkinGateRecording>();recording->catalog=dev.skinVersion;recording->page=page;
+ };
+ auto emit=[&](bool outer,bool gated){
+  pass.material=fake<VkDescriptorSet>(outer?75215:75216);
+  plan.constantBlend=outer;pass.shader.pipeline=outer?blend:VkPipeline{};
+  uniforms(outer?512:2048);
+  if(gated){
+   auto& gate=recording->gates.emplace_back();
+   gate.first=recording->entries;gate.instances={1,1};gate.revision=71;
+   args[gate.first]={3,1,0,0,0};args[gate.first+1]={12,0,7,0,0};
+   plan.gateBuffer=page->gpu.buffer;plan.gateOffset=gate.first*sizeof(SkinGateSlot);recording->entries+=2;
+  }
+  return planBlendOrder(cmd,plan,{15,outer?3u:1u},std::exchange(adjacentBlend,0));
+ };
+ reset();
+ assert(emit(true,false).indirect&&args[0][1]==1);
+ auto replay=emit(false,false);
+ assert(replay.replay==blend&&replay.before.offsets[0]==512&&replay.after.offsets[0]==2048);
+ assert(replay.before.offsets[1]==768&&replay.after.offsets[1]==2304);
+ assert(args[0][1]==0&&args[1]==(SkinGateSlot{12,1,7,0,0}));
+ reset();emit(true,false);plan.newOffsets[0]=4;
+ assert(!emit(false,false).replay&&args[0][1]==1);plan.newOffsets[0]=0;
+ reset();emit(true,false);tracker.descriptorAllocated(sets[1],75207,75206);
+ assert(!emit(false,false).replay&&args[0][1]==1);
+ reset();emit(true,false);pass.writesStorage=true;
+ assert(!emit(false,false).replay&&args[0][1]==1);pass.writesStorage=false;
+ reset();emit(true,true);assert(emit(false,true).replay==blend&&recording->pairs.size()==1);
+ for(unsigned mask=0;mask<4;++mask){
+  applySkinGate(*page,recording->gates[0],mask&1);applySkinGate(*page,recording->gates[1],mask&2);
+  resolveBlendPairs(*recording);
+  assert(args[0][1]==!(mask&1)&&args[2][1]==!(mask&2)&&args[3][1]==bool(mask&2));
+  assert(args[1][1]==(mask==1)&&args[4][1]==(mask==3));
+ }
+ recording->gates[1].revision++;resolveBlendPairs(*recording);
+ assert(args[1][1]&&!args[4][1]);
+ restoreSkinGate(cmd);assert(args[0][1]&&args[2][1]&&!args[1][1]&&!args[3][1]&&!args[4][1]);
+ tracker.descriptorPoolReset(75207);tracker.descriptorLayoutDestroyed(75205);tracker.descriptorLayoutDestroyed(75206);
+ state.commands.erase(cmd);state.devices.erase(device);gpuCmdDrawIndexedIndirect=old;
+ std::cout<<"Vulkan translucent siblings: PASS (dynamic offsets, geometry, descriptor generation, storage, pose gates and fallback)\n";
+}
 #ifdef GIBOX_VK_SPIRV_VALIDATION
+static void proceduralPanelTrial(){
+ spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+ auto vs=std::make_shared<customShader::Stage>();
+ const std::string code=R"spv(
+OpCapability Shader
+OpCapability Sampled1D
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %index %pos
+OpDecorate %index BuiltIn VertexIndex
+OpDecorate %pos BuiltIn Position
+OpDecorate %ini DescriptorSet 0
+OpDecorate %ini Binding 120
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%i = OpTypeInt 32 1
+%f = OpTypeFloat 32
+%v2 = OpTypeVector %f 2
+%v4 = OpTypeVector %f 4
+%img = OpTypeImage %f 1D 0 0 0 1 Unknown
+%pi = OpTypePointer UniformConstant %img
+%in = OpTypePointer Input %i
+%out = OpTypePointer Output %v4
+%ini = OpVariable %pi UniformConstant
+%index = OpVariable %in Input
+%pos = OpVariable %out Output
+%zero = OpConstant %i 0
+%one = OpConstant %i 1
+%row = OpConstant %i 37
+%z = OpConstant %f 0
+%w = OpConstant %f 1
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%id = OpLoad %i %index
+%u = OpBitwiseAnd %i %id %one
+%v = OpShiftRightLogical %i %id %one
+%x = OpConvertSToF %f %u
+%y = OpConvertSToF %f %v
+%uv = OpCompositeConstruct %v2 %x %y
+%tex = OpLoad %img %ini
+%rect = OpImageFetch %v4 %tex %row Lod %zero
+%size = OpVectorShuffle %v2 %rect %rect 0 1
+%offset = OpVectorShuffle %v2 %rect %rect 2 3
+%scaled = OpFMul %v2 %size %uv
+%screen = OpFAdd %v2 %scaled %offset
+%clip = OpCompositeConstruct %v4 %screen %z %w
+OpStore %pos %clip
+OpReturn
+OpFunctionEnd
+)spv";
+ assert(tools.Assemble(code,&vs->code)&&tools.Validate(vs->code));
+ vs->bindings=customShader::reflect(vs->code,"main",VK_SHADER_STAGE_VERTEX_BIT);
+ assert(!customShader::quadParameterRow(*vs));
+ vs->positiveViewport=true;vs->quadRow=customShader::quadParameterRow(*vs);
+ assert(vs->quadRow==37);
+ auto shader=std::make_shared<customShader::Shader>();shader->vertex=vs;
+ const auto id=unsigned(sharedImages.size());
+ SkinImage tex;tex.ref.w=600;tex.ref.h=900;sharedImages.push_back(tex);
+ PresentAssets assets{nullptr,[&](const auto&){return shader;},[&](const auto&){return std::optional<unsigned>(id);}};
+ migoto::IssuedDraw draw;draw.kind="draw";draw.args={4,0};draw.shaderStack={"layer"};
+ draw.shaderParams={{{37,'x'},.30f},{{37,'y'},.80f},{{37,'z'},.02f},{{37,'w'},.10f}};
+ migoto::DrawResult original;original.draws.push_back(draw);
+ draw.bindings["ps-t7"]=migoto::Ref::mod("labels");original.draws.push_back(draw);
+ draw.shaderParams[{37,'y'}]=.02f;draw.shaderParams[{37,'w'}]=.72f;
+ draw.bindings["ps-t7"]=migoto::Ref{migoto::Ref::Null,0,{}};original.draws.push_back(draw);
+ for(auto width:{1920u,2376u,2560u}){
+  auto plan=original;std::vector<ms::UiRect> areas;
+  const auto fit=fitPresentQuads(plan,assets,{width,1080},areas);
+  assert(fit&&areas.size()==3);
+  const auto& rect=areas.front();
+  assert(std::abs((rect.right-rect.left)*width/((rect.bottom-rect.top)*1080)-2.f/3)<.002f);
+  ms::UiInput touch;touch.window(width,1080);ms::UiInput::Layout layout;
+  touch.position(layout);touch.captureIfCurrent(layout,areas);
+  assert(!touch.motion(0,0,width*.75f,600,false,false,true));
+  assert(touch.motion(0,0,(rect.left+.8f*(rect.right-rect.left))*width,1080*.73f,false,false,true));
+  migoto::Engine engine;
+  engine.load({{"",R"ini(
+[Constants]
+global $pressed = 0
+global $position = 0
+[KeyDrag]
+key = VK_LBUTTON
+type = hold
+$pressed = 1
+[Present]
+if $pressed && cursor_y > 0.7
+ $position = (cursor_x - 0.02) / 0.30
+endif
+)ini"}},true);
+  engine.start();assert(engine.usesPointerButtons());
+  uint64_t seen=0;
+  auto frame=[&](double time){
+   auto input=touch.frame(seen);
+   input.pointer.apply(engine,width,1080);fit->inverse(engine);
+   input.dispatch(engine);engine.frame(time);
+  };
+  touch.key(1,true);frame(1);frame(2);
+  assert(std::abs(engine.globals.at("$position").value-.8f)<1e-5f);
+  assert(engine.host.at("res_width")==width);
+  touch.key(1,false);frame(3);
+  assert(!engine.globals.at("$pressed").value);
+  assert(std::abs(engine.host.at("cursor_x")-.26f)<1e-5f);
+  assert(std::abs(engine.host.at("cursor_y")-.73f)<1e-5f);
+ }
+ std::vector<ms::UiRect> areas;
+ original.draws.erase(original.draws.begin());
+ assert(!fitPresentQuads(original,assets,{1920,1080},areas)&&areas.empty());
+ sharedImages.pop_back();
+ std::cout<<"Vulkan procedural panel: PASS (reflected row, aspect, inverse slider input, outside passthrough)\n";
+}
+static void imageArgumentTrial(){
+ spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+ const std::string source=R"spv(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %out
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %out Location 0
+OpDecorate %a DescriptorSet 0
+OpDecorate %a Binding 3
+OpDecorate %b DescriptorSet 0
+OpDecorate %b Binding 9
+%void = OpTypeVoid
+%float = OpTypeFloat 32
+%int = OpTypeInt 32 1
+%coord = OpTypeVector %int 2
+%vec = OpTypeVector %float 4
+%img = OpTypeImage %float 2D 0 0 0 1 Unknown
+%fn = OpTypeFunction %void
+%helper = OpTypeFunction %vec %img
+%ptr = OpTypePointer UniformConstant %img
+%output = OpTypePointer Output %vec
+%local = OpTypePointer Function %vec
+%zero = OpConstant %int 0
+%uv = OpConstantComposite %coord %zero %zero
+%a = OpVariable %ptr UniformConstant
+%b = OpVariable %ptr UniformConstant
+%out = OpVariable %output Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%x = OpLoad %img %a
+%y = OpLoad %img %b
+%first = OpFunctionCall %vec %wrap %x
+%second = OpFunctionCall %vec %wrap %y
+%sum = OpFAdd %vec %first %second
+OpStore %out %sum
+OpReturn
+OpFunctionEnd
+%wrap = OpFunction %vec None %helper
+%arg = OpFunctionParameter %img
+%wrapper = OpLabel
+%alias = OpCopyObject %img %arg
+%result = OpFunctionCall %vec %fetch %alias
+OpReturnValue %result
+OpFunctionEnd
+%fetch = OpFunction %vec None %helper
+%texture = OpFunctionParameter %img
+%read = OpLabel
+%temp = OpVariable %local Function
+%copy = OpCopyObject %img %texture
+%pixel = OpImageFetch %vec %copy %uv Lod %zero
+OpStore %temp %pixel
+OpReturnValue %pixel
+OpFunctionEnd
+)spv";
+ std::vector<uint32_t> code;
+ assert(tools.Assemble(source,&code)&&tools.Validate(code));
+ const auto raw=code;
+ constexpr auto stage=VK_SHADER_STAGE_FRAGMENT_BIT;
+ customShader::normalizeShaderArguments(code,stage);
+ assert(code!=raw&&tools.Validate(code));
+ const auto iface=customShader::reflect(code,"main",stage);
+ assert(iface.resources.size()==2&&iface.resources.count({0,3})&&iface.resources.count({0,9}));
+ const auto normalized=code;
+ customShader::normalizeShaderArguments(code,stage);assert(normalized==code);
+ auto unknown=source;
+ unknown.replace(unknown.find("OpLoad %img %a"),std::strlen("OpLoad %img %a"),"OpUndef %img");
+ assert(tools.Assemble(unknown,&code));
+ bool rejected=false;
+ try{customShader::normalizeShaderArguments(code,stage);}catch(const std::runtime_error&){rejected=true;}
+ assert(rejected);
+ std::cout<<"Vulkan image parameters: PASS (multiple sources, forwarded arguments, reflection, unknown origin)\n";
+}
 static void publicShaderProofTrial(){
  using namespace ms::vkshader::evidence;
  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
@@ -139,6 +402,62 @@ OpFunctionEnd
  const auto patched=module.rewrite({},{},{},{},{{{stores.front(),2},(*replacement)[2]}});
  const Module rebuilt(patched,"main",SpvExecutionModelVertex);
  assert(rebuilt.instructions[rebuilt.builtinStores(SpvBuiltInPosition).front()][2]!=from&&tools.Validate(patched));
+}
+static void pointProbeVertexTrial(){
+ spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+ const std::string vertex=R"spv(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %out
+OpDecorate %block Block
+OpMemberDecorate %block 0 BuiltIn Position
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%block = OpTypeStruct %vec
+%ptr = OpTypePointer Output %block
+%vector = OpTypePointer Output %vec
+%scalar = OpTypePointer Output %float
+%uint = OpTypeInt 32 0
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%y = OpConstant %float 0.375
+%w = OpConstant %float 1
+%clip = OpConstantComposite %vec %w %y %w %w
+%out = OpVariable %ptr Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%position = OpAccessChain %vector %out %zero
+OpStore %position %clip
+%src = OpAccessChain %scalar %out %zero %one
+%read = OpLoad %float %src
+%negated = OpFNegate %float %read
+%dst = OpAccessChain %scalar %out %zero %one
+OpStore %dst %negated
+OpReturn
+OpFunctionEnd
+)spv";
+ auto assemble=[&](const std::string& text){
+  std::vector<uint32_t> code;
+  assert(tools.Assemble(text,&code)&&tools.Validate(code));
+  return code;
+ };
+ const auto native=assemble(vertex);
+ auto expected=vertex;
+ expected.replace(expected.rfind("%negated"),8,"%read");
+ const auto probe=customShader::pointProbeVertex(native,"main");
+ assert(probe==assemble(expected)&&native==assemble(vertex));
+ assert(customShader::pointProbeVertex(probe,"main").empty());
+ auto other=vertex;
+ other.replace(other.find("BuiltIn Position"),16,"Location 0");
+ assert(customShader::pointProbeVertex(assemble(other),"main").empty());
+ auto x=vertex;
+ x.replace(x.rfind("%one"),4,"%zero");
+ assert(customShader::pointProbeVertex(assemble(x),"main").empty());
+ x.replace(x.rfind("%one"),4,"%zero");
+ assert(customShader::pointProbeVertex(assemble(x),"main").empty());
+ std::cout<<"Vulkan point probe VS: PASS (clip Y restored, unrelated outputs and axes preserved)\n";
 }
 static void materialCutoutTrial(){
  using namespace customShader::regex;
@@ -553,7 +872,7 @@ static void texFxCompositionRecordingTrial(){
   cached.variant.set=2;cached.variant.layout=fake<VkPipelineLayout>(994);
   if(cached.variant.extra.empty()){cached.variant.extra.push_back({compositionBinding,VK_SHADER_STAGE_FRAGMENT_BIT,{}});}
   ShaderPipelines::Cached::Values resources{};
-  resources[0]={{},{},child.buffer,CompositionUniform::size,VK_IMAGE_LAYOUT_UNDEFINED,{}};
+  resources[0]={{},{},child.buffer,CompositionUniform::size,VK_IMAGE_LAYOUT_UNDEFINED,{},0,0};
   const auto descriptor=fake<VkDescriptorSet>(995);
   device.clones[descriptor].serial=1;
   cached.descriptors[resources]={descriptor,0,1};
@@ -686,6 +1005,7 @@ static void shaderCaptureTrial(){
  const auto pipeline=fake<VkPipeline>(990);
  shaders.originals.emplace(pipeline,recipe);
  const ms::vkcap::SkinHit draw{unsigned(tracker.skinMods.size()-1),2,12,24,0x12345678u};
+ shaders.enabledFeatures.geometryShader=true;
  captureShaderDraw(shaders,pipeline,draw);
  captureShaderDraw(shaders,pipeline,draw);
  captureShaderDraw(shaders,fake<VkPipeline>(991),draw);
@@ -693,11 +1013,221 @@ static void shaderCaptureTrial(){
  fragment.reset();recipe.reset();
  auto samples=tracker.takeShaderDraws();
  assert(samples.size()==2&&tracker.takeShaderDraws().empty());
+ assert(samples[0].probe&&samples[0].probe->geometryEnabled&&samples[0].probe->depth==ms::vkcap::ShaderDrawSample::ProbeContext::Unknown);
  assert(samples[0].mod=="regex-capture-test"&&samples[0].draw.slot==2&&samples[0].draw.iniHash==0x12345678u);
  assert(samples[0].entry=="main"&&samples[0].colorFormats==std::vector<int32_t>{VK_FORMAT_R8G8B8A8_UNORM});
  assert(samples[0].fragment&&samples[0].fragment->front()==0x07230203u&&!samples[1].fragment);
  tracker.skinMods.pop_back();
  std::cout<<"Vulkan shader capture: PASS (matched draw, retained SPIR-V, bounded duplicate reports)\n";
+}
+static void diffuseAliasTrial(){
+ using namespace ms;
+ migoto::Engine engine;
+ engine.load({{"",R"ini(
+[Constants]
+global $value = 0
+[ResourceOne]
+filename = a.dds
+[ResourceTwo]
+filename = b.dds
+[TextureOverrideFaceHeadDiffuse]
+hash = 87654321
+match_priority = 5
+if $value > 0
+ if $value < 2
+  this = ResourceOne
+ else
+  this = ResourceTwo
+ endif
+endif
+)ini"}},true);
+ engine.start();
+ TextureProgram::Original original;
+ original.images={{"resourceone","first"},{"resourcetwo","second"}};
+ original.hashes.insert(0x87654321);
+ texdiag::Doc doc;
+ auto& rule=doc.rules.emplace_back();
+ rule.section="TextureOverrideFaceHeadDiffuse";rule.hint="faceheaddiffuse";rule.kind="hash-unknown";rule.hash="87654321";
+ rule.textures.push_back({"this","resourceone","","",""});
+ rule.textures.push_back({"this","resourcetwo","","",""});
+ pcdb::DeviceMap table;
+ auto mesh=[&](std::string ib,std::string part,std::string owner){
+  auto& row=table.byIb[ib];row.ib=ib;row.avatar=owner;row.build="version";row.mesh=row.renderer=part;
+  row.vertices=22;row.subs={{0,30}};
+ };
+ mesh("01020304","body","a");mesh("11112222","face","a");
+ mesh("11221122","face","b");mesh("11223344","face_eye","a");
+ auto index=[&](std::set<std::string> packed){
+  original.diffuseAliases.clear();
+  vkhook::indexFaceDiffuse(original,doc,engine,packed,table);
+  return original.diffuseAliases.size();
+ };
+ assert(index({})==0&&index({"01020304","11221122"})==0);
+ table.byIb.at("11112222").build="other";assert(index({"01020304"})==0);
+ table.byIb.at("11112222").build="version";
+ rule.gpu="explicit";assert(index({"01020304"})==0);rule.gpu.clear();
+ assert(index({"01020304"})==1);
+ assert(original.diffusePeers.count(0x11223344)&&!original.diffusePeers.count(0x11221122));
+ TintDevice::TextureLogic state;
+ vkcap::ObservationIdentity image{{{vkcap::ResourceKind::Texture},7},2,3,0,4,5};
+ state.rememberDiffuse(image);
+ image.view++;image.viewGeneration++; // a new view of the same image
+ assert(state.sharedDiffuse(image));
+ image.layer++;assert(!state.sharedDiffuse(image));image.layer--;
+ image.mip++;assert(!state.sharedDiffuse(image));image.mip--;
+ image.generation++;assert(!state.sharedDiffuse(image));image.generation--;
+ image.resource.hash++;assert(!state.sharedDiffuse(image));
+ vkcap::MaterialTextureSlots slots{};
+ vkcap::RenderDraw draw;draw.indexed=true;draw.instances=1;draw.count=30;
+ draw.indices.push_back({0x11112222,0,30});
+ assert(!diffuseForDraw(original,draw,&slots));
+ slots[0]=vkcap::ResourceSlot{vkcap::ResourceKind::Texture,1,2};
+ auto* alias=diffuseForDraw(original,draw,&slots);
+ assert(alias&&alias->hash==0x87654321);
+ migoto::DrawInfo observed;observed.live=true;observed.checks={"ps-t46"};
+ auto& source=observed.bindings["ps-t46"];source=migoto::Ref::game(0);source.hashKnown=false;
+ observed.vulkanSlotMatches["ps-t46"].emplace_back(alias->hash,alias->section);
+ for(int i=0;i<3;++i){
+  engine.globals.at("$value").value=float(i);
+  const auto result=engine.draw(observed);
+  assert(!result.unsupported);
+  const auto& ref=result.bindings.at("ps-t46");
+  assert(i?ref.resource==(i==1?"resourceone":"resourcetwo"):ref==source);
+ }
+ // Long else-if chains share pre/post sublists. A forbidden operation
+ // in a late arm still rejects the entire inferred material rule.
+ {
+  std::string chain="[Constants]\nglobal $value = 0\n[ResourceOne]\nfilename = a.dds\n"
+     "[ResourceTwo]\nfilename = b.dds\n[TextureOverrideFaceHeadDiffuse]\nhash = 87654321\n";
+  for(int n=0;n<16;n++){
+   chain+=(n?"elif ":"if ")+std::string("$value == ")+std::to_string(n)+"\nthis = "+(n%2?"ResourceOne":"ResourceTwo")+"\n";
+  }
+  auto checkChain=[&](const std::string& end,bool expected){
+   migoto::Engine test;
+   test.load({{"",chain+end+"endif\n"}},true);test.start();
+   TextureProgram::Original check=original;
+   check.diffuseAliases.clear();
+   vkhook::indexFaceDiffuse(check,doc,test,{"01020304"},table);
+   assert(check.diffuseAliases.empty()!=expected);
+   if(expected)for(int n=0;n<16;n++){
+    test.globals.at("$value").value=float(n);
+    auto result=test.draw(observed);
+    assert(!result.unsupported&&result.bindings.at("ps-t46").resource==(n%2?"resourceone":"resourcetwo"));
+   }
+  };
+  checkChain("",true);
+  checkChain("else\nhandling = skip\n",false);
+ }
+ draw.indices.front().observable=false;assert(!diffuseForDraw(original,draw,&slots));
+ draw.indices.front().observable=true;draw.count=29;assert(!diffuseForDraw(original,draw,&slots));
+ draw.count=30;draw.indices.front().hash=0x11221122;assert(!diffuseForDraw(original,draw,&slots));
+ draw.indices.front().hash=0x11223344;assert(!diffuseForDraw(original,draw,&slots));
+ {
+  auto segmented=original;
+  segmented.diffuseAliases.clear();
+  mesh("10203040","body","a");table.byIb.at("10203040").subs={{0,12},{12,18}};
+  const auto diag=ms::JsonParser(R"({"diffuseRanges":[{"hash":"87654321","ib":"10203040","first":12}]})").parse();
+  vkhook::indexDiffuseRanges(segmented,doc,engine,diag,table);
+  auto part=draw;part.count=18;part.indices.front()={0x10203040,12,30};
+  const auto* view=diffuseForDraw(segmented,part,&slots);
+  assert(view&&view->hash==0x87654321&&view->count==18);
+  assert(!diffuseForDraw(segmented,part,nullptr));
+  part.indices.front().first=0;assert(!diffuseForDraw(segmented,part,&slots));
+  part.indices.front().first=12;part.indices.front().total=40;assert(!diffuseForDraw(segmented,part,&slots));
+  part.indices.front().total=30;part.count=15;assert(!diffuseForDraw(segmented,part,&slots));
+  table.byIb.erase("10203040");
+ }
+ mesh("12121212","face","a");table.byIb.at("12121212").vertices++;
+ assert(index({"01020304"})==0);
+ // Expression meshes can vary in size. Require corroborating owner and
+ // material information before adapting a literal PC diffuse slot.
+ for(auto& imageRule:rule.textures)imageRule.slot="ps-t0";
+ rule.pcTextures.push_back({"Owner","Face","","Diffuse","diffuse",0,{},{}});
+ const std::string conditional=R"ini(
+[Constants]
+global $value = 0
+[ResourceOne]
+filename = a.dds
+[ResourceTwo]
+filename = b.dds
+[TextureOverrideFaceHeadDiffuse]
+hash = 87654321
+run = CommandListSelect
+[CommandListSelect]
+if $value == 2
+ ps-t0 = ref ResourceOne
+else if $value == 3
+ ps-t0 = ResourceTwo
+endif
+)ini";
+ migoto::Engine live;
+ live.load({{"",conditional}},true);live.start();
+ auto rebuild=[&](migoto::Engine& ini){
+  original.diffuseAliases.clear();
+  vkhook::indexFaceDiffuse(original,doc,ini,{"01020304"},table);
+  return original.diffuseAliases.size();
+ };
+ table.byIb.at("01020304").character="Foreign";
+ assert(!rebuild(live));
+ table.byIb.at("01020304").character="Owner";
+ assert(rebuild(live)==2);
+ const auto& verified=original.diffuseAliases.at(0x11112222);
+ assert(verified.directSlot);
+ observed.diffuseOverride=verified.section;
+ observed.bindings["ps-t0"]=migoto::Ref::game(123);
+ for(int i:{0,1,2,3,0}){
+  live.globals.at("$value").value=float(i);
+  const auto result=live.draw(observed);
+  assert(!result.unsupported&&result.bindings.at("ps-t0")==observed.bindings.at("ps-t0"));
+  const auto& ref=result.bindings.at("ps-t46");
+  assert(i<2?ref==source:ref.resource==(i==2?"resourceone":"resourcetwo"));
+ }
+ observed.diffuseOverride.clear();
+ live.globals.at("$value").value=2;
+ auto literal=live.draw(observed);
+ assert(literal.bindings.at("ps-t46")==source&&literal.bindings.at("ps-t0").resource=="resourceone");
+ migoto::Engine unsafe;
+ unsafe.load({{"",conditional+"\n$value = 0\n"}},true);unsafe.start();
+ assert(!rebuild(unsafe));
+}
+static void companionHideTrial(){
+ using namespace ms;
+ TextureProgram::Original original;
+ original.hashes={0xaabbccdd};
+ texdiag::Doc doc;
+ auto& rule=doc.rules.emplace_back();
+ rule.section="TextureOverrideHideTrimOuter";rule.part="HideTrimOuter";rule.kind="control";rule.hash="aabbccdd";
+ pcdb::DeviceMap table;
+ auto mesh=[&](std::string ib,std::string name,unsigned vertices){
+  auto& row=table.byIb[ib];row.ib=ib;row.mesh=row.renderer=name;row.avatar="avatar_test";
+  row.build="test";row.vertices=vertices;row.bones=2;row.subs={{0,18}};
+ };
+ mesh("12345678","base",30);mesh("aabbccdd","outer",10);mesh("ccbbaadd","trim",12);
+ SkeletonRenderer source{"Outer",{"Outer","Outer",10,1,2},{"root","bone"},{-1,0},Bytes(128)};
+ auto other=source;other.name="Trim";other.target={"Trim","Trim",12,1,2};
+ auto check=[&](const std::string& ini){
+  migoto::Engine engine;
+  engine.load({{"","[TextureOverrideHideTrimOuter]\nhash = aabbccdd\n"+ini}},true);
+  engine.start();original.hideAliases.clear();
+  vkhook::indexCompanionHides(original,doc,engine,{"12345678"},table,{source,other},"Root/Avatar_Test(Clone)/Rig","test");
+  return original.hideAliases.size();
+ };
+ const std::string skip="handling = skip\n";
+ assert(!check("if 1\n"+skip+"endif\n"));
+ assert(!check("match_first_index = 0\n"+skip));
+ assert(!check(skip+"draw = 3, 0\n"));
+ other.bindposes[0]++;assert(!check(skip));other.bindposes[0]--;
+ std::swap(other.bones[0],other.bones[1]);assert(!check(skip));other.bones=source.bones;
+ other.parents[1]=-1;assert(!check(skip));other.parents=source.parents;
+ table.byIb["ccbbaadd"].avatar="other";assert(!check(skip));table.byIb["ccbbaadd"].avatar="avatar_test";
+ rule.part="HideTrimmer";assert(!check(skip));rule.part="HideTrimOuter";
+ assert(check(skip)==1);
+ vkcap::RenderDraw draw{true,18,1,0,0,0};
+ draw.indices.push_back({0xccbbaadd,0,18});
+ assert(companionHide(original,draw)==&draw.indices[0]);
+ draw.count=9;assert(!companionHide(original,draw));draw.count=18;
+ draw.indices[0].observable=false;assert(!companionHide(original,draw));draw.indices[0].observable=true;
+ draw.indices.push_back({0xaabbccdd,0,18});assert(!companionHide(original,draw));
 }
 static void livePixelBindingTrial(){
  ms::LogicSpec spec;
@@ -914,6 +1444,19 @@ static void packedResourceRowsTrial(){
  assert(original==distinct(2,2,{0,0,1,0,2,0}));
  assert(original!=distinct(6,0,{0,0,1,0,2,0})&&original!=distinct(2,2,{2,0,1,0,0,0}));
  assert(original->range(0,3)==IniGeometry::Range(0,2)&&!original->range(1,3));
+ {
+  TintDevice device;
+  ShaderResourceAssets geometry;
+  auto large=std::make_shared<IniGeometry>();
+  large->bytes.resize(8u<<20);
+  geometry.buffers={{"a",large},{"b",original},{"c",original}};
+  std::vector<IniGeometryAsset> pending;
+  queueIniBuffers(geometry,device,pending);
+  assert(pending.size()==1&&pending.back()==original);
+  pending.push_back(large);pending.push_back(original);
+  orderIniWarmSet(pending);
+  assert(pending.size()==2&&pending.front()==large&&pending.back()==original);
+ }
  const std::string a="kind=drawindexed;count=12;start=9;base=-1;ib=first;position=shared;|";
  const std::string b="kind=drawindexed;count=12;start=0;base=0;ib=second;position=shared;|";
  const std::string slice="kind=drawindexed;count=3;start=12;base=-1;ib=first;position=shared;|";
@@ -952,6 +1495,32 @@ static void packedResourceRowsTrial(){
   selected.clear();
   return selectPackedRows(passRoute,request,variants,selected,mask);
  };
+ // Two poses and two attribute files need only three packed rows.
+ for(const unsigned width:{2u,4u}){
+  ms::VulkanSkinPayload mesh;mesh.indexBytes=width;mesh.vertices=36;
+  mesh.indices.resize(36*width);
+  for(uint32_t i=0;i<36;++i)std::memcpy(mesh.indices.data()+i*width,&i,width);
+  const auto second=[&](std::string uv){
+   auto key=signature(uv);key.replace(key.find("file:p"),6,"file:q");return key;
+  };
+  std::vector<SharedSkinDraw> streams{
+   {{0,12},{},{},false,{signature("file:u")},{0,12}},
+   {{12,12},{},{},false,{second("file:u")},{12,24}},
+   {{24,12},{},{},false,{signature("file:v")},{24,36}}};
+  SkinLogicPass split;split.pass=&pass;split.inputPass=&input;split.resourceRowsOnly=true;
+  mesh.indices[25*width]=24;
+  assert(!indexIndependentAttributes(split,streams,mesh)&&split.streams.empty());
+  mesh.indices[25*width]=25;
+  assert(indexIndependentAttributes(split,streams,mesh));
+  indexLogicRows(split,logic,streams);
+  auto uvOnly=findPackedRow(split,signature("file:v"),streams);
+  assert(uvOnly&&uvOnly->range.start==0&&uvOnly->attributeShift==24);
+  auto both=findPackedRow(split,second("file:v"),streams);
+  assert(both&&both->range.start==12&&both->vertices.end==24&&both->attributeShift==12);
+  assert(!findPackedRow(split,second("file:unknown"),streams));
+  auto other=second("file:v");other.replace(other.find("file:a"),6,"file:k");
+  assert(!findPackedRow(split,other,streams));
+ }
  assert(matches(depth,1,signature("-"))&&samePackedRange(selected.at(0),variants[0]));
  assert(matches(depth,5,signature("-"))&&!matches(depth,3,signature("-"))&&!matches(depth,7,signature("-")));
  assert(!matches(depth,1,signature("file:unknown")));
@@ -1090,6 +1659,21 @@ static void shaderViewportTrial(){
   customShader::checkBindings(menu,standalone,VK_SHADER_STAGE_FRAGMENT_BIT,0,extra);
   assert(false);
  }catch(const std::runtime_error&){}
+ {
+  TintDevice device{};
+  const auto original=fake<VkPipeline>(9871);
+  device.shaders.originals[original]=std::make_shared<customShader::Graphics>();
+  auto shader=std::make_shared<customShader::Shader>();
+  auto geometry=std::make_shared<customShader::Stage>();
+  geometry->positiveViewport=true;
+  shader->geometry=geometry;
+  ShaderPipelines::Cached* cached=nullptr;
+  std::string reason;
+  const bool tracking=trackShaderViewports.exchange(false);
+  queueShaderPipeline(device,original,{shader},reason,cached);
+  assert(trackShaderViewports.load()&&device.shaders.pending.size()==1);
+  trackShaderViewports=tracking;
+ }
  const VkViewport negative{2,27,8,-16,0.25f,0.75f},positive{1,3,20,25,0,1};
  const std::array<VkViewport,2> mixed{negative,positive};
  RecordedViewports command;
@@ -1391,6 +1975,39 @@ static void temporaryAttachmentFormatTrial(){
  gpuCmdCopyImage=copier;
  upCmdPipelineBarrier=barrier;gpuCmdResolveImage=resolve;
 }
+static void presentLayerTrial(){
+ migoto::ResourceDef def;
+ def.values={{"width","640"},{"height","360"},{"type","Texture2D"},{"format","DXGI_FORMAT_R16G16B16A16_FLOAT"},
+             {"mode","mono"},{"msaa","1"},{"msaa_quality","0"},{"mips","1"},{"array","1"},{"bind_flags","render_target shader_resource"}};
+ const auto spec=fixedColorSpec(def);
+ assert(spec&&spec->format==VK_FORMAT_R16G16B16A16_SFLOAT&&spec->size.width==640&&spec->size.height==360);
+ for(const auto& bad:std::map<std::string,std::string>{{"width","640px"},{"height","0"},{"msaa","4"},{"format","D32_FLOAT"},
+     {"array","2"},{"mips","3"},{"filename","source.dds"},{"bind_flags","unordered_access"},{"type","Buffer"}}){
+  auto other=def;other.values[bad.first]=bad.second;assert(!fixedColorSpec(other));
+ }
+ PresentBatch outer,left,right;
+ auto draw=[](PresentBatch& batch,unsigned count){
+  TextureExecution::Graphics pass{};pass.draw.count=count;
+  batch.draws.emplace_back(std::move(pass));
+ };
+ draw(outer,1);draw(outer,6);
+ draw(left,2);draw(left,3);
+ draw(right,4);draw(right,5);
+ outer.attachments.before={{1,1,RecordedBufferClear{}},{1,2,RecordedBufferClear{}},{2,3,RecordedBufferClear{}}};
+ left.attachments.before={{0,0,RecordedTemporaryClear{}},{0,0,RecordedOutputBinding{}},{1,0,RecordedOutputBinding{}}};
+ right.attachments.before=left.attachments.before;
+ auto lease=std::make_shared<int>(9);
+ left.pins.attachmentPins.insert(lease);
+ splicePresent(outer,left,1,2);
+ splicePresent(outer,right,3,3);
+ assert(outer.pins.attachmentPins.count(lease)&&outer.draws.size()==6);
+ for(size_t i=0;i<6;++i)assert(std::get<TextureExecution::Graphics>(outer.draws[i]).draw.count==i+1);
+ const std::vector<size_t> order{1,1,1,2,3,3,3,4,6};
+ assert(outer.attachments.before.size()==order.size());
+ for(size_t i=0;i<order.size();++i)assert(outer.attachments.before[i].beforeDraw==order[i]);
+ assert(std::holds_alternative<RecordedBufferClear>(outer.attachments.before[4].action));
+ std::cout<<"Vulkan Present layer PASS (declared format and extent, child transfer ordering, retained lease)\n";
+}
 static void temporaryGroupBudgetTrial(){
  static uint64_t serial=10000,created=0,allocated=0,submits=0;
  const auto device=fake<VkDevice>(9910);
@@ -1668,6 +2285,20 @@ static void attachmentTargetTrial(){
  builder.destroyPipeline=+[](VkDevice,VkPipeline,const VkAllocationCallbacks*){};
  const auto pipeline=customShader::create(device,fake<VkPhysicalDevice>(9677),false,sourcePipeline,{shader},builder,&targetLayout);
  assert(pipeline.handle==fake<VkPipeline>(9676)&&pipeline.reason.empty());
+ shader->state.depthTouched=true;shader->state.depthEnable=false;
+ auto offscreenDepth=[&](){return customShader::create(device,fake<VkPhysicalDevice>(9677),false,sourcePipeline,{shader},builder,&targetLayout);};
+ assert(offscreenDepth().handle==fake<VkPipeline>(9676));
+ // A depth-disabled color probe can inherit dynamic stencil state from the game.
+ sourcePipeline.dynamicStates={VK_DYNAMIC_STATE_STENCIL_REFERENCE,VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+                               VK_DYNAMIC_STATE_STENCIL_WRITE_MASK};
+ sourcePipeline.dynamic.dynamicStateCount=3;
+ assert(offscreenDepth().handle==fake<VkPipeline>(9676));
+ shader->state.stencilEnable=true;
+ assert(offscreenDepth().reason=="离屏模板操作缺少模板附件");
+ shader->state.stencilEnable.reset();
+ shader->state.depthEnable=true;
+ assert(!offscreenDepth().handle);
+ shader->state.depthEnable.reset();shader->state.depthTouched=false;
  auto stencilTarget=targetLayout;
  stencilTarget.layout.formats.depth=stencilTarget.layout.formats.stencil=VK_FORMAT_D24_UNORM_S8_UINT;
  builder.properties=+[](VkPhysicalDevice,VkPhysicalDeviceProperties* properties){
@@ -1852,7 +2483,11 @@ static void attachmentPreservationTrial(){
  const auto prevBegin=gpuCmdBeginRenderPass.exchange(+[](VkCommandBuffer,const VkRenderPassBeginInfo* info,VkSubpassContents contents){
   assert(contents==VK_SUBPASS_CONTENTS_INLINE);
   const auto handle=gpuHandle(info->renderPass);
-  assert(info->clearValueCount==((handle==26004||handle==26021)?2u:0u));
+  assert(info->pClearValues);
+  assert(info->clearValueCount==((handle==26004||handle==26021)?2u:3u));
+  if(handle==26020||handle==26022){
+   assert(info->pClearValues[2].depthStencil.depth==0&&info->pClearValues[2].depthStencil.stencil==0);
+  }
   events.push_back(handle);
  });
  const auto prevEnd=gpuCmdEndRenderPass.exchange(+[](VkCommandBuffer){events.push_back(1);});
@@ -2403,6 +3038,191 @@ drawindexed = 3, 0, 0
  assert(skin.value("$\\TexFx\\alpha")==0);
  std::cout<<"Vulkan TexFx lifecycle: PASS (shared runtime semantics, Component ranges and instances, draw snapshots and rollback)\n";
 }
+static void reflectedMaterialTrial(){
+ using namespace ms::vkcap;
+ const auto folder=std::filesystem::path(__FILE__).parent_path().parent_path()/"third_party/gimi-libraries/Libraries";
+ const std::string source=R"ini(
+[ResourceN]
+[ResourceD]
+[ResourceL]
+[ResourceD2]
+[TextureOverrideMaterial]
+hash = 1234abcd
+ps-t0 = ResourceN
+ps-t1 = ResourceD
+ps-t2 = ResourceL
+run = CommandList\global\ORFix\ORFix
+drawindexed = 3,0,0
+ps-t0 = ResourceD2
+ps-t1 = ResourceL
+run = CommandList\global\ORFix\NNFix
+drawindexed = 6,3,0
+)ini";
+ const std::vector<migoto::IniFile> files{{"",source},{"ORFix.ini",ms::text((folder/"ORFix.ini").string())},
+                                         {"ORFixAPI.ini",ms::text((folder/"ORFixAPI.ini").string())}};
+ migoto::IniSet ini;for(const auto& file:files)ini.add(file);
+ const auto* fix=ini.find(materialFixList);assert(fix);
+ auto routes=materialReorders(ini,*fix);
+ assert(routes.count(6)&&routes.count(9)&&routes.count(30)&&routes.count(57)&&!routes.count(0));
+ migoto::Engine engine;engine.load(files,true);engine.start();
+ BoundMaterialReorders active(engine,routes);
+ for(auto key:{6,9,30,57})assert(active.targets.count(key)&&active.targets.at(key).size()==2);
+ auto test=[&](unsigned order){
+  migoto::DrawInfo draw;draw.live=true;
+  draw.bindings["ib"]=migoto::Ref::game(0x1234abcd);
+  draw.checks={"ib"};
+  for(unsigned i=0;i<16;i++)draw.bindings["ps-t"+std::to_string(i)]=migoto::Ref::game(100+i);
+  draw.materialLists=&active.targets.at(order);
+  draw.hasModAsset=[](const auto&){return true;};
+  const auto result=engine.draw(draw);
+  for(auto& why:result.unsupportedCommands)std::cerr<<why<<std::endl;
+  assert(!result.unsupported&&result.draws.size()==2);
+  for(unsigned i=0;i<16;i++){
+   auto slot="ps-t"+std::to_string(i);
+   unsigned role=(order>>(2*i))&3;
+   const auto original=draw.bindings.at(slot);
+   const auto expected=role==1?migoto::Ref::mod("resourced"):role==2?migoto::Ref::mod("resourcel"):role==3?migoto::Ref::mod("resourcen"):original;
+   const auto next=role==1?migoto::Ref::mod("resourced2"):role==2?migoto::Ref::mod("resourcel"):original;
+   assert(result.draws[0].bindings.at(slot)==expected);
+   assert(result.draws[1].bindings.at(slot)==next);
+  }
+ };
+ for(unsigned key:{1u,3u,6u,7u,9u,13u,16u,30u,57u,201u})assert(active.lookup(key));
+ for(unsigned slot:{4u,5u,6u,7u,8u,9u})assert(active.lookup(6u|(3u<<(2*slot))));
+ assert(!active.lookup(6u|(3u<<20)));
+ assert(routes.at(6u|(3u<<14))=="commandlist\\global\\orfix\\fixheightmap7");
+ for(const auto& route:routes)test(route.first);
+ // An omitted optional normal must preserve the destination, not copy the game's ps-t0 into it.
+ {
+  auto optional=files;
+  auto& text=optional[0].text;text.erase(text.find("ps-t0 = ResourceN"),std::strlen("ps-t0 = ResourceN"));
+  migoto::Engine plain;plain.load(optional,true);plain.start();
+  BoundMaterialReorders views(plain,routes);
+  migoto::DrawInfo input;input.live=true;input.materialLists=views.lookup(30);
+  input.checks={"ib"};input.bindings["ib"]=migoto::Ref::game(0x1234abcd);
+  input.bindings["ps-t0"]=migoto::Ref::game(101);input.bindings["ps-t1"]=migoto::Ref::game(102);
+  input.hasModAsset=[](const auto&){return true;};
+  const auto result=plain.draw(input);
+  assert(!result.unsupported&&result.draws.size()==2);
+  assert(result.draws[0].bindings.at("ps-t1")==migoto::Ref::game(102));
+  assert(result.draws[0].bindings.at("ps-t2")==migoto::Ref::mod("resourced"));
+ }
+ // Without PC input-layout evidence, do not reinterpret a fourth input as
+ // a standard triple, or source an absent lightmap from a game descriptor.
+ for(bool extra:{false,true}){
+  auto altered=files;
+  auto at=altered[0].text.find("ps-t2 = ResourceL");
+  assert(at!=std::string::npos);
+  altered[0].text.replace(at,std::strlen("ps-t2 = ResourceL"),extra?"ps-t2 = ResourceL\nps-t3 = ResourceD2":"ps-t2 = null");
+  migoto::Engine guarded;guarded.load(altered,true);guarded.start();
+  BoundMaterialReorders views(guarded,routes);
+  migoto::DrawInfo input;input.live=true;input.materialLists=views.index[30];
+  input.checks={"ib"};input.bindings["ib"]=migoto::Ref::game(0x1234abcd);
+  assert(guarded.draw(input).unsupported);
+ }
+ // Enter through the Vulkan INI planner as well, with a cold and a warm
+ // engine. A missing descriptor must not activate the material projection.
+ {
+  assert(texturePrograms.empty());
+  TextureProgram program;auto& iniProgram=program.original.emplace();
+  iniProgram.files=files;iniProgram.hashes.insert(0x1234abcd);iniProgram.reorders=routes;
+  for(auto name:{"resourced","resourced2","resourcel","resourcen"})iniProgram.images[name]=name;
+  texturePrograms.push_back(std::move(program));T().renderMods.push_back("material-routing");
+  auto dev=std::make_unique<TintDevice>();
+  TintSet set;set.shape=3;set.written=7;
+  for(unsigned i=0;i<3;i++)set.images[i].imageView=fake<VkImageView>(0xa001+i);
+  std::array<TintSet*,8> sets{};sets[0]=&set;
+  MaterialTextureSlots slots{};
+  for(unsigned i=0;i<3;i++)slots[i]=ResourceSlot{ResourceKind::Texture,0,i};
+  slots.order=57;
+  TintCmd bind{};
+  RenderDraw call;call.indexed=true;call.instances=1;call.count=9;call.indices.push_back({0x1234abcd,0,9});
+  auto run=[&](bool ready){
+   TextureTargets targets;DescriptorSources descriptors;VertexSources vertices;migoto::DrawUndo undo;
+   auto out=runOriginalTextureIni(fake<VkCommandBuffer>(0x123456),call,*dev,bind,0,sets,targets,descriptors,vertices,undo,{},&slots);
+   assert(out&&out->unsupported!=ready);
+   if(!ready)return;
+   assert(out->draws.size()==2&&targets.at("ps-t0").second==0);
+   assert(out->draws[0].bindings.at("ps-t0")==migoto::Ref::mod("resourced"));
+   assert(out->draws[0].bindings.at("ps-t1")==migoto::Ref::mod("resourcel"));
+   assert(out->draws[0].bindings.at("ps-t2")==migoto::Ref::mod("resourcen"));
+   assert(!out->draws[1].bindings.count("ps-t2"));
+  };
+  run(true);set.images[1].imageView=VK_NULL_HANDLE;run(false);
+  set.images[1].imageView=fake<VkImageView>(0xa002);run(true);
+  slots.order=0;run(false);
+  // A sparse height map has no resource dependency on the intervening bindings.
+  set.shape=8;set.written=0x83;set.images[7].imageView=fake<VkImageView>(0xa007);
+  slots[0]->binding=1;slots[1]->binding=0;slots[2]->binding=7;
+  slots.order=6u|(3u<<14);
+  run(false); // legacy shape 8 makes the last descriptor vertex-only
+  for(unsigned slot:{4u,6u,7u,9u}){
+   set.written=3u|(1u<<slot);set.shape=(slot+1)|(set.written<<16);
+   set.images[slot].imageView=fake<VkImageView>(0xa000+slot);
+   slots[2]->binding=slot;
+   slots.order=6u|(3u<<(2*slot));
+   TextureTargets targets;DescriptorSources descriptors;VertexSources vertices;migoto::DrawUndo undo;
+   auto out=runOriginalTextureIni(fake<VkCommandBuffer>(0x123456),call,*dev,bind,0,sets,targets,descriptors,vertices,undo,{},&slots);
+   const auto key="ps-t"+std::to_string(slot);
+   assert(out&&!out->unsupported&&out->draws.size()==2&&targets.at(key).second==slot);
+   assert(out->draws[0].bindings.at(key)==migoto::Ref::mod("resourcen"));
+   assert(!out->draws[1].bindings.count(key));
+   if(slot==4)assert(!out->draws[0].bindings.count("ps-t7"));
+   undo.commit();
+   set.images[slot].imageView=VK_NULL_HANDLE;run(false);
+  }
+  set.shape=3;set.written=7;
+  // Exercise both public API spellings with disjoint reflected interfaces.
+  auto& named=*texturePrograms.back().original;
+  named.files[0].text=R"ini(
+[ResourceD]
+[ResourceD2]
+[ResourceN]
+[TextureOverrideMaterial]
+hash = 1234abcd
+Resource\GIMI\Diffuse = ref ResourceD
+Resource\GIMI\NatlanGlow = ref ResourceN
+Resource\GIMI\NatlanTattoo = ref ResourceD2
+run = CommandList\GIMI\SetTextures
+drawindexed = 3,0,0
+Resource\GIMI\Diffuse = ref ResourceD2
+run = CommandList\GIMI\SetTexture
+drawindexed = 6,3,0
+)ini";
+  named.nativeApi=true;addGimiTextureApi(named.files,true);
+  dev->textureLogic.clear();
+  for(bool glow:{false,true}){
+   slots={};slots[0]=ResourceSlot{ResourceKind::Texture,0,0};
+   if(!glow)slots[1]=ResourceSlot{ResourceKind::Texture,0,1};
+   slots.order=glow?1:9;
+   slots[glow?4:5]=ResourceSlot{ResourceKind::Texture,0,2};
+   TextureTargets targets;DescriptorSources descriptors;VertexSources vertices;migoto::DrawUndo undo;
+   auto out=runOriginalTextureIni(fake<VkCommandBuffer>(0x123456),call,*dev,bind,0,sets,targets,descriptors,vertices,undo,{},&slots);
+   assert(out&&!out->unsupported&&out->draws.size()==2);
+   assert(targets.at(gimiTextureSlot(glow?3:4)).second==2&&!targets.count(gimiTextureSlot(glow?4:3)));
+   assert(out->draws[0].bindings.at("ps-t515")==migoto::Ref::mod("resourcen"));
+   assert(out->draws[0].bindings.at("ps-t516")==migoto::Ref::mod("resourced2"));
+   assert(out->draws[1].bindings.at("ps-t512")==migoto::Ref::mod("resourced2"));
+  }
+  T().renderMods.pop_back();texturePrograms.clear();
+ }
+ if(const char* paths=std::getenv("GIBOX_TEST_MATERIAL_MODULES")){
+  std::ifstream input(paths);assert(input);
+  unsigned matched=0,unknown=0;
+  std::string path;
+  while(std::getline(input,path)){
+   std::ifstream f(path,std::ios::binary|std::ios::ate);assert(f);
+   const auto size=size_t(f.tellg());assert(size&&size%4==0&&size<=(1u<<20));
+   std::vector<uint32_t> words(size/4);f.seekg(0);f.read(reinterpret_cast<char*>(words.data()),size);assert(f);
+   const auto slots=materialTextureSlots(words.data(),words.size());
+   if(!slots.order||!routes.count(slots.order)){unknown++;continue;}
+   for(unsigned i=0;i<3;i++)if(slots[i])assert(((slots.order>>(2*slots[i]->binding))&3)==i+1);
+   test(slots.order);matched++;
+  }
+  std::cout<<"ORFix captured PS: "<<matched<<" material permutations, "<<unknown<<" unclassified"<<std::endl;
+ }
+ std::cout<<"ORFix reflected materials PASS (stock lists, ordered draws, NNFix, caller slot preservation)"<<std::endl;
+}
 static void defaultLibraryPackTrial(){
  const char* path=std::getenv("GIBOX_TEST_LIBRARY_PACK");
  if(!path)return;
@@ -2848,6 +3668,62 @@ static void publicResourcesTrial(){
  const uint64_t set=9822;
  for(unsigned i=0;i<2;++i)tracker.descriptorWrite(set,i,0,{ResourceKind::Texture,9818});
  tracker.bindDescriptors(id,false,9820,0,&set,1,nullptr,0);
+ // Slot values are filter_index results, not global variables or Vulkan
+ // binding numbers. The INI reads before rebinding, and uses the saved value twice.
+ {
+  ms::LogicSpec spec;
+  spec.files={{"","local.ini","[ResourceA]\n[ResourceB]\n[ResourceIB]\n[TextureOverrideTag]\nhash = "+hex(rgba)+
+    "\nfilter_index = 17\n[TextureOverrideMesh]\nhash = 1111aaab\nhandling = skip\nib = ResourceIB\n"
+    "local $sample = ps-t0\nif $sample == 17\nps-t0 = ResourceA\nendif\ndrawindexed = 3,0,0\n"
+    "if $sample == 17\nps-t0 = ResourceB\nendif\ndrawindexed = 3,3,0\n"}};
+  spec.resources={{"resourcea","file:a"},{"resourceb","file:b"},{"resourceib","file:i"}};
+  spec.parts["Part"]={{"ib","Part","ib"},{"ps-t0","Part","ps-t0"}};
+  spec.slotMaterials={{"file:a","first"},{"file:b","second"}};
+  ms::LogicDriver driver(spec,{},ms::LogicDriver::Source::VulkanModel);
+  migoto::DrawInfo input;input.live=true;input.checks={"ib"};input.bindings["ib"]=migoto::Ref::game(0x1111aaab);
+  observeSkinSlots(input,id,1,driver.core());
+  assert(input.bindings.at("ps-t0").hash==rgba&&!input.bindings.count("ps-t1"));
+  auto plan=driver.drawLive("Part",input);
+  assert(plan.packed==2&&plan.slotMaterials.at(0)[0]=="first"&&plan.slotMaterials.at(1)[0]=="second");
+  assert(plan.signature.find("ps-t0=-;")!=plan.signature.npos);
+  SharedSkin skin;skin.slotMaterials={{"first",{40,~0u,~0u}},{"second",{41,~0u,~0u}}};
+  std::vector<SharedSkinDraw> rows(2);
+  assert(bindSkinMaterials(skin,plan,rows)&&rows[0].images[0]==40&&rows[1].images[0]==41);
+  input.bindings["ps-t0"]=migoto::Ref::game(android);
+  auto miss=driver.drawLive("Part",input);
+  assert(miss.slotMaterials.empty()&&miss.signature==plan.signature);
+  bool matched=false;
+  assert(!tracker.skinSamples(id,1,std::set<uint32_t>{rgba,raw},&matched)[0]&&matched);
+  MaterialTextureSlots reflected{};
+  reflected[0]=ResourceSlot{ResourceKind::Texture,0,5};
+  reflected[1]=ResourceSlot{ResourceKind::Texture,0,3};
+  TintSet set{};set.shape=6;set.written=1u<<5;
+  set.images[5].imageView=fake<VkImageView>(9818);
+  set.images[3].imageView=fake<VkImageView>(9819);
+  migoto::DrawInfo direct,unmatched,ambiguous;
+  observeSkinSlots(direct,id,1,driver.core(),&reflected,&set);
+  assert(!direct.reflectedMaterials);
+  {
+   auto physical=reflected;physical[1]=ResourceSlot{ResourceKind::Texture,0,0};
+   auto table=set;table.written|=1;table.images[0]=table.images[5];
+   migoto::DrawInfo source;
+   observeSkinSlots(source,id,1,driver.core(),&physical,&table);
+   assert(source.sampledRoles[0]==1&&!source.reflectedMaterials);
+   spec.bindBySlot=true;
+   ms::LogicDriver mapped(spec,{},ms::LogicDriver::Source::VulkanModel);
+   source.live=true;source.checks={"ib"};source.bindings["ib"]=migoto::Ref::game(0x1111aaab);
+   const auto moved=mapped.drawLive("Part",source);
+   std::vector<SharedSkinDraw> outputs(2);
+   assert(bindSkinMaterials(skin,moved,outputs)&&outputs[0].images[1]==40&&outputs[1].images[1]==41);
+   assert(outputs[0].images[0]==~0u&&outputs[1].images[0]==~0u);
+  }
+  migoto::Engine empty;
+  observeSkinSlots(unmatched,id,1,empty,&reflected,&set);
+  assert(unmatched.reflectedMaterials==1);
+  reflected[1]=reflected[0];
+  observeSkinSlots(ambiguous,id,1,empty,&reflected,&set);
+  assert(!ambiguous.reflectedMaterials);
+ }
  static unsigned native;
  native=0;
  auto oldDraw=gpuCmdDraw.exchange(+[](VkCommandBuffer,uint32_t,uint32_t,uint32_t,uint32_t){
@@ -3692,7 +4568,7 @@ drawindexedinstanced = auto
                                                 {bones,0,64ull*seen.bones},{output,0,40ull*seen.vertices}}};
  skin.storage=fake<VkDescriptorSetLayout>(906);skin.uniform=fake<VkDescriptorSetLayout>(907);skin.pool=fake<VkDescriptorPool>(908);
  auto& gpu=skin.profiles[1];gpu.count=fake<VkDescriptorSet>(902);
- skin.sharedRemaps[{output,bones,1,0,64ull*seen.bones,0,0,0}]=fake<VkDescriptorSet>(909);
+ skin.sharedRemaps[{output,bones,1,0,64ull*seen.bones,0,0,0,1}]=fake<VkDescriptorSet>(909);
  upCmdPipelineBarrier=+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){};
  static unsigned dispatches=0;
  upCmdDispatch=+[](VkCommandBuffer,uint32_t x,uint32_t y,uint32_t z){assert(x==1&&y==1&&z==1);++dispatches;};
@@ -3760,6 +4636,19 @@ drawindexedinstanced = auto
  T().bindVertex(command,1,usedVertex,0);T().shaderCreated(210,code,sizeof code);
  T().pipelineCreated(gpuHandle(p),gpuHandle(layout),{{16,210}});T().bindPipeline(command,false,gpuHandle(p));
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);assert(call==expected&&T().lightMapDraws==3);
+ // Packed GIMI effect channels share the ordinary descriptor cache and restore
+ // the caller, without writing the unrelated game sampler.
+ const auto savedSlots=dev.textureSlots.at(p);
+ auto& rowImages=profile.iniDraws[0][0].images;
+ const auto savedImages=rowImages;
+ for(bool glow:{false,true}){
+  auto& roles=dev.textureSlots.at(p);roles={};
+  roles[glow?4:5]=ms::vkcap::ResourceSlot{ResourceKind::Texture,0,1};
+  rowImages={};rowImages[glow?3:4]=1;rowImages[glow?4:3]=~0u;
+  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+  assert(call==expected&&T().lightMapDraws==3);
+ }
+ rowImages=savedImages;dev.textureSlots.at(p)=savedSlots;
  T().pipelineDestroyed(gpuHandle(p));call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);assert((call==std::vector<uintptr_t>{26226}));
  // A live draw runs the INI with the tracked IB, VB and call arguments. Present advances it once, then the
  // replacement draws bracket the game's own draw and restore its actual bindings before it runs.
@@ -3769,10 +4658,12 @@ drawindexedinstanced = auto
  std::string ini=R"ini(
 [Constants]
 global $ready = 0
+global $inputs = 0
 global $scope = 0
 global $graphics_resources = 0
 global persist $mode = 0
 [Present]
+post $inputs = 0
 $ready = 1
 [KeyMode]
 key = k
@@ -3857,7 +4748,7 @@ endif
 [TextureOverrideVertex]
 )ini";
  std::snprintf(hashes,sizeof hashes,"hash=%08x\nfilter_index=42\n",hash);ini+=hashes;
- ini+="[TextureOverridePosition]\nhash=11223344\nvb0=ResourcePosition\n"
+ ini+="[TextureOverridePosition]\nhash=11223344\n$inputs = $inputs + 1\nvb0=ResourcePosition\n"
       "[TextureOverrideBlend]\nhash=55667788\nvb1=ResourceBlend\nhandling=skip\ndraw=100000,0\nvb1=null\n";
  ini+="[TextureOverrideOtherGpu]\n";
  std::snprintf(hashes,sizeof hashes,"hash=%08x\n",ms::vkcap::paimonBodyHash);
@@ -3886,11 +4777,25 @@ endif
  logicQueuePresent=+[](VkQueue,const VkPresentInfoKHR*){return VK_SUCCESS;};
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);assert((call==std::vector<uintptr_t>{26226}));
  logicOnQueuePresent(queue,nullptr);
+ // Position can drive a sibling before this IB is drawn. A missing or
+ // mismatched Blend must leave the INI untouched, even with a learned profile.
+ auto producer=state.skinSources.at(output);
+ producer.restIdentity={1,1,40ull*producer.vertices,0x11223344};
+ producer.blendIdentity={2,1,32ull*producer.vertices,0x55667789};
+ auto& session=dev.logic.at(logic.get());
+ observeRecordedSkinInput(dev,1,producer);
+ assert(session.driver.value("$inputs")==0&&session.skinPasses.empty());
+ producer.blendIdentity.hash=0x55667788;
+ observeRecordedSkinInput(dev,1,producer);
+ observeRecordedSkinInput(dev,1,producer);
+ assert(session.driver.value("$inputs")==1&&session.skinPasses.size()==1);
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
  assert((call==std::vector<uintptr_t>{204,204,2000,14,101,200,201,26226,204,204,2000,23,101,200,201}));
+ assert(session.driver.value("$inputs")==1);
  // The key's next result was never converted. Retain the complete original draw.
  T().queueSkinKeys({{"Beta","KeyMode",0}});
  logicOnQueuePresent(queue,nullptr);
+ assert(session.driver.value("$inputs")==0&&session.skinPasses.empty());
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);assert((call==std::vector<uintptr_t>{26226}));
  auto saves=T().logicSaves("fixture/logic-persist/");
  assert(saves.size()==1&&saves.at(profile.persistFile)->values.at("$mode")==1&&saves.at(profile.persistFile)->appEdits.at("$mode")==1);
@@ -4206,6 +5111,35 @@ static void ordinaryTextureTrial(){
  assert((calls==std::vector<uintptr_t>{gpuHandle(clone),6,gpuHandle(original)}));
  assert(dev.textureLogic.empty()&&set.images[3].imageView==gameView);
  ini.staticTextures.clear();
+ // A different PC image hash can target only the reflected descriptor on
+ // a whole, identified mesh. A raw match on the same descriptor wins.
+ ini.hashes={0x87654321};ini.images={{"resourcecolor","resourcecolor"}};
+ ini.files={{"","[ResourceColor]\nfilename = a.dds\n[TextureOverrideDiffuse]\nhash = 87654321\nthis = ResourceColor\n"
+                "[TextureOverrideDirect]\nhash = "+rawHash(hash)+"\nif 0\nthis = ResourceColor\nendif\n"}};
+ ini.diffuseAliases[paimonBodyHash]={0x87654321,uint32_t(index.size()/2),"TextureOverrideDiffuse"};
+ indexTextureHashes();
+ auto whole=[&](){calls.clear();onCmdDrawIndexed(command,uint32_t(index.size()/2),1,0,0,0);};
+ whole();
+ assert((calls==std::vector<uintptr_t>{gpuHandle(clone),index.size()/2,gpuHandle(original)}));
+ ini.diffusePeers[0x12345321]=30;indexTextureHashes();
+ ms::vkcap::RenderDraw peer{true,30,1,0,0,0};
+ peer.indices.push_back({0x12345321,0,30});
+ const auto primarySlot=dev.textureSlots[ui][0];dev.textureSlots[ui][0].reset();
+ const auto peerPlan=planTextureDraw(command,peer);
+ assert(peerPlan&&peerPlan->originalIni&&!peerPlan->bindings.empty());
+ peer.indices.front().observable=false;
+ const auto stalePlan=planTextureDraw(command,peer);
+ assert(!stalePlan||stalePlan->bindings.empty());
+ ini.diffusePeers.clear();dev.textureSlots[ui][0]=primarySlot;
+ ini.hashes.insert(hash);indexTextureHashes();whole();
+ assert((calls==std::vector<uintptr_t>{index.size()/2}));
+ ini.diffuseAliases.clear();dev.textureLogic.clear();
+ ini.hashes={0x88881111};
+ ini.files={{"","[TextureOverrideHideTrim]\nhash = 88881111\nhandling = skip\n"}};
+ ini.hideAliases[paimonBodyHash]={0x88881111,uint32_t(index.size()/2),"TextureOverrideHideTrim"};
+ indexTextureHashes();whole();assert(calls.empty());
+ calls.clear();onCmdDrawIndexed(command,6,1,0,0,0);assert((calls==std::vector<uintptr_t>{6}));
+ ini.hideAliases.clear();dev.textureLogic.clear();
  const auto sampledSlot="ps-t"+std::to_string(32+tintBindings+3);
  const auto vertexHash=crc32c(0,bytes.data(),bytes.size());
  ini.hashes={hash,paimonBodyHash,vertexHash};ini.images={{"resourcecolor","resourcecolor"},{"resourcebody","resourcebody"}};
@@ -5025,6 +5959,73 @@ filename = Color.dds
  std::filesystem::remove_all(shared);
  std::cout<<"Vulkan mixed texture packs: PASS (verified IB spans without an Android texture hash, independent rules, isolated UI roles and ownership)\n";
 }
+static void descriptorPressureTrial(){
+ const auto device=fake<VkDevice>(8060);
+ TintDevice dev{};
+ dev.pool=fake<VkDescriptorPool>(8061);
+ static uintptr_t next;
+ next=9000;
+ const auto allocate=tintAllocateDescriptorSets.exchange(+[](VkDevice,const VkDescriptorSetAllocateInfo*,VkDescriptorSet* out){
+  *out=fake<VkDescriptorSet>(++next);return VK_SUCCESS;
+ });
+ const auto update=tintUpdateDescriptorSets.exchange(+[](VkDevice,uint32_t n,const VkWriteDescriptorSet* writes,uint32_t,const VkCopyDescriptorSet*){
+  assert(n==1&&writes[0].pBufferInfo->range==64);
+ });
+ const auto release=tintFreeDescriptorSets.exchange(+[](VkDevice,VkDescriptorPool,uint32_t,const VkDescriptorSet*){return VK_SUCCESS;});
+ ShaderPipelines::Cached pipeline{};
+ pipeline.variant.setLayout=fake<VkDescriptorSetLayout>(8062);
+ pipeline.variant.extra.push_back({0,VK_SHADER_STAGE_COMPUTE_BIT,{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,64,0,0,0,0,0}});
+ ShaderPipelines::Cached::Values values{};
+ std::get<2>(values[0])=fake<VkBuffer>(8063);
+ std::get<3>(values[0])=64;
+ // Each pass reads a different slice of the game's world buffer. Retain three
+ // frames of commands and a stable descriptor across cache and pool turnover.
+ std::array<std::set<VkDescriptorSet>,3> frames;
+ VkDescriptorSet stable{};
+ unsigned misses=0,replaced=0;
+ for(unsigned frame=0;frame<600;frame++){
+  ++dev.upload.clock;
+  CommandPins pins;
+  for(const auto& sets:frames)pins.sets.insert(sets.begin(),sets.end());
+  if(dev.upload.clock%60==0||descriptorMaintenance(dev.allocated,dev.upload.clock))collectGpuResources(device,dev,pins);
+  for(auto set:pins.sets)assert(dev.clones.count(set));
+  TintCmd command{};
+  auto bind=[&](unsigned slice){
+   std::get<6>(values[0])=slice*256;
+   const auto set=extraShaderSet(device,dev,pipeline,values,command);
+   if(!set)++misses;
+   return set;
+  };
+  const auto current=bind(0);
+  if(!frame)stable=current;
+  if(current!=stable)++replaced;
+  for(unsigned pass=1;pass<=3;pass++)bind(frame*3+pass);
+  frames[frame%frames.size()]=command.gpuSets;
+  assert(dev.allocated==dev.clones.size()&&dev.allocated<=tintSetLimit&&pipeline.descriptors.size()<=tintSetLimit);
+ }
+ // Exhaustion with every set pinned must still fail safely, then recover.
+ TintCmd held{};
+ for(unsigned i=0;dev.allocated<tintSetLimit;i++){
+  std::get<6>(values[0])=(2000+i)*256;
+  assert(extraShaderSet(device,dev,pipeline,values,held));
+ }
+ CommandPins all;
+ for(const auto& row:dev.clones)all.sets.insert(row.first);
+ collectDescriptorClones(device,dev,all);
+ assert(dev.allocated==tintSetLimit);
+ std::get<6>(values[0])=3000*256;
+ assert(!extraShaderSet(device,dev,pipeline,values,held));
+ std::get<6>(values[0])=0;
+ assert(extraShaderSet(device,dev,pipeline,values,held)==stable);
+ collectDescriptorClones(device,dev,CommandPins{held.gpuSets,{},{}});
+ assert(dev.allocated==tintSetTarget&&dev.clones.count(stable));
+ for(auto set:held.gpuSets)assert(dev.clones.count(set));
+ std::get<6>(values[0])=3000*256;
+ assert(extraShaderSet(device,dev,pipeline,values,held));
+ tintAllocateDescriptorSets=allocate;tintUpdateDescriptorSets=update;tintFreeDescriptorSets=release;
+ std::cout<<"Vulkan descriptor pressure: 600 frames, misses="<<misses<<" stable changes="<<replaced<<std::endl;
+ assert(!misses&&!replaced);
+}
 static void gpuLifetimeTrial(){
  const auto device=fake<VkDevice>(8001);
  const auto parent=fake<VkCommandBuffer>(8002),child=fake<VkCommandBuffer>(8003);
@@ -5100,13 +6101,13 @@ static void gpuLifetimeTrial(){
  assert(dev.iniBuffers.empty()&&destroyedBuffers==2);
  auto& counts=dev.skin.vertexCounts;
  for(unsigned i=1;i<=maxSkinCountVariants;++i){
-  counts.emplace(i,SkinAllocations::CountBinding{{fake<VkBuffer>(8100+i),{},4,256},fake<VkDescriptorSet>(8200+i),i});
+  counts.emplace(SkinAllocations::CountKey{i,0,0},SkinAllocations::CountBinding{{fake<VkBuffer>(8100+i),{},4,256},fake<VkDescriptorSet>(8200+i),i});
  }
  assert(skinCountFor(device,dev,2)==fake<VkDescriptorSet>(8202));
  assert(!skinCountFor(device,dev,128)&&dev.skin.countPressure);
  CommandPins countPins;countPins.catalogs.insert(dev.skinVersion);countPins.sets.insert(fake<VkDescriptorSet>(8201));
  collectGpuResources(device,dev,countPins);
- assert(counts.size()==maxSkinCountVariants-2&&counts.count(1)&&counts.count(2)&&!counts.count(3)&&!counts.count(4));
+ assert(counts.size()==maxSkinCountVariants-2&&counts.count({1,0,0})&&counts.count({2,0,0})&&!counts.count({3,0,0})&&!counts.count({4,0,0}));
  assert(destroyedBuffers==4&&freed==3&&!dev.skin.countPressure);
  collectGpuResources(device,dev,countPins);
  assert(counts.size()==maxSkinCountVariants-2);
@@ -5145,6 +6146,35 @@ static void earlySkinTrial(){
  auto& gpu=dev.skin.profiles[1];gpu.ready=true;gpu.input[0]={fake<VkBuffer>(9030),{},40,40};
  const std::array<VkDescriptorBufferInfo,4> originals{{{position,0,40},{blend,0,32},{palette,0,64},{output,0,40}}};
  const VkDescriptorBufferInfo uniform{count,0,4};
+ {
+  // Unmatched Blend excludes Position only for mandatory pairs. A later
+  // in-place edit must recheck both streams before restoring the match.
+  skin.requireInputEvidence=true;skin.pcSkinInputs={{posHash,blendHash}};
+  tracker.perf.enabled=true;
+  const auto inputs=[&]{return captureSkinInputs(gpuHandle(command),originals,{1});};
+  const auto initial=inputs();
+  assert(initial.first.hash&&initial.second.hash);
+  weights.front()^=1;
+  const auto skipped=tracker.perf.counts[RenderPerf::PositionSkipped].load();
+  const auto read=tracker.perf.counts[RenderPerf::CrcBytes].load();
+  const auto compared=tracker.perf.counts[RenderPerf::MappedCompareBytes].load();
+  const auto miss=inputs();
+  assert(miss.first.generation==initial.first.generation&&!miss.first.hash&&miss.second.hash!=initial.second.hash);
+  assert(tracker.perf.counts[RenderPerf::PositionSkipped]==skipped+1);
+  assert(tracker.perf.counts[RenderPerf::CrcBytes]==read+weights.size());
+  assert(tracker.perf.counts[RenderPerf::MappedCompareBytes]==compared+weights.size());
+  assert(captureSkinInputs(gpuHandle(command),originals,{0,1}).first.hash);
+  skin.gpuSkinInputs.push_back({{ResourceKind::Storage,0,1},*miss.second.hash});
+  assert(inputs().first.hash);skin.gpuSkinInputs.clear();
+  independentPositions[posHash].insert(1);
+  assert(inputs().first.hash);independentPositions.erase(posHash);
+  pos.back()^=1;weights.front()^=1;
+  const auto restored=inputs();
+  assert(restored.first.hash==crc32c(0,pos.data(),pos.size())&&restored.second==initial.second);
+  skin.pcSkinInputs->second=*initial.second.hash;
+  pos.back()^=1;assert(inputs()==initial);
+  skin.requireInputEvidence=false;skin.pcSkinInputs.reset();tracker.perf.enabled=false;
+ }
  unsigned native=0;
  auto dispatch=[&]{++native;};
  sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch);
@@ -5177,14 +6207,75 @@ static void earlySkinTrial(){
  dev.skin.sharedOutput.at({output,91}).buffer={fake<VkBuffer>(9033),{},40,40};
  dev.skin.pool=fake<VkDescriptorPool>(9034);dev.skin.storage=fake<VkDescriptorSetLayout>(9035);dev.skin.uniform=fake<VkDescriptorSetLayout>(9036);
  dev.skin.profiles[0].count=fake<VkDescriptorSet>(9037);
- dev.skin.sharedRemaps[{output,palette,91,0,64,0,0,0}]=fake<VkDescriptorSet>(9038);
+ dev.skin.sharedRemaps[{output,palette,91,0,64,0,0,0,91}]=fake<VkDescriptorSet>(9038);
  static unsigned modDispatches=0;
  upCmdDispatch=+[](VkCommandBuffer,uint32_t x,uint32_t y,uint32_t z){assert(x==1&&y==1&&z==1);++modDispatches;};
  upCmdPipelineBarrier=+[](VkCommandBuffer,VkPipelineStageFlags,VkPipelineStageFlags,VkDependencyFlags,uint32_t,const VkMemoryBarrier*,uint32_t,const VkBufferMemoryBarrier*,uint32_t,const VkImageMemoryBarrier*){};
  tintCmdBindDescriptorSets=+[](VkCommandBuffer,VkPipelineBindPoint,VkPipelineLayout,uint32_t,uint32_t,const VkDescriptorSet*,uint32_t,const uint32_t*){};
  sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,[&]{assert(modDispatches==0);++native;});
  assert(native==4&&modDispatches==1&&tracker.skinDispatches==extra+1&&!dev.skin.sharedOutput.at({output,91}).nativeOutput);
- std::cout<<"Vulkan pre-dispatch skinning: PASS (GIMI hashes, verified reuse, distinct-input fallback, identity invalidation, incremental catalog)\n";
+ // Same skinned bytes but different materials/indices. One extra job for both,
+ // never one cached result for two different invocations of the stock shader.
+ auto& second=sharedSkins[1];
+ second.mesh=std::make_shared<ms::VulkanSkinPayload>(*sharedSkins[0].mesh);
+ second.mesh->attributes={42};second.mesh->indices={0,0};
+ second.iniDraws.resize(1);
+ indexSkinPoses(sharedSkins);
+ assert(poseKey(0)==poseKey(1)&&skinKey(0)!=skinKey(1));
+ dev.skin.profiles[1].ready=true;
+ dev.skin.sourceProfiles.clear();
+ pcSkinProfiles[{posHash,blendHash}]={0,1};
+ const auto merged=tracker.skinSharedInputs.load();
+ for(unsigned pose=0;pose<2;++pose){
+  const auto previous=recording.sharedProduced.at({output,91}).revision;
+  sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch);
+  assert(recording.sharedProduced.size()==1&&recording.sharedProduced.at({output,poseKey(1)}).revision!=previous);
+  assert(modDispatches==2+pose&&native==5+pose&&tracker.skinSharedInputs==merged+1+pose);
+ }
+ assert(dev.skin.sourceProfiles.at({position,blend}).size()==2);
+ second.mesh->weights[0]^=1;indexSkinPoses(sharedSkins);assert(poseKey(0)!=poseKey(1));
+ dev.skin.sourceProfiles.clear();
+ sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch);
+ assert(native==7&&modDispatches==3&&recording.sharedProduced.empty());
+ second.mesh->weights.clear();second.weightOwner=0;indexSkinPoses(sharedSkins);assert(poseKey(0)==poseKey(1));
+ second.mesh->rest[0]^=1;indexSkinPoses(sharedSkins);assert(poseKey(0)!=poseKey(1));
+ // The current selection references only vertex 0. An additional, inactive
+ // packed stream must not prevent native reuse or be claimed as covered.
+ tracker.setSkinReplacement(true,true,{"Model"});
+ auto& packed=sharedSkins[0];
+ packed.mesh->vertices=2;packed.mesh->rest[0]=pos.front();packed.mesh->rest.resize(80,7);packed.mesh->weights.resize(64,8);
+ packed.presentDrivenGeometry=true;packed.liveVertexBounds={{0,1}};
+ const auto partial=tracker.skinNativeRangeReuse.load();
+ sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch);
+ const auto& range=recording.sharedProduced.at({output,91});
+ assert(range.vertex==output&&range.coverage.covers({0,1})&&!range.coverage.covers({1,2}));
+ assert(native==8&&modDispatches==3&&tracker.skinNativeRangeReuse==partial+1);
+ packed.liveVertexBounds={{0,2}};
+ dev.skin.sharedOutput.at({output,91}).buffer.size=80;
+ sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch);
+ assert(native==9&&modDispatches==4&&recording.sharedProduced.at({output,91}).vertex!=output);
+ // A single prepared job can replace both calls. A live query, other sets or
+ // an unrecognised shader must leave the two dispatches independent.
+ const auto savedBind=tintCmdBindPipeline.load();
+ static VkPipeline bound{};
+ tintCmdBindPipeline=+[](VkCommandBuffer,VkPipelineBindPoint,VkPipeline pipeline){bound=pipeline;};
+ dev.shaders.computeGroupLimit[0]=64;
+ recording.compute=fake<VkPipeline>(9101);
+ recording.computeSets={fake<VkDescriptorSet>(9102),fake<VkDescriptorSet>(9103)};
+ dev.skin.paired.handle=fake<VkPipeline>(9104);
+ dev.skin.paired.layout=fake<VkPipelineLayout>(9105);
+ dev.skin.pairedCallers.insert(recording.compute);
+ const auto pairs=tracker.skinPairedDispatches.load(),fallback=tracker.skinPairFallbacks.load();
+ bool issued=false;
+ auto record=[&]{issued=false;sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch,{},&issued);};
+ record();
+ assert(issued&&native==9&&modDispatches==5&&tracker.skinPairedDispatches==pairs+1&&bound==recording.compute);
+ recording.upperComputeSets=true;record();assert(!issued);
+ recording.upperComputeSets=false;recording.openQueries=1;record();assert(!issued);
+ recording.openQueries=0;dev.skin.pairedCallers.clear();record();
+ assert(!issued&&native==12&&modDispatches==8&&tracker.skinPairFallbacks==fallback+3);
+ tintCmdBindPipeline=savedBind;
+ std::cout<<"Vulkan pre-dispatch skinning: PASS (GIMI hashes, equivalent profiles, native range coverage, distinct-input fallback, identity invalidation, incremental catalog)\n";
 }
 static void renderKeyTrial(){
  using namespace ms::vkcap;
@@ -5210,6 +6301,26 @@ static void renderKeyTrial(){
  assert(acceptAppKey(engine,{"Geometry","KeyHold",0,-1,2,false,7,1}));
  deliverRenderKeys(engine,asset,"Geometry",{{"Geometry","Missing",1,0,0,false,8}},nullptr);
  assert(engine.appSeq==8&&engine.appResult==migoto::Engine::KeyResult::Rejected);
+ // Logging samples the actual rejection, not the following post reset,
+ // and ordinary status polls must not repeat a diagnostic.
+ migoto::Engine guarded;
+ guarded.load({{"","[Constants]\nglobal $menu = 2\nglobal $colour = 0\n[KeyColour]\nkey=C\ntype=cycle\ncondition = $menu == 1\n$colour = 0,1\n[Present]\npost $menu = 0\n"}},true);
+ guarded.start();
+ assert(ms::levelOf("vulkan-key-guard")==ms::Level::Debug);
+ deliverRenderKeys(guarded,asset,"Palette",{{"Palette","KeyColour",0,1,0,false,9,0,true}},nullptr);
+ guarded.frame(1);
+ assert(guarded.global("$menu","")->value==0&&guarded.global("$colour","")->value==0);
+ assert(guarded.blockedGuard.find("$menu=2.000000")!=std::string::npos);
+ const auto reports=[](){
+  const auto events=T().takeTextureEvents();
+  return std::count_if(events.begin(),events.end(),[](const auto& e){return e.first=="vulkan-key-guard";});
+ };
+ assert(reports()==0);
+ reportAppKey(guarded,status);reportAppKey(guarded,status);
+ assert(status.seq==9&&status.result=="blocked"&&reports()==1);
+ deliverRenderKeys(guarded,asset,"Palette",{{"Palette","KeyColour",0,1,0,false,10}},nullptr);
+ guarded.frame(2);reportAppKey(guarded,status);
+ assert(status.seq==10&&status.result=="blocked"&&reports()==0);
 }
 static void skinWorkTrial(){
  auto mesh=std::make_shared<ms::VulkanSkinPayload>();
@@ -5256,6 +6367,60 @@ static void selectedSkinVerticesTrial(){
  skin.liveVertexBounds={rightRange,{}};
  const auto live=skinVertexDemand(gpu,skin,0,leftChoice);
  assert(live.first==rightRange.first&&live.end==rightRange.end);
+ // Two distinct Blend streams may share the same Position file. A missing
+ // identity must keep full demand, and both choices need the extra layer.
+ {
+  SharedSkin pair;
+  auto spec=std::make_shared<ms::LogicSpec>();pair.logic=spec;
+  spec->passes={{"input",{{"vb0",1},{"vb1",2}},{"vb0"},{}},{"draw",{},{},{}}};
+  spec->parts["draw"]={{"position","input","vb0"},{"blend","input","vb1"}};
+  pair.mesh->vertices=512;pair.iniDraws.resize(1);pair.logicPasses.resize(1);
+  auto& route=pair.logicPasses[0];route.inputPass=&spec->passes[0];route.pass=&spec->passes[1];
+  // The recorded PC aliases are fallbacks, never substitutes for a
+  // different live stream identified by a declared override on this slot.
+  migoto::Engine rules;
+  SkinSource input;input.vertices=32;
+  input.restIdentity={1,1,1280,13,48};input.blendIdentity={2,1,1024,17,0};
+  const auto pc=ms::vkcap::pcVertexHash(13,1280);
+  rules.overrides[pc];rules.overrides[17];
+  auto direct=skinInputDraw(pair,route,input,rules);
+  assert(direct.bindings.at("vb0").hash==pc&&direct.bindings.at("vb1").hash==17);
+  input.restIdentity.bytes-=40;input.blendIdentity.hash.reset();
+  auto older=skinInputDraw(pair,route,input,rules);
+  assert(older.bindings.at("vb0").hash==1&&older.bindings.at("vb1").hash==2);
+  assert(skinVertexHash(rules,13,1280,99)==pc&&skinVertexHash(rules,13,1281,99)==99);
+  route.convertedLayers["layer"].vertices={240,256};
+  auto& rows=pair.iniDraws[0];
+  rows.push_back({{0,3},{},{},false,{"kind=drawindexed;position=file:p;blend=file:a;|"},{0,64}});
+  rows.push_back({{3,3},{},{},false,{"kind=drawindexed;position=file:p;|"},{400,512}});
+  indexSkinWindows(pair);assert(pair.inputWindows.empty());
+  rows.back().resourceKeys={"kind=drawindexed;position=file:p;blend=file:b;|"};
+  indexSkinWindows(pair);assert(pair.inputWindows.size()==2);
+  const auto a=pair.inputWindows.at({"file:p","file:a"}),b=pair.inputWindows.at({"file:p","file:b"});
+  assert(a.covers({0,64})&&a.covers({240,256})&&!a.covers({400,512}));
+  assert(b.covers({400,512})&&b.covers({240,256})&&!b.covers({0,64}));
+  // One override can write two inputs. Keep the output slot observable,
+  // without enrolling the model for a fictitious two-hash match.
+  spec->passes[0].bindings={{"vb0",1}};spec->passes[0].pairedOutput="vb1";
+  spec->passes[1].bindings={{"ib",0x1234abcdu}};
+  const ms::SourceDraw sourceDraw{"1234abcd",0};
+  auto paired=ms::vkhook::findSkinLogicPass(*spec,sourceDraw);
+  assert(paired.inputPass==&spec->passes[0]);
+  ms::vkhook::readSkinInputs(pair,ms::PartSummary{},*spec,{sourceDraw});
+  assert(!pair.pcSkinInputs);
+  auto checked=skinInputDraw(pair,paired,input,rules);
+  assert(checked.bindings.size()==1&&checked.bindings.at("vb0").hash==1);
+  input.blendIdentity.hash=17;
+  assert(skinInputDraw(pair,paired,input,rules).bindings.empty());
+  pair.inputWindows.clear();indexSkinWindows(pair);
+  assert(pair.inputWindows.size()==2&&pair.inputSlots.second=="vb1");
+  spec->passes[0].pairedOutput.clear();
+  assert(!ms::vkhook::findSkinLogicPass(*spec,sourceDraw).inputPass);
+  spec->passes[0].bindings={{"vb3",1},{"vb5",2}};
+  spec->parts["draw"]={{"position","input","vb3"},{"blend","input","vb5"}};
+  pair.inputWindows.clear();indexSkinWindows(pair);
+  assert(pair.inputWindows.size()==2&&pair.inputSlots.first=="vb3"&&pair.inputSlots.second=="vb5");
+ }
  assert(skinStorageWindow(live,512,0).end==512);
  for(unsigned width:{2u,4u}){
   ms::VulkanSkinPayload mesh;mesh.vertices=9000;mesh.indexBytes=width;
@@ -5385,6 +6550,83 @@ static void skinBranchTrial(){
  ops.preservesOutputs=true;assert(!skinAttachmentEffects(ops));
  std::cout<<"Vulkan gated branches: PASS (validated kernels, range checks, shared two-sided composition, fallback)\n";
 }
+static void skinMorphTrial(){
+ {
+  IniGeometry asset;asset.indexWidth=2;asset.texels=true;asset.bytes={0,0,3,0};
+  migoto::DrawArguments point{false,1,1,1,0,0};
+  assert(probeVertex(asset,{10,14},point)&&point.first==3);
+  point.first=1;assert(!probeVertex(asset,{10,13},point));
+  asset.indexWidth=4;asset.bytes={0,0,0,0,2,0,0,0};
+  assert(probeVertex(asset,{10,14},point)&&point.first==2);
+  assert(!probeVertex(asset,{10,14},point));
+  auto device=std::make_unique<TintDevice>();device->singleSkinQueue=true;device->renderFrame=4;
+  TintCmd recorded;
+  auto first=std::make_shared<uint64_t>(0),second=std::make_shared<uint64_t>(0);
+  recorded.depthWrites.push_back({fake<VkImageView>(1),first,SIZE_MAX});
+  publishDepth(*device,recorded,true);assert(*first==5);
+  recorded.depthWrites.front().publication=second;
+  publishDepth(*device,recorded,true);assert(!*first&&*second==5);
+  recorded.depthWrites.front().gate=0;
+  publishDepth(*device,recorded,true);assert(!*second);
+  recorded.depthWrites.front().gate=SIZE_MAX;
+  publishDepth(*device,recorded,false);assert(!*second);
+ }
+ auto prior=std::move(sharedSkins);
+ auto copies=cmdCopyBuffer.exchange(fake<CmdCopyBuffer>(42));
+ const bool hot=T().hotReload;T().hotReload=true;
+ sharedSkins.clear();sharedSkins.emplace_back();
+ auto& part=sharedSkins.back();
+ auto spec=std::make_shared<ms::LogicSpec>();part.logic=spec;
+ spec->files={{"","mesh.ini","[ResourceLive]\n[TextureOverridePosition]\nhash = aabbccdd\nvb0 = ResourceLive\n"
+   "[Constants]\nglobal $enabled=1\n[TextureOverrideSeparate]\nhash=234abcde\nif $enabled\nvb0=ResourceLive\nendif\n"
+   "[TextureOverrideEffect]\nhash=deadbeef\n$enabled=0\nvb0=ResourceLive\n"}};
+ spec->passes={{"skin",{{"vb0",0xaabbccdd}},{"vb0"},{}},{"part",{},{},{}}};
+ spec->parts["part"]={{"position","skin","vb0"}};
+ part.logicPasses.resize(1);part.iniDraws.resize(1);
+ auto& route=part.logicPasses.front();route.inputPass=&spec->passes[0];route.pass=&spec->passes[1];
+ auto data=std::make_shared<ShaderResourceAssets>();part.shaderAssets=data;
+ auto seed=std::make_shared<IniGeometry>();seed->stride=40;seed->bytes.resize(80,7);
+ data->buffers["resourceseed"]=seed;spec->resources["resourceseed"]="file:stream";
+ part.mesh->vertices=5;part.mesh->rest.resize(200,7);
+ part.iniDraws[0].push_back({{0,3},{},{},false,{"kind=drawindexed;position=file:stream;|"}, {3,5}});
+ part.mesh->rest[135]=9;indexSkinPositions(part);assert(part.positionStreams.empty());
+ part.mesh->rest[135]=7;indexSkinPositions(part);assert(part.positionStreams.at("file:stream").first==3);
+ TintDevice dev;TintCmd cmd{fake<VkCommandPool>(11)};
+ dev.singleSkinQueue=true;dev.upload.queued=true;dev.families[cmd.pool]=dev.upload.usedFamily;
+ cmd.beginFlags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+ auto& initial=dev.iniBuffers[seed];initial.buffer=fake<VkBuffer>(7);initial.size=80;
+ auto& rest=dev.skin.profiles.emplace_back().input[Rest];rest.buffer=fake<VkBuffer>(8);rest.size=200;
+ auto& logic=dev.logic.try_emplace(spec.get(),spec,"").first->second;
+ logic.initialized=true;logic.reportedFallbacks=4;
+ TemporaryBuffer temp;temp.usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+ auto& ref=temp.reference;ref.kind=migoto::Ref::Buffer;ref.buffer={9,2,0,80,40};
+ ref.fileSeed=std::make_shared<const std::string>("resourceseed");ref.bufferLease=std::make_shared<int>(1);
+ dev.temporaryBuffersByHandle.emplace(fake<VkBuffer>(9),&temp);
+ logic.driver.core().customResources["resourcelive"]=ref;
+ auto morph=prepareSkinMorph(dev,cmd,0,{});
+ assert(morph&&morph->range.dstOffset==120&&morph->range.size==80&&morph->seed==initial.buffer&&morph->rest==rest.buffer);
+ dev.singleSkinQueue=false;assert(!prepareSkinMorph(dev,cmd,0,{}));
+ dev.singleSkinQueue=true;++ref.buffer.generation;assert(!prepareSkinMorph(dev,cmd,0,{}));
+ auto oldPositions=std::move(independentPositions);
+ indexIndependentPositions(*data,*spec,logic.driver.core());
+ assert(data->independentPositions==std::set<uint32_t>{0x234abcde});
+ independentPositions.clear();independentPositions[0x234abcde].insert(0);
+ dev.unprotectedPools.insert(cmd.pool);temp.usage|=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+ SkinSource source{};source.vertices=2;source.restIdentity={2,3,80,0x234abcde};
+ assert(!independentRest(dev,cmd,source,{0})); // stale generation
+ --ref.buffer.generation;
+ const auto alt=independentRest(dev,cmd,source,{0});
+ assert(alt&&alt->buffer==fake<VkBuffer>(9)&&alt->range==80&&!independentRest(dev,cmd,source,{}));
+ source.restIdentity.hash=123;assert(!independentRest(dev,cmd,source,{0}));
+ source.restIdentity.hash=0x234abcde;source.vertices=3;source.restIdentity.bytes=120;
+ assert(!independentRest(dev,cmd,source,{0}));
+ independentPositions=std::move(oldPositions);
+ TintDraw draw;draw.bindings=1;draw.vertexBase=-3;draw.draws.emplace_back().range={2,3};
+ auto args=skinGateArguments(draw,{true,3,1,0,0,2},true,true);
+ assert(args&&args->size()==2&&(*args)[0][3]==2&&(*args)[1][3]==uint32_t(-3));
+ sharedSkins=std::move(prior);T().hotReload=hot;cmdCopyBuffer.store(copies);
+ std::cout<<"Vulkan morph: PASS (exact source, input selection, offset, generation, queue, gate base vertex)\n";
+}
 static void skinGateArgumentsTrial(){
  const auto remainder=[](std::string command){
   migoto::Engine engine;
@@ -5498,6 +6740,14 @@ static void immutableIniParamsTrial(){
  issued.shaderParams[{1,'x'}]=.75f;
  assert(!bind()&&dev.shaders.parameterSnapshots.size()==2);
  issued.shaderParams[{1,'x'}]=.5f;
+ assert(bind()&&view==first.gpu.view);
+ assert(!bindImageSnapshot(dev,command,{},view,reason));
+ auto& blank=dev.shaders.parameterSnapshots.at({});
+ blank.gpu.view=fake<VkImageView>(10082);blank.lease=std::make_shared<char>(0);
+ dev.upload.initializingResource=blank.lease;
+ assert(!bindImageSnapshot(dev,command,{},view,reason));
+ dev.upload.initializingResource.reset();
+ assert(bindImageSnapshot(dev,command,{},view,reason)&&view==blank.gpu.view&&command.attachmentPins.count(blank.lease));
  assert(bind()&&view==first.gpu.view);
  std::cout<<"Vulkan cross-CB IniParams: PASS (same-width snapshots isolated, fence and recording lease, no inline upload)\n";
 }
@@ -5636,6 +6886,62 @@ static void skinSubmissionTrial(){
  check({{consumer}},false,queue);
  submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
  check({{consumer}},true,queue);
+ {
+  // A completed query can invalidate only the previous pose. Keep the two
+  // material draws mutually exclusive with both history and native fallback.
+  const auto testCmd=fake<VkCommandBuffer>(9615);
+  state.commands[testCmd]={device,TintCmd{pool}};
+  auto& cmd=state.commands.at(testCmd).second;
+  cmd.vertex[0]=native;cmd.vertex[2]=previous;
+  std::array<VkDrawIndexedIndirectCommand,5> data{};
+  cmd.skinGates=std::make_unique<SkinGateRecording>();
+  auto& rec=*cmd.skinGates;rec.catalog=dev.skinVersion;
+  rec.page=std::make_shared<SkinGatePage>();rec.page->mapped=data.data();
+  rec.page->gpu.buffer=fake<VkBuffer>(9616);
+  TintDraw plan;plan.bindings=5;plan.newVertex[0]=output;plan.newVertex[2]=old;
+  plan.deferredSkin={current,prior};plan.draws.resize(2);
+  plan.draws[0].range={2,3};plan.draws[0].instances.count=5;
+  plan.draws[1].range={5,6};plan.draws[1].instances.count=3;
+  assert(canResetSkinHistory(plan,cmd));
+  plan.draws[1].writesStorage=true;
+  assert(!canResetSkinHistory(plan,cmd));
+  plan.draws[1].writesStorage=false;
+  std::array<uint8_t,120> history{};
+  tracker.mapped(9531,0,history.size(),history.data());
+  // Executing the child again replaced the earlier bounded coverage.
+  past.coverage={0,3};
+  const SkinSubmitStamp stamp(tracker.skinHostEpoch.load());
+  submittedCommand(queue,parent,true,stamp);
+  submittedCommand(queue,first,true,stamp);
+  assert(prepareSkinGate(device,dev,cmd,plan,{true,9,2,0,0,0},0,0));
+  assert(rec.entries==5&&plan.historyAlternative&&data[3].firstIndex==2&&data[4].indexCount==6);
+  auto instances=[&](){
+   std::array<uint32_t,5> counts{};
+   for(size_t i=0;i<data.size();++i)counts[i]=data[i].instanceCount;
+   return counts;
+  };
+  assert((instances()==std::array<uint32_t,5>{2,0,0,0,0}));
+  resolveSkinSubmission(queue,{{testCmd}});
+  assert((instances()==std::array<uint32_t,5>{0,5,3,0,0}));
+  resolveSkinSubmission(queue,{{parent}},stamp.serial);
+  completeSkinQueries(device,poolTime,3,1);
+  resolveSkinSubmission(queue,{{first},{testCmd}});
+  assert((instances()==std::array<uint32_t,5>{0,0,0,5,3}));
+  restoreSkinGate(testCmd);
+  assert((instances()==std::array<uint32_t,5>{2,0,0,0,0}));
+  resolveSkinSubmission(queue,{{testCmd}}); // current pose also invalid
+  assert((instances()==std::array<uint32_t,5>{2,0,0,0,0}));
+  rec.gates.front().needs[1].required={0,4};
+  resolveSkinSubmission(queue,{{first},{testCmd}});
+  assert((instances()==std::array<uint32_t,5>{2,0,0,0,0}));
+  rec.gates.front().needs[1].required={};
+  resolveSkinSubmission(queue,{{first},{parent},{testCmd}});
+  assert((instances()==std::array<uint32_t,5>{0,5,3,0,0}));
+  state.commands.erase(testCmd);
+  tracker.unmapped(9531);
+  submittedCommand(queue,parent,true,tracker.skinHostEpoch.load());
+  submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ }
  completeSkinQueries(device,poolTime,1,2);
  check({{consumer}},false,queue); // one unknown index
  submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
@@ -6197,39 +7503,57 @@ using TestLookup=uintptr_t(*)(uintptr_t,uintptr_t);
 static TestLookup originalLookup;
 static uintptr_t framedLookup(uintptr_t a,uintptr_t b){return originalLookup(a,b)+7;}
 #endif
-static void framedLookupTrial(){
+static void framedLookupTrial(const std::vector<uint32_t>& frame,size_t call,const std::string& layout){
  const size_t page=size_t(sysconf(_SC_PAGESIZE));
  auto* code=static_cast<uint32_t*>(mmap(nullptr,page*2,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0));
  assert(code!=MAP_FAILED);
  // A compiler frame with one call and no other work. Both functions here
  // share our private test implementation of "return a+b", in opposite directions.
- const std::array<uint32_t,5> frame={0xa9bf7bfdu,0x910003fdu,0x94000006u,0xa8c17bfdu,0xd65f03c0u};
+ assert(frame.size()<=8&&call<frame.size());
  std::copy(frame.begin(),frame.end(),code);
  code[8]=0x8b010000u;code[9]=0xd65f03c0u;
- std::copy(frame.begin(),frame.end(),code+16);code[18]=0x97fffff6u;
+ std::copy(frame.begin(),frame.end(),code+16);code[16+call]=0x94000000u|(0x03ffffffu&uint32_t(8-16-int(call)));
  const auto targetAddress=reinterpret_cast<uintptr_t>(code+8);
  const LoaderEntry gi(code),gd(code+16);
  assert(gi.framed&&gd.framed&&gi.target==targetAddress&&gd.target==targetAddress);
- assert(gi.site==reinterpret_cast<uintptr_t>(code+2)&&gd.site==reinterpret_cast<uintptr_t>(code+18));
+ assert(gi.site==reinterpret_cast<uintptr_t>(code+call)&&gd.site==reinterpret_cast<uintptr_t>(code+16+call));
+ assert(gi.count==frame.size()&&gd.count==frame.size());
  for(size_t i=0;i<frame.size();++i){
   const uint32_t before=code[i];
-  code[i]=i==2?0x14000006u:0xd503201fu;
+  code[i]=i==call?frame[i]&0x7fffffffu:0xd503201fu;
   assert(!LoaderEntry(code).site);
   code[i]=before;
  }
- code[2]=0x94000000u;assert(!LoaderEntry(code).site);code[2]=frame[2];
- auto* truncated=code+page/4-3;
- std::copy_n(frame.begin(),3,truncated);
+ code[call]=0x94000000u;assert(!LoaderEntry(code).site);
+ code[call]+=uint32_t(frame.size()-1-call);assert(!LoaderEntry(code).site); // target inside epilogue
+ code[call]=frame[call];
  assert(mprotect(code+page/4,page,PROT_NONE)==0);
- assert(!LoaderEntry(truncated).site);
+ for(size_t n=1;n<frame.size();n++){
+  auto* edge=code+page/4-n;
+  std::copy_n(frame.begin(),n,edge);
+  assert(!LoaderEntry(edge).site);
+ }
+ if(frame[0]==0xd503233fu){
+  // A signature cannot be paired with an unsigned RET or B-key authentication.
+  for(uint32_t invalid:{0xd65f03c0u,0xd50323ffu,0xd65f0fffu}){
+   code[5]=invalid;assert(!LoaderEntry(code).site);
+  }
+  code[5]=frame[5];
+  auto* edge=code+page/4-6;
+  edge[5]=0xd65f0bffu; // RETAA fits exactly at the page boundary
+  assert(LoaderEntry(edge).site&&LoaderEntry(edge).count==6);
+  edge[0]=0xd503237fu;assert(!LoaderEntry(edge).site);
+  edge[5]=0xd65f0fffu;assert(LoaderEntry(edge).site);
+ }
  InstallTrace trace;trace.debug=true;std::string why;
  PageReservation stale;stale.reserve(code,code+16,true);assert(stale.page);
- ++code[2];
+ const size_t changed=call==2?call:frame.size()-1;
+ ++code[changed];
  assert(!stale.take(code,code+16,why,trace)&&std::string(trace.reservation)=="changed");
- code[2]=frame[2];
+ code[changed]=frame[changed];
  PageReservation early;early.reserve(code,code+16,true);
  auto* island=early.take(code,code+16,why,trace);assert(island);
- assert(trace.describe().find("gipa_layout=frame-bl gdpa_layout=frame-bl")!=std::string::npos);
+ assert(trace.describe().find("gipa_layout="+layout+" gdpa_layout="+layout)!=std::string::npos);
  Redirect a,b;
 #if defined(__aarch64__)
  void* replacement=reinterpret_cast<void*>(&framedLookup);
@@ -6242,13 +7566,13 @@ static void framedLookupTrial(){
  assert(isB(island[4])&&target(island[4],reinterpret_cast<uintptr_t>(island+4))==targetAddress);
  assert(isB(island[12])&&target(island[12],reinterpret_cast<uintptr_t>(island+12))==targetAddress);
  const int prior=patches;bool published=false;
- code[20]=0;
+ code[16+frame.size()-1]=0;
  assert(!patch(island,{&a,&b},why,trace,[&](){published=true;}));
- assert(patches==prior&&!published&&code[2]==frame[2]);
- code[20]=frame[4];
+ assert(patches==prior&&!published&&code[call]==frame[call]);
+ code[16+frame.size()-1]=frame.back();
  assert(patch(island,{&a,&b},why,trace,[&](){assert(patches==prior);published=true;}));
  assert(published&&patches==prior+2);
- for(size_t i:{0u,1u,3u,4u})assert(code[i]==frame[i]&&code[16+i]==frame[i]);
+ for(size_t i=0;i<frame.size();++i)if(i!=call)assert(code[i]==frame[i]&&code[16+i]==frame[i]);
 #if defined(__aarch64__)
  assert(mprotect(code,page,PROT_READ|PROT_EXEC)==0);
  __builtin___clear_cache(reinterpret_cast<char*>(code),reinterpret_cast<char*>(code)+page);
@@ -6257,7 +7581,7 @@ static void framedLookupTrial(){
   auto lookup=reinterpret_cast<TestLookup>(redirect->entry.address);
   for(uintptr_t i=0;i<1024;i++)assert(lookup(i,3*i)==4*i+7);
  }
- std::cout<<"Vulkan ARM64 framed calls: PASS (2048 calls, arguments and return values)\n";
+ std::cout<<"Vulkan ARM64 framed calls: PASS ("<<layout<<", 2048 calls, arguments and return values)\n";
 #endif
  assert(munmap(island,page)==0&&munmap(code,page*2)==0);
  std::cout<<"Vulkan framed lookups: PASS (signed targets, balanced frame, truncated entry and stale reservation)\n";
@@ -6286,17 +7610,23 @@ int main(){
  assert(!patch(island,{&a,&b},why,failed));
  assert(failed.describe()=="stage=patch gipa=patched gdpa=failed patch_rc=-7 result=failure");
  failPatchAt=-1;
- framedLookupTrial();
+ framedLookupTrial({0xa9bf7bfdu,0x910003fdu,0x94000006u,0xa8c17bfdu,0xd65f03c0u},2,"frame-bl");
+ // PACIASP with AUTIASP, and a BTI-prefixed PACIBSP with AUTIBSP.
+ framedLookupTrial({0xd503233fu,0xa9bf7bfdu,0x910003fdu,0x94000005u,0xa8c17bfdu,0xd50323bfu,0xd65f03c0u},3,"paciasp-frame-bl");
+ framedLookupTrial({0xd503245fu,0xd503237fu,0xa9bf7bfdu,0x910003fdu,0x94000004u,0xa8c17bfdu,0xd50323ffu,0xd65f03c0u},4,"pacibsp-frame-bl");
  std::cout<<"Vulkan install diagnostics: PASS (log levels, gap scan, fallback, errno, partial failure)\n";
 #ifdef GIBOX_VK_TINT
 #ifdef GIBOX_VK_SPIRV_VALIDATION
- publicShaderProofTrial();vertexRegexModuleTrial();
+ proceduralPanelTrial();imageArgumentTrial();publicShaderProofTrial();vertexRegexModuleTrial();pointProbeVertexTrial();
  materialCutoutTrial();
 #endif
+ blendOrderTrial();
  texFxOutlineLayerTrial();
  texFxCompositionRecordingTrial();
  texFxTransparencySpanTrial();
  shaderCaptureTrial();
+ diffuseAliasTrial();
+ companionHideTrial();
  livePixelBindingTrial();
  attachmentFallbackTrial();
  attachmentTargetTrial();
@@ -6313,6 +7643,7 @@ int main(){
  indirectRecordingTrial();
  recordedStoreTrial();
  texFxLifecycleTrial();
+ reflectedMaterialTrial();
  defaultLibraryPackTrial();
  publicRuntimeTrial();
  publicObservationTrial();
@@ -6323,12 +7654,13 @@ int main(){
  ordinaryTextureTrial();
  registryReloadTrial();
  partialTextureTrial();
- gpuLifetimeTrial();
+ descriptorPressureTrial();gpuLifetimeTrial();
  earlySkinTrial();
  renderKeyTrial();
  skinWorkTrial();
  skinDescriptorRangesTrial();
  skinBranchTrial();
+ skinMorphTrial();
  skinGateArgumentsTrial();
  immutableIniParamsTrial();
  selectedSkinVerticesTrial();
@@ -6337,6 +7669,7 @@ int main(){
  sharedAnimationTrial();
  animationFrameTrial();
  sharedBundleIniTrial();
+ presentLayerTrial();
  temporaryGroupBudgetTrial();
  publicUniformTrial();publicMaskTrial();publicResourcesTrial();
  publicRegionTrial();

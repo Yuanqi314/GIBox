@@ -43,6 +43,24 @@ struct UiRect {
  float left,top,right,bottom;
  bool contains(float x,float y)const{return x>=left&&x<right&&y>=top&&y<bottom;}
 };
+// A fixed-aspect panel and its controls share the same normalized canvas.
+// Only shrink the long axis and keep the edge nearest the panel anchored.
+struct UiCanvas {
+ float sx=1,sy=1,dx=0,dy=0;
+ static UiCanvas fit(UiRect r,unsigned w,unsigned h,unsigned texW,unsigned texH){
+  if(!w||!h||!texW||!texH||r.right<=r.left||r.bottom<=r.top)return {};
+  const float ratio=float(texW)/texH*(r.bottom-r.top)/(r.right-r.left)*float(h)/w;
+  if(!std::isfinite(ratio)||ratio<.5f||ratio>2.f||std::abs(1-ratio)<.02f)return {};
+  const auto anchor=[](float sum){return sum<.9f?0.f:sum>1.1f?1.f:.5f;};
+  if(ratio<1)return {ratio,1,anchor(r.left+r.right)*(1-ratio),0};
+  return {1,1/ratio,0,anchor(r.top+r.bottom)*(1-1/ratio)};
+ }
+ void inverse(migoto::Engine& engine)const{
+  auto& host=engine.host;
+  if(auto x=host.find("cursor_x");x!=host.end())x->second=(x->second-dx)/sx;
+  if(auto y=host.find("cursor_y");y!=host.end())y->second=(y->second-dy)/sy;
+ }
+};
 struct UiAction {
  UiRect rect;
  uint64_t target;

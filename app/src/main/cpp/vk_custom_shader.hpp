@@ -33,6 +33,31 @@ struct Resource {
          std::tie(base.dimension,base.depth,base.arrayed,base.multisampled,base.format);
  }
 };
+// A per-object Unity matrix may live in a combined Android uniform block.
+// Keep the actual descriptor aligned. Shift the consumer member, never the
+// descriptor offset (which may have a much larger minimum alignment).
+struct WorldUniform {
+ uint32_t set,binding,offset,offsetWord;
+};
+inline bool readsWorldColumns(const std::vector<uint32_t>& code,uint32_t variable){
+ std::map<uint32_t,uint32_t> constants;
+ unsigned columns=0;
+ for(size_t i=5;i<code.size();){
+  const auto* op=code.data()+i;
+  const unsigned n=*op>>16,kind=*op&65535;
+  if(!n||n>code.size()-i)return false;
+  if(kind==SpvOpConstant&&n==4)constants.emplace(op[2],op[3]);
+  if((kind==SpvOpAccessChain||kind==SpvOpInBoundsAccessChain)&&n>=4&&op[3]==variable){
+   if(n!=6||!constants.count(op[4])||constants.at(op[4])||!constants.count(op[5])||constants.at(op[5])>=4)return false;
+   columns|=1u<<constants.at(op[5]);
+  }
+  if((kind==SpvOpPtrAccessChain||kind==SpvOpInBoundsPtrAccessChain||kind==SpvOpLoad||kind==SpvOpCopyObject)
+     &&n>=4&&op[3]==variable)return false;
+  if(kind==SpvOpFunctionCall&&n>4&&std::find(op+4,op+n,variable)!=op+n)return false;
+  i+=n;
+ }
+ return columns==15;
+}
 struct Interface {
  using Slot=std::pair<unsigned,unsigned>;
  std::map<Slot,VkFormat> input,output;
@@ -41,6 +66,7 @@ struct Interface {
  std::set<SpvCapability> capabilities;
  std::set<std::string> extensions;
  std::array<uint32_t,3> localSize{};
+ std::optional<WorldUniform> world{};
 };
 inline Interface reflect(const std::vector<uint32_t>& code,const std::string& name,VkShaderStageFlagBits stage){
  require(code.size()>=5&&code.size()<=maxModuleBytes/4&&code[0]==0x07230203,"SPIR-V 文件无效");
@@ -55,6 +81,7 @@ inline Interface reflect(const std::vector<uint32_t>& code,const std::string& na
  const auto* entry=spvReflectGetEntryPoint(&source.module,name.c_str());
  require(entry&&unsigned(entry->shader_stage)==unsigned(stage),"SPIR-V 入口点或 Shader 阶段不匹配");
  Interface result;
+ bool ambiguousWorld=false;
  if(stage==VK_SHADER_STAGE_COMPUTE_BIT){
   require(entry->execution_mode_count==1&&entry->execution_modes[0]==SpvExecutionModeLocalSize,
           "Compute Shader 需要固定工作组尺寸");
@@ -104,6 +131,26 @@ inline Interface reflect(const std::vector<uint32_t>& code,const std::string& na
     default:throw std::runtime_error("Shader 需要暂不支持的描述符类型 "+std::to_string(type));
    }
    require(row.count&&row.count<=256,"不支持无固定长度的 Shader 描述符数组");
+   if(type==VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER&&row.count==1&&!ambiguousWorld){
+    const auto& block=row.block;
+    for(unsigned k=0;k<block.member_count;k++){
+     const auto& m=block.members[k];
+     if(!m.type_description||!(m.type_description->type_flags&SPV_REFLECT_TYPE_FLAG_FLOAT)||
+        m.numeric.scalar.width!=32||m.numeric.vector.component_count!=4||
+        m.array.dims_count!=1||m.array.stride!=16||m.array.dims[0]<4||m.offset%16||
+        m.offset>block.size||block.size-m.offset<64)continue;
+     const std::string_view member=m.name?m.name:"";
+     const bool sourceMatrix=stage==VK_SHADER_STAGE_VERTEX_BIT&&m.array.dims[0]==4&&
+       (member=="hlslcc_mtx4x4unity_ObjectToWorld"||member=="unity_ObjectToWorld");
+     const bool worldInput=stage==VK_SHADER_STAGE_COMPUTE_BIT&&set.set==0&&block.member_count==1&&
+       block.type_description&&block.type_description->type_name&&
+       std::string_view(block.type_description->type_name)=="WorldCB"&&m.offset==0&&
+       readsWorldColumns(code,row.spirv_id);
+     if(!sourceMatrix&&!worldInput)continue;
+     if(result.world){result.world.reset();ambiguousWorld=true;break;}
+     result.world=WorldUniform{set.set,row.binding,m.offset,m.word_offset.offset};
+    }
+   }
    const auto& image=row.image;
    const auto readOnly=SPV_REFLECT_DECORATION_NON_WRITABLE;
    Resource binding{type,row.count,row.block.size,unsigned(image.dim),image.depth,image.arrayed,image.ms,unsigned(image.image_format),
@@ -222,10 +269,48 @@ struct Stage {
  std::vector<uint32_t> code;
  Interface bindings;
  bool positiveViewport=false;
+ std::optional<int> quadRow{};
  std::optional<uint32_t> capturedHash{};
  std::shared_ptr<std::atomic<size_t>> capturedBytes;
  ~Stage(){if(capturedBytes){capturedBytes->fetch_sub(code.size()*4,std::memory_order_relaxed);}}
 };
+// Recognize procedural quads using offset.zw + uv * size.xy from the
+// same IniParams texel. Only inspect imported VS modules at load time.
+inline std::optional<int> quadParameterRow(const Stage& stage){
+ if(!stage.positiveViewport||!stage.bindings.input.empty())return {};
+ const auto binding=stage.bindings.resources.find({0,120});
+ if(binding==stage.bindings.resources.end()||!iniParamsBinding(binding->first.second,binding->second))return {};
+ try{
+  const regex::Module m(stage.code,"main",SpvExecutionModelVertex);
+  std::map<uint32_t,uint32_t> constants,loads,fetches,sizes,offsets,products;
+  uint32_t params=0;
+  bool vertexIndex=false;
+  std::optional<int> result;
+  for(const auto& x:m.instructions){
+   if(x.is(SpvOpDecorate,4)){
+    if(x[2]==SpvDecorationBuiltIn&&x[3]==SpvBuiltInVertexIndex)vertexIndex=true;
+    if(x[2]==SpvDecorationBinding&&x[3]==binding->first.second)params=x[1];
+   }else if(x.is(SpvOpConstant,4)){constants[x[2]]=x[3];}
+   else if(x.is(SpvOpLoad,4)&&x[3]==params){loads[x[2]]=x[3];}
+   else if((x[0]&65535)==SpvOpImageFetch&&loads.count(x[3])&&constants.count(x[4])){
+    fetches[x[2]]=constants.at(x[4]);
+   }else if(x.is(SpvOpVectorShuffle,7)&&x[3]==x[4]&&fetches.count(x[3])){
+    if(x[5]==0&&x[6]==1)sizes[x[2]]=fetches.at(x[3]);
+    if(x[5]==2&&x[6]==3)offsets[x[2]]=fetches.at(x[3]);
+   }else if(x.is(SpvOpFMul,5)){
+    for(unsigned k:{3u,4u})if(sizes.count(x[k]))products[x[2]]=sizes.at(x[k]);
+   }else if(x.is(SpvOpFAdd,5)){
+    for(unsigned k:{3u,4u}){
+     const auto a=offsets.find(x[k]),b=products.find(x[7-k]);
+     if(a==offsets.end()||b==products.end()||a->second!=b->second)continue;
+     if(a->second>INT32_MAX||(result&&unsigned(*result)!=a->second))return {};
+     result=int(a->second);
+    }
+   }
+  }
+  return vertexIndex?result:std::nullopt;
+ }catch(const std::runtime_error&){return {};}
+}
 using StagePtr=std::shared_ptr<const Stage>;
 inline void useTypedBufferViewFormats(std::vector<uint32_t>& code){
  for(size_t at=5;at<code.size();){
@@ -238,6 +323,90 @@ inline void useTypedBufferViewFormats(std::vector<uint32_t>& code){
   }
   at+=words;
  }
+}
+// Some mobile compilers crash while lowering a by-value image argument.
+// Keep the descriptor identity at the call site and load it in the callee.
+// This runs on imported modules before reflection, including cached packages.
+inline void normalizeShaderArguments(std::vector<uint32_t>& code,VkShaderStageFlagBits stage){
+ std::set<uint32_t> opaque;
+ bool needed=false;
+ for(size_t i=5;i<code.size();){
+  const unsigned n=code[i]>>16,op=code[i]&65535;
+  require(n&&n<=code.size()-i,"SPIR-V 参数指令长度无效");
+  if(n>=2&&(op==SpvOpTypeImage||op==SpvOpTypeSampler||op==SpvOpTypeSampledImage))opaque.insert(code[i+1]);
+  if(op==SpvOpFunctionParameter&&n==3&&opaque.count(code[i+1])){needed=true;break;}
+  i+=n;
+ }
+ if(!needed)return;
+ const auto execution=stage==VK_SHADER_STAGE_VERTEX_BIT?SpvExecutionModelVertex:
+                      stage==VK_SHADER_STAGE_FRAGMENT_BIT?SpvExecutionModelFragment:
+                      stage==VK_SHADER_STAGE_GEOMETRY_BIT?SpvExecutionModelGeometry:SpvExecutionModelGLCompute;
+ regex::Module module(code,"main",execution);
+ const auto& ops=module.instructions;
+ std::map<uint32_t,uint32_t> pointers,globals,origins;
+ std::map<std::vector<uint32_t>,uint32_t> types;
+ for(size_t i=module.types;i<module.function;++i){
+  const auto& x=ops[i];
+  if(x.is(SpvOpTypePointer,4)&&x[2]==SpvStorageClassUniformConstant&&opaque.count(x[3]))pointers[x[3]]=x[1];
+  if(x.is(SpvOpVariable,4)&&x[3]==SpvStorageClassUniformConstant)globals[x[2]]=x[1];
+  if((x[0]&65535)==SpvOpTypeFunction&&x.length>=3)types.emplace(std::vector<uint32_t>(x.words+2,x.words+x.length),x[1]);
+ }
+ regex::Module::Replacements edits;
+ regex::Module::Insertions after;
+ std::vector<uint32_t> declarations;
+ std::map<uint32_t,std::vector<unsigned>> arguments;
+ for(size_t i=module.function;i<ops.size();++i){
+  const auto& fn=ops[i];
+  if(!fn.is(SpvOpFunction,5))continue;
+  std::vector<uint32_t> signature{fn[1]},loads;
+  size_t j=i+1;
+  for(;j<ops.size()&&ops[j].is(SpvOpFunctionParameter,3);++j){
+   const auto& param=ops[j];
+   if(!opaque.count(param[1])){signature.push_back(param[1]);continue;}
+   const auto ptr=pointers.find(param[1]);
+   require(ptr!=pointers.end(),"Shader 纹理参数缺少 UniformConstant 指针类型");
+   arguments[fn[2]].push_back(unsigned(signature.size()+3));
+   signature.push_back(ptr->second);
+   const auto id=module.bounds++;
+   edits[{j,1}]=ptr->second;edits[{j,2}]=id;
+   origins[param[2]]=id;
+   loads.insert(loads.end(),{(4u<<16)|SpvOpLoad,param[1],param[2],id});
+  }
+  if(loads.empty())continue;
+  require(j<ops.size()&&ops[j].is(SpvOpLabel,2),"Shader 纹理参数缺少函数入口");
+  while(j+1<ops.size()){
+   const auto op=ops[j+1][0]&65535;
+   if(op!=SpvOpVariable&&op!=SpvOpLine&&op!=SpvOpNoLine)break;
+   ++j;
+  }
+  after.emplace(j,std::move(loads));
+  const auto [type,added]=types.try_emplace(signature,module.bounds);
+  if(added){
+   ++module.bounds;
+   declarations.insert(declarations.end(),{(uint32_t(signature.size()+2)<<16)|SpvOpTypeFunction,type->second});
+   declarations.insert(declarations.end(),signature.begin(),signature.end());
+  }
+  edits[{i,4}]=type->second;
+ }
+ for(size_t i=module.function;i<ops.size();++i){
+  const auto& x=ops[i];
+  if(x.is(SpvOpLoad,4)&&opaque.count(x[1])){
+   const auto global=globals.find(x[3]);
+   const auto ptr=pointers.find(x[1]);
+   if(global!=globals.end()&&ptr!=pointers.end()&&global->second==ptr->second)origins[x[2]]=x[3];
+  }
+  if(x.is(SpvOpCopyObject,4)&&origins.count(x[3]))origins[x[2]]=origins.at(x[3]);
+  if((x[0]&65535)!=SpvOpFunctionCall)continue;
+  const auto call=arguments.find(x[3]);
+  if(call==arguments.end())continue;
+  for(auto operand:call->second){
+   const auto origin=origins.find(x[operand]);
+   require(origin!=origins.end(),"Shader 纹理参数来源不确定，保留原版绘制");
+   edits[{i,operand}]=origin->second;
+  }
+ }
+ require(!arguments.empty(),"Shader 纹理参数布局无法验证");
+ code=module.rewrite({},declarations,{},after,edits);
 }
 struct Blend {
  struct Factors {VkBlendOp op;VkBlendFactor src,dst;};
@@ -263,6 +432,7 @@ struct Shader {
  uint64_t version=0;
  StagePtr vertex,fragment;
  StagePtr compute{};
+ StagePtr geometry{};
  VkShaderStageFlags disabledStages=0;
  State state;
  std::string reason;
@@ -345,8 +515,8 @@ inline State parseState(const migoto::Section& section){
   if(migoto::customShaderSetting(name)){values.try_emplace(name,migoto::lower(migoto::trim(line.val)));}
  }
  for(const auto& [key,value]:values){
-  if(key=="vs"||key=="ps"||key=="cs")continue;
-  if((key=="hs"||key=="ds"||key=="gs")&&value=="null")continue;
+  if(key=="vs"||key=="ps"||key=="cs"||key=="gs")continue;
+  if((key=="hs"||key=="ds")&&value=="null")continue;
   if(key=="max_executions_per_frame"&&migoto::descriptorNumber(value))continue;  // Enforced by CustomShaderRun.
   if(key=="blend_state_merge"){state.blendMerge=boolValue(value);}
   else if(key=="depth_stencil_state_merge"){state.depthMerge=boolValue(value);}
@@ -593,7 +763,7 @@ struct Variant {
 inline bool regexStageCandidate(const Shader& shader){
  // Extra descriptors on a replacement stage need a combined layout. Until
  // then only borrow the game's already-bound registers, confirmed by reflection.
- if(shader.disabledStages&(VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT))return false;
+ if(shader.geometry||shader.disabledStages&(VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT))return false;
  for(const auto& stage:{shader.vertex,shader.fragment}){
   if(stage)for(const auto& row:stage->bindings.resources){
    if(row.second.type==VK_DESCRIPTOR_TYPE_STORAGE_IMAGE||
@@ -647,7 +817,7 @@ inline void release(VkDevice device,const BuildApi& api,const Variant& variant){
 inline void validateDescriptorLimits(const PipelineLayout& layout,const std::vector<VkDescriptorSetLayoutBinding>& extra,
                                      const VkPhysicalDeviceLimits& limits){
  using Counts=std::array<uint64_t,6>; // Samplers, UBOs, SSBOs, sampled images, all resources, storage images.
- std::array<Counts,4> counts{};
+ std::array<Counts,5> counts{};
  auto add=[&](const auto& b){
   auto count=[&](Counts& total){
    const auto n=b.descriptorCount;
@@ -667,6 +837,7 @@ inline void validateDescriptorLimits(const PipelineLayout& layout,const std::vec
   if(b.stageFlags&VK_SHADER_STAGE_VERTEX_BIT){count(counts[1]);}
   if(b.stageFlags&VK_SHADER_STAGE_FRAGMENT_BIT){count(counts[2]);}
   if(b.stageFlags&VK_SHADER_STAGE_COMPUTE_BIT){count(counts[3]);}
+  if(b.stageFlags&VK_SHADER_STAGE_GEOMETRY_BIT){count(counts[4]);}
  };
  for(const auto& set:layout.sets){for(const auto& binding:set->bindings){add(binding);}}
  for(const auto& binding:extra){add(binding);}
@@ -679,6 +850,18 @@ inline void validateDescriptorLimits(const PipelineLayout& layout,const std::vec
  for(unsigned i=0;i<counts.size();i++){
   for(unsigned j=0;j<counts[i].size();j++){require(counts[i][j]<=(i?stageMax:setMax)[j],"新增描述符超过设备管线限制");}
  }
+}
+inline bool relocateWorld(const Stage& input,uint32_t offset,Stage& output){
+ const auto& source=input.bindings.world;
+ if(!source||offset%16||offset>16384-64||source->offsetWord>=input.code.size()||
+    source->offsetWord<4||input.code[source->offsetWord]!=0)return false;
+ const auto* op=input.code.data()+source->offsetWord-4;
+ if(op[0]!=((5u<<16)|SpvOpMemberDecorate)||op[2]!=0||op[3]!=SpvDecorationOffset)return false;
+ output.code=input.code;
+ output.code[source->offsetWord]=offset;
+ output.bindings=reflect(output.code,"main",VK_SHADER_STAGE_COMPUTE_BIT);
+ const auto resource=output.bindings.resources.find({source->set,source->binding});
+ return resource!=output.bindings.resources.end()&&resource->second.bytes>=offset+64;
 }
 inline Variant createCompute(VkDevice device,VkPhysicalDevice physical,const Stage& stage,const BuildApi& api){
  Variant out;
@@ -802,11 +985,89 @@ inline void validateIndependentColor(const RenderTargetLayout& target,const Inte
   require(alpha!=fragment.output.end(),"离屏 alpha-to-coverage 需要位置 0 的 Alpha 输出");
  }
 }
+// The game can finish its VS with gl_Position.y = -gl_Position.y for Vulkan.
+// An HLSL point GS reads the pre-conversion clip position as data and performs
+// its own Y conversion on emission. Bypass only a proven final in-place flip
+// in the private probe pipeline, leaving native draws and other outputs intact.
+inline std::vector<uint32_t> pointProbeVertex(const std::vector<uint32_t>& code,std::string_view entry){
+ std::optional<evidence::Flow> parsed;
+ try{parsed.emplace(code,entry,SpvExecutionModelVertex);}
+ catch(const std::runtime_error&){return {};}
+ const auto& vs=*parsed;
+ if(vs.exits.size()!=1||vs.end-vs.begin<7)return {};
+ const auto& ops=vs.instructions;
+ const auto& src=ops[vs.end-6];
+ const auto& load=ops[vs.end-5];
+ const auto& negate=ops[vs.end-4];
+ const auto& dst=ops[vs.end-3];
+ const auto& store=ops[vs.end-2];
+ if(!ops[vs.end-1].is(SpvOpReturn,1)||!store.is(SpvOpStore,3)||
+    !(src.is(SpvOpAccessChain,5)||src.is(SpvOpAccessChain,6))||!dst.is(SpvOpAccessChain,src.length)||
+    !std::equal(src.words+3,src.words+src.length,dst.words+3)||
+    !load.is(SpvOpLoad,4)||load[3]!=src[2]||!negate.is(SpvOpFNegate,4)||negate[3]!=load[2]||
+    store[1]!=dst[2]||store[2]!=negate[2])return {};
+ try{
+  const auto& base=vs.def(src[3]);
+  if(!base.is(SpvOpVariable,4)||base[3]!=SpvStorageClassOutput||vs.literal(src[src.length-1])!=1)return {};
+  if(src.length==5){
+   if(vs.decoration(src[3],SpvDecorationBuiltIn)!=SpvBuiltInPosition)return {};
+  }else{
+   const auto& ptr=vs.def(base[1]);
+   const auto member=vs.members.find({ptr[3],vs.literal(src[4]),SpvDecorationBuiltIn});
+   if(member==vs.members.end()||member->second!=SpvBuiltInPosition)return {};
+  }
+ }catch(const std::runtime_error&){return {};}
+ return vs.rewrite({},{},{},{},{{{vs.end-2,2},load[2]}});
+}
+// Point-input probes observe the native VS clip position. Their HLSL
+// register space is stage-local, even if the native VS already owns set 0.
+inline Stage pointGeometry(const Stage& src,unsigned set,const VkPhysicalDeviceLimits& limits){
+ require(set<8,"GS 缺少独立描述符集合");
+ Stage result;result.code=src.code;result.positiveViewport=src.positiveViewport;
+ bool points=false,strip=false;
+ unsigned vertices=0;
+ for(size_t i=5;i<result.code.size();){
+  auto* op=result.code.data()+i;
+  const unsigned n=op[0]>>16,kind=op[0]&65535;
+  require(n&&n<=result.code.size()-i,"GS 指令长度无效");
+  if(kind==SpvOpExecutionMode&&n>=3){
+   switch(op[2]){
+    case SpvExecutionModeInputPoints:points=true;break;
+    case SpvExecutionModeOutputTriangleStrip:strip=true;break;
+    case SpvExecutionModeInvocations:require(n==4&&op[3]==1,"GS 暂不支持多次调用");break;
+    case SpvExecutionModeOutputVertices:require(n==4,"GS 未声明输出容量");vertices=op[3];break;
+    default:throw std::runtime_error("GS 暂只支持点输入和三角带输出");
+   }
+  }
+  if(kind==SpvOpDecorate&&n==4&&op[2]==SpvDecorationDescriptorSet){
+   require(!op[3]||op[3]==set,"GS 描述符集合不兼容");op[3]=set;
+  }
+  i+=n;
+ }
+ require(points&&strip&&vertices&&vertices<=limits.maxGeometryOutputVertices,"GS 拓扑或输出顶点数不兼容");
+ result.bindings=reflect(result.code,"main",VK_SHADER_STAGE_GEOMETRY_BIT);
+ require(result.bindings.input.empty()&&result.bindings.constants.empty(),"GS 需要额外的顶点输入或推送常量");
+ const size_t components=4*(1+result.bindings.output.size());
+ require(components<=limits.maxGeometryOutputComponents&&components*vertices<=limits.maxGeometryTotalOutputComponents,
+         "GS 输出超过设备分量限制");
+ for(const auto& [slot,res]:result.bindings.resources){
+  require(slot.first==set&&((res.type==VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER)||iniParamsBinding(slot.second,res)),
+          "GS 暂只支持只读 Buffer 与 IniParams");
+ }
+ return result;
+}
+// A point probe keeps the native VS and emits positions from its custom GS.
+// Use the same condition when starting viewport capture and building the variant.
+inline bool needsPositiveViewport(const Stage* vertex,const Stage* geometry){
+ return (vertex&&vertex->positiveViewport)||(geometry&&geometry->positiveViewport);
+}
 inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independentBlend,const Graphics& game,
                       const std::vector<ShaderPtr>& stack,const BuildApi& api,const RenderTarget* target=nullptr,
                       bool standalone=false){
  try{
   require(api.createModule&&api.destroyModule&&api.createPipeline&&api.destroyPipeline,"缺少 Vulkan 管线入口");
+  const Stage* geometry=nullptr;
+  Stage remappedGeometry;
   const Stage* vertex=nullptr;
   const Stage* fragment=nullptr;
   const offset::Spec* move=nullptr;
@@ -827,7 +1088,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   const bool hasDepth=formats.depth!=VK_FORMAT_UNDEFINED,hasStencil=formats.stencil!=VK_FORMAT_UNDEFINED;
   const bool depthState=target?(hasDepth||hasStencil):game.depthPresent;
   bool blendOverride=false;
-  bool depthOverride=false;
+  bool depthOverride=false,explicitDepthOff=false;
   const auto dynamic=[&](std::initializer_list<VkDynamicState> states){
    for(const auto state:states)if(std::find(game.dynamicStates.begin(),game.dynamicStates.end(),state)!=game.dynamicStates.end())return true;
    return false;
@@ -872,6 +1133,8 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    require(shader&&shader->reason.empty(),"CustomShader 资源不可用");
    if(shader->vertex){vertex=shader->vertex.get();}
    if(shader->fragment){fragment=shader->fragment.get();}
+   if(shader->disabledStages&VK_SHADER_STAGE_GEOMETRY_BIT)geometry=nullptr;
+   if(shader->geometry)geometry=shader->geometry.get();
    mergeRegex(regexEffect,guardedCoverage,*shader);
    if(shader->offsetPatch){
     require(!move,"不可叠加重复的 Offset 顶点修改");
@@ -882,7 +1145,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
     require(!dynamic({VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE})&&
             (!assembly.primitiveRestartEnable||*s.topology==assembly.topology),"拓扑覆盖与原管线的动态拓扑或重启索引不兼容");
     const auto triangle=[](auto type){return type==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST||type==VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;};
-    require(*s.topology==assembly.topology||(triangle(*s.topology)&&triangle(assembly.topology)),
+    require((geometry&&*s.topology==VK_PRIMITIVE_TOPOLOGY_POINT_LIST)||*s.topology==assembly.topology||(triangle(*s.topology)&&triangle(assembly.topology)),
             "CustomShader 无法切换图元类别");
     assembly.topology=*s.topology;
    }
@@ -899,18 +1162,23 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    if(s.depthTouched){
     depthOverride=true;
     require((target||game.depthPresent)&&!extendedDynamic(),"深度或模板覆盖与游戏管线不兼容");
-    if(!s.depthMerge||s.stencilRead)
-     require(!dynamic({VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK}),"模板读取掩码覆盖与动态状态冲突");
-    if(!s.depthMerge||s.stencilWrite)
-     require(!dynamic({VK_DYNAMIC_STATE_STENCIL_WRITE_MASK}),"模板写入掩码覆盖与动态状态冲突");
-    if(!s.depthMerge||s.stencilRef)
-     require(!dynamic({VK_DYNAMIC_STATE_STENCIL_REFERENCE}),"模板参考值覆盖与动态状态冲突");
+    // A target without a stencil attachment cannot consume inherited dynamic stencil values.
+    // Keep the dynamic declarations intact. The merged state below still rejects stencil tests.
+    if(!target||hasStencil){
+     if(!s.depthMerge||s.stencilRead)
+      require(!dynamic({VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK}),"模板读取掩码覆盖与动态状态冲突");
+     if(!s.depthMerge||s.stencilWrite)
+      require(!dynamic({VK_DYNAMIC_STATE_STENCIL_WRITE_MASK}),"模板写入掩码覆盖与动态状态冲突");
+     if(!s.depthMerge||s.stencilRef)
+      require(!dynamic({VK_DYNAMIC_STATE_STENCIL_REFERENCE}),"模板参考值覆盖与动态状态冲突");
+    }
     if(!s.depthMerge){
+     explicitDepthOff=false;
      depth.depthTestEnable=VK_TRUE;depth.depthWriteEnable=VK_TRUE;depth.depthCompareOp=VK_COMPARE_OP_LESS;
      depth.stencilTestEnable=VK_FALSE;depth.depthBoundsTestEnable=VK_FALSE;
      depth.front=depth.back={VK_STENCIL_OP_KEEP,VK_STENCIL_OP_KEEP,VK_STENCIL_OP_KEEP,VK_COMPARE_OP_ALWAYS,255,255,0};
     }
-    if(s.depthEnable){depth.depthTestEnable=*s.depthEnable;}
+    if(s.depthEnable){depth.depthTestEnable=*s.depthEnable;explicitDepthOff=!*s.depthEnable;}
     if(s.depthWrite){depth.depthWriteEnable=*s.depthWrite;}
     if(s.depthCompare){depth.depthCompareOp=*s.depthCompare;}
     if(s.stencilEnable){depth.stencilTestEnable=*s.stencilEnable;}
@@ -999,6 +1267,8 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   }
   if(target){
    const auto readOnly=target->layout.readOnlyAspects;
+   // Evaluate the write mask after merging the full shader stack. A disabled test never writes depth.
+   if(explicitDepthOff){depth.depthWriteEnable=VK_FALSE;}
    require(!(readOnly&VK_IMAGE_ASPECT_DEPTH_BIT)||!depth.depthWriteEnable,
            "离屏管线将写入只读深度附件");
    if((readOnly&VK_IMAGE_ASPECT_STENCIL_BIT)&&depth.stencilTestEnable){
@@ -1068,7 +1338,18 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    patched.bindings=reflect(patched.code,entry,VK_SHADER_STAGE_FRAGMENT_BIT);
    fragment=&patched;
   }
-  if(vertex||fragment||target){
+  if(geometry){
+   require(api.features.geometryShader&&api.properties&&physical,"游戏 Vulkan 设备未启用 Geometry Shader");
+   require(!standalone&&!vertex&&fragment&&!regexEffect&&assembly.topology==VK_PRIMITIVE_TOPOLOGY_POINT_LIST&&
+           !dynamic({VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY})&&!assembly.primitiveRestartEnable,
+           "GS 需要原版 VS、固定点列表及匹配的自定义 PS");
+   VkPhysicalDeviceProperties props{};api.properties(physical,&props);
+   remappedGeometry=pointGeometry(*geometry,appendSet,props.limits);
+   geometry=&remappedGeometry;
+   Interface allowed;allowed.capabilities={SpvCapabilityGeometry,SpvCapabilityShader};
+   checkBindings(geometry->bindings,allowed,VK_SHADER_STAGE_GEOMETRY_BIT,appendSet,extra,api.features);
+  }
+  if(vertex||fragment||geometry||target){
    Interface standaloneInterface;
    if(standalone){standaloneInterface.capabilities.insert(SpvCapabilityShader);}
    const auto& oldVS=standalone?standaloneInterface:game.stages[0].bindings();
@@ -1083,7 +1364,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
    }
    const auto& vs=vertex?vertex->bindings:oldVS;
    const auto& ps=fragment?fragment->bindings:oldPS;
-   require(subset(ps.input,vs.output),"VS / PS 阶段接口不兼容");
+   require(subset(ps.input,geometry?geometry->bindings.output:vs.output),"VS / GS / PS 阶段接口不兼容");
    if(target)validateIndependentColor(target->layout,ps,blends,samples.alphaToCoverageEnable,fragment?nullptr:&game.attachments);
   }
   struct LayoutOwner {
@@ -1125,15 +1406,18 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   struct Modules {
    VkDevice device;
    const BuildApi& api;
-   std::array<VkShaderModule,2> handles{};
+   std::array<VkShaderModule,3> handles{};
    ~Modules(){for(auto handle:handles){if(handle){api.destroyModule(device,handle,nullptr);}}}
   } modules{device,api};
-  std::array<VkPipelineShaderStageCreateInfo,2> stages{};
+  std::array<VkPipelineShaderStageCreateInfo,3> stages{};
   std::array<VkSpecializationInfo,2> specialization{};
   for(unsigned i=0;i<2;i++){
    const auto& original=game.stages[i];
    const auto* replacement=i?fragment:vertex;
-   const auto& code=(replacement?replacement:original.module.get())->code;
+   const auto& source=(replacement?replacement:original.module.get())->code;
+   std::vector<uint32_t> probe;
+   if(!i&&geometry&&geometry->positiveViewport)probe=pointProbeVertex(source,original.entry);
+   const auto& code=probe.empty()?source:probe;
    if(code.empty())throw std::runtime_error("缺少原版 SPIR-V");
    VkShaderModuleCreateInfo info{};
    info.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;info.codeSize=code.size()*4;info.pCode=code.data();
@@ -1144,6 +1428,13 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
     specialization[i]={uint32_t(original.entries.size()),original.entries.data(),original.specialization.size(),original.specialization.data()};
     stages[i].pSpecializationInfo=&specialization[i];
    }
+  }
+  if(geometry){
+   VkShaderModuleCreateInfo info{};
+   info.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;info.codeSize=geometry->code.size()*4;info.pCode=geometry->code.data();
+   require(api.createModule(device,&info,nullptr,&modules.handles[2])==VK_SUCCESS,"Vulkan 拒绝几何着色器");
+   stages[2].sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+   stages[2].stage=VK_SHADER_STAGE_GEOMETRY_BIT;stages[2].module=modules.handles[2];stages[2].pName="main";
   }
   auto state=game.state;
   if(added.setup.layout){state.layout=added.setup.layout;}
@@ -1160,7 +1451,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   }
   auto viewport=game.viewport;viewport.pViewports=game.viewports.empty()?nullptr:game.viewports.data();
   std::vector<VkViewport> corrected;
-  if(vertex&&vertex->positiveViewport){
+  if(needsPositiveViewport(vertex,geometry)){
    if(dynamic({VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT})){added.setup.viewportWithCount=true;}
    else if(dynamic({VK_DYNAMIC_STATE_VIEWPORT})){
     require(viewport.viewportCount&&viewport.viewportCount<=32,"动态视口数量超出支持范围");
@@ -1177,7 +1468,7 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   samples.pSampleMask=sampleMask.empty()?nullptr:sampleMask.data();
   blend.attachmentCount=uint32_t(blends.size());
   blend.pAttachments=blends.empty()?nullptr:blends.data();
-  state.stageCount=stages.size();state.pStages=stages.data();state.pVertexInputState=&input;state.pInputAssemblyState=&assembly;
+  state.stageCount=geometry?3:2;state.pStages=stages.data();state.pVertexInputState=&input;state.pInputAssemblyState=&assembly;
   state.pViewportState=&viewport;state.pRasterizationState=&raster;state.pMultisampleState=&samples;
   state.pDepthStencilState=depthState?&depth:nullptr;state.pColorBlendState=&blend;
   state.pDynamicState=game.dynamicStates.empty()?nullptr:&dyn;

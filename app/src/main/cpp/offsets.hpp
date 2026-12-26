@@ -21,6 +21,12 @@ inline bool allocVerified=true;
 inline uintptr_t managerActive=0xc4e;
 // Native Mesh -> shared data, from get_vertexCount, get_subMeshCount and get_bindposes.
 inline uintptr_t meshData=0x48;
+// GDLOOHGGLFB.IMOMFDPKKKH() reads from the same static storage as manager.
+// Zero disables scene distance on clients with an unverified profile layout.
+inline uintptr_t streamingProfileSlot=0;
+// JFNAFMMNDLP fields differ across clients, even though the method signatures match.
+struct SectorLayout {uintptr_t limit=0,state=0,distance=0;};
+inline SectorLayout sector;
 // The entity manager: *(base + manager) + managerSlot (7.1: 0x159c1638, 0x8c00). Read from the 7.2 accessor that
 // returns it, NKIIBJKODNH.POKJNBEFKHA() at 0xc887d04 (7.1: AHJIDBJFIJE.MKFJCCPNOAC()):
 // ADRP X8, 0x15809000; MOV W9, #0x9070; LDR X8, [X8, #0x5a0]; LDR X0, [X8, X9]; RET.
@@ -131,7 +137,7 @@ enum Offset:uintptr_t {
  componentByName=0x9577674,lodPause=0x1352d114,lodResume=0x1352d11c,lodSelfPaused=0x1352d120,lodCurrent=0x1352d074,
  // Optional 7.3 APIs. The legacy CN profile uses the keys themselves as RVAs.
  avatarLodShift=notFound+1,lodGroups,lodCount,lodAt,lodSet,lodApply,lodImmediate,
- objectGetType,arrayCreate,arraySet,lodShiftGroup,
+ objectGetType,arrayCreate,arraySet,lodShiftGroup,sectorUpdate,sectorDecision,
  // JDIIHHFJKBM.AAKKKEMMMCA(this, ulong key, bool success, uint handle, GameObject asset, MethodInfo*): the game's async
  // model hand-off. In handoff-20377 (7 hand-offs, 5 characters, party screen / detail page) the asset arrived as an
  // inactive GameObject whose SkinnedMeshRenderers already had Mesh, materials and bones, on the Tick thread, and nothing
@@ -196,7 +202,7 @@ inline CodeCheck bindChecks[]={{lodBind,"ff8304d1e9230b6dfd7b0ca9fc6f0da9"},{mes
 //  lodBind 0x584fc98, meshBones 0x579c768: the CN entry bytes, the hits nearest to where the pairs put them (14 and 11 bytes
 //  off), 0xb3530 apart exactly as in CN; the hooks still check these 16 bytes before installing.
 struct Profile {const char* buildId;const char* pending;uintptr_t managerActive,managerSlot,entityVisual,visualRenderers;
- std::vector<uint16_t> managerLists,managerIds,entityIds;std::vector<std::pair<Offset,uintptr_t>> rvas;std::vector<std::pair<Offset,const char*>> checks;uintptr_t synthesisHud=0x4f0,meshData=0x48;};
+ std::vector<uint16_t> managerLists,managerIds,entityIds;std::vector<std::pair<Offset,uintptr_t>> rvas;std::vector<std::pair<Offset,const char*>> checks;uintptr_t synthesisHud=0x4f0,meshData=0x48,streamingProfileSlot=0;SectorLayout sector{};};
 inline const Profile& globalProfile(){static const Profile p{"32f920af1fd831959a440d294fa996a09657afb8","",0xc4e,0x90e0,0xc8,0x68,
  {0x18,0x28,0x90,0xb0,0xf8,0x110,0x128,0x158,0x1a8,0x1b8,0x1d0,0x1e8},{0x238,0x254,0x260,0x27c,0x2c4},
  {0x368,0x36c,0x384,0x3ec,0x404,0x428,0x440,0x458,0x460,0x484,0x48c,0x4d8},
@@ -251,18 +257,20 @@ inline Profile makeProfile73(bool global){
   {0x20,0x40,0x48,0x88,0xa0,0xb0,0xf8,0x108,0x150,0x188,0x190,0x210},
   {0x230,0x248,0x298,0x2ac,0x2d8},
   {0x3a0,0x3d4,0x3d8,0x3ec,0x428,0x44c,0x45c,0x468,0x4a4,0x4bc,0x4ec,0x514},
-  {},{},0x340,0x70}:Profile{
+  {},{},0x340,0x70,0xaae0,{0x158,0x164,0x180}}:Profile{
   "4747e8f0e2caf1134bc77e435e18a0580ca09b51","",0,0x9200,0x2f0,0x68,
   {0x70,0x80,0x88,0x90,0xa0,0xb0,0xf8,0x128,0x158,0x190,0x1f0,0x208},
   {0x258,0x25c,0x26c,0x2d0,0x2dc},
   {0x364,0x368,0x370,0x3dc,0x474,0x4c0,0x4c4,0x4d8,0x4e0,0x510,0x514,0x518},
-  {},{},0x368,0x70};
+  {},{},0x368,0x70,0xa9d0,{0x140,0x174,0x178}};
  // Native entries from the matching ELF images. Callers of FindObjectsOfType
  // obtain their Type via typeObject, which calls classFromType with the type enum
  // at +0xa. Texture2D and MaterialPropertyBlock constructors follow objectNew.
  // FindObjectsOfType itself tail-calls findObjectsNative with mode 1.
  static constexpr struct {Offset key;uintptr_t cn,global;} entries[]={
   {manager,                0x15cce5e8, 0x15d04f28},
+  {sectorUpdate,           0x0adf2620, 0x0b2bc944},
+  {sectorDecision,         0x0adf49d0, 0x0b2bc12c},
   {typeObject,             0x044e12b0, 0x044e3690},
   {classFromType,          0x044e2290, 0x044e4660},
   {objectNew,              0x044ec5ac, 0x044ee958},
@@ -386,6 +394,7 @@ inline bool select(const std::string& id){
  if(!selected)return false;
  const auto& p=*selected;
  buildId=p.buildId;pendingRequired=p.pending;managerActive=p.managerActive;managerSlot=p.managerSlot;entityVisual=p.entityVisual;visualRenderers=p.visualRenderers;
+ streamingProfileSlot=p.streamingProfileSlot;sector=p.sector;
  meshData=p.meshData;synthesisHud=p.synthesisHud;managerLists=p.managerLists;managerIds=p.managerIds;entityIds=p.entityIds;
  auto& t=table();t.clear();for(const auto& r:p.rvas)t.push_back({uintptr_t(r.first),r.second});
  std::sort(t.begin(),t.end());

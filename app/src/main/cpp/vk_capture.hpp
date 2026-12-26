@@ -386,6 +386,12 @@ struct ShaderDrawSample {
  std::string computeEntry{};
  std::shared_ptr<const std::vector<uint32_t>> compute{};
  std::optional<EvidenceCall> evidence{};
+ struct ProbeContext {
+  bool geometryEnabled=false;
+  enum Depth { Unknown, Empty, Bound } depth=Unknown;
+  uint32_t format=0,usage=0,samples=0,width=0,height=0,layout=0;
+ };
+ std::optional<ProbeContext> probe{};
 };
 enum class SkinMiss : unsigned {DrawRange,Ambiguous,Graphics,SkinOutput,Bones,Resources,Pose,VertexBindings,Material,ComputeDescriptors,Logic,PoseOrder,InputEvidence,PaletteLayout,OutputBudget,OutputAllocation,SkinSet,Total};
 enum class SkinHostReject : unsigned {Untracked,Wait,Mapping,Sync,Fence,Query,Total};
@@ -421,7 +427,7 @@ SkinChoiceEdits skinChoiceEditsOf(const Json& doc){
  return edits;
 }
 struct LogicPersist {std::string main;std::map<std::string,float> values;std::map<std::string,uint64_t> appEdits{};std::string trace{};};
-struct SkinKey {std::string mod,section;size_t file=0;int select=-1,hold=0;bool back=false;uint64_t seq=0,expires=0;};
+struct SkinKey {std::string mod,section;size_t file=0;int select=-1,hold=0;bool back=false;uint64_t seq=0,expires=0;bool debug=false;};
 struct LogicKeyState {std::string name;int current=-1;bool active=false,matches=false;size_t file=0;int available=-1,choices=-1;};
 struct ModelLogicStatus {std::vector<LogicKeyState> keys;std::map<std::string,int> variables;uint64_t seq=0;std::string result{};};
 inline constexpr uint32_t paimonBodyHash=0x5b4cdc9cu;
@@ -458,33 +464,248 @@ inline bool mainTextureBinding(const uint32_t* code,size_t words){
  const auto slot=namedTextureSlot(code,words,{"_MainTex"});
  return slot&&slot->set==0&&slot->binding==0;
 }
-using MaterialTextureSlots=std::array<std::optional<ResourceSlot>,4>;
+// Two bits per PS binding, in binding order. This is a material routing key,
+// never a PC shader identity or a filter for unrelated INI expressions.
+// D/L/N/ramp retain their original indices. The two GIMI effect inputs are
+// independent of the shadow ramp and never participate in standard permutations.
+struct MaterialTextureSlots:std::array<std::optional<ResourceSlot>,6>{
+ const auto& named(size_t role)const{return (*this)[role<3?role:role+1];}
+ bool inferredNormal=false;
+ void invalidateRoute(){
+  if(inferredNormal)(*this)[2].reset();
+  inferredNormal=false;order=0;(*this)[4].reset();(*this)[5].reset();
+ }
+ uint32_t order=0;
+ uint32_t requiredImages()const{
+  uint32_t mask=0;
+  for(uint32_t bits=order,i=0;bits;bits>>=2,++i)if(bits&3)mask|=1u<<i;
+  return mask;
+ }
+};
+// The packaged normal family takes XZ from the base UV, then XYZ at the
+// same UV and two complementary offsets. Only consider an unnamed sampler
+// with this complete data flow. A high binding or four reads alone say nothing.
+struct PackedNormalReads {
+ uint32_t base=0,offset=0;
+ unsigned reads=0,pattern=0;
+ void load(const uint32_t* op,size_t left){
+  constexpr auto instruction=[](unsigned words,unsigned opcode){return (words<<16)|opcode;};
+  const auto step=reads++;
+  if(step>=4||left<(step?28u:27u)||op[0]!=instruction(4,61))return;
+  const auto* coord=op+4;
+  const auto* uv=coord+4;
+  const auto* sample=uv+7;
+  const auto* value=sample+5;
+  if(coord[0]!=instruction(4,61)||uv[0]!=instruction(7,79)||uv[3]!=coord[2]||uv[4]!=coord[2]||
+     sample[0]!=instruction(5,87)||sample[3]!=op[2]||sample[4]!=uv[2]||
+     value[0]!=instruction(step?8:7,79)||value[3]!=sample[2]||value[4]!=sample[2]||
+     value[5]!=0||value[6]!=(step?1u:2u)||(step&&value[7]!=2))return;
+  if(step<2){
+   if(!step)base=coord[3];
+   if(!base||base!=coord[3]||uv[5]!=0||uv[6]!=1)return;
+  }else if(step==2){
+   offset=coord[3];
+   if(uv[5]==2&&uv[6]==0)pattern=1;
+   else if(uv[5]==0&&uv[6]==2)pattern=2;
+   else return;
+  }else if(!offset||offset!=coord[3]||uv[5]!=(pattern==1?1u:3u)||uv[6]!=(pattern==1?3u:1u))return;
+  valid++;
+ }
+ unsigned valid=0;
+};
 inline MaterialTextureSlots materialTextureSlots(const uint32_t* code,size_t words){
- return {namedTextureSlot(code,words,{"_MainTex"}),
-         namedTextureSlot(code,words,{"_LightMapTex","_LightMap","_LightmapTex","_Lightmap"}),
-         namedTextureSlot(code,words,{"_BumpMap","_NormalMap","_BaseNormalMap","_NormalTex"}),
-         namedTextureSlot(code,words,{"_ShadowRamp","_ShadowRampTex","_RampTex"})};
+ MaterialTextureSlots out{};
+ if(!code||words<5||words>(1u<<18)||code[0]!=0x07230203u)return out;
+ struct Field{
+  uint32_t id=0,set=~0u,binding=~0u;
+  bool ambiguous=false,sampled=false;
+  std::optional<ResourceSlot> slot()const{
+   if(!id||ambiguous||set>=8||binding==~0u)return {};
+   return ResourceSlot{ResourceKind::Texture,set,binding};
+  }
+ };
+ // SPIR-V orders names before annotations and types before their users.
+ // Collect all material roles together, once per module.
+ std::array<Field,8> fields{};
+ struct Candidate {Field field;PackedNormalReads taps;};
+ std::array<Candidate,16> candidates{};
+ size_t count=0,namesEnd=5;
+ uint32_t entry=0;
+ bool inEntry=false,probe=false,overflow=false;
+ bool fragment=false,unsupported=false,bump=false;
+ std::array<uint32_t,8> images{},combined{},pointers{};
+ auto insert=[&](auto& ids,uint32_t id){
+  auto free=std::find(ids.begin(),ids.end(),0u);
+  if(free==ids.end()||!id)unsupported=true;else *free=id;
+ };
+ auto contains=[](const auto& ids,uint32_t id){return id&&std::find(ids.begin(),ids.end(),id)!=ids.end();};
+ for(size_t i=5;i<words;){
+  const auto* op=code+i;
+  const size_t n=op[0]>>16;
+  if(!n||n>words-i)return {};
+  switch(op[0]&0xffff){
+   case 15: // OpEntryPoint
+    if(fragment||n<5||op[1]!=4||std::memcmp(op+3,"main",5))unsupported=true;
+    else{fragment=true;entry=op[2];}
+    break;
+   case 5:if(n>=3){
+    namesEnd=i+n;
+    const char* text=reinterpret_cast<const char*>(op+2);
+    const auto end=static_cast<const char*>(std::memchr(text,0,(n-2)*4));
+    if(!end)return {};
+    const std::string_view name(text,size_t(end-text));
+    unsigned role=0;
+    if(name=="_MainTex")role=0;
+    else if(name=="_LightMapTex"||name=="_LightMap"||name=="_LightmapTex"||name=="_Lightmap")role=1;
+    else if(name=="_BumpMap"||name=="_NormalMap"||name=="_BaseNormalMap"||name=="_NormalPackageMap"){role=2;bump=name=="_BumpMap";}
+    else if(name=="_ShadowRamp"||name=="_ShadowRampTex"||name=="_RampTex")role=3;
+    else if(name=="_NormalTex")role=4;
+    else if(name=="_NyxStateOutlineNoise")role=5;
+    else if(name=="_NyxStateOutlineColorRamp")role=6;
+    else if(name=="_TempNyxStatePaintMaskTex")role=7;
+    else break;
+    auto& f=fields[role];
+    if(!op[1]||(f.id&&f.id!=op[1]))f.ambiguous=true;
+    f.id=op[1];
+   }break;
+   case 71:if(n==4&&(op[2]==33||op[2]==34)){
+    probe=fragment&&!unsupported&&fields[0].id&&fields[1].id&&!fields[2].id&&!fields[4].id;
+    if(probe){
+     size_t j=0;
+     while(j<count&&candidates[j].field.id!=op[1])++j;
+     if(j==candidates.size())overflow=true;
+     else{
+      if(j==count)++count;
+      auto& f=candidates[j].field;f.id=op[1];
+      auto& dst=op[2]==33?f.binding:f.set;
+      if(dst!=~0u&&dst!=op[3])f.ambiguous=true;
+      dst=op[3];
+     }
+    }
+    for(auto& f:fields)if(f.id&&op[1]==f.id){
+     auto& value=op[2]==33?f.binding:f.set;
+     if(value!=~0u&&value!=op[3])f.ambiguous=true;
+     value=op[3];
+    }
+   }break;
+   case 74:case 75:unsupported=true;break; // grouped decorations
+   case 25:if(n>=9&&op[3]==1&&!op[5]&&!op[6]&&op[7]==1)insert(images,op[1]);break;
+   case 27:if(n==3&&contains(images,op[2]))insert(combined,op[1]);break;
+   case 32:if(n==4&&!op[2]&&contains(combined,op[3]))insert(pointers,op[1]);break;
+   case 59:if(n>=4&&!op[3]&&contains(pointers,op[1])){
+    for(auto& f:fields)if(f.id==op[2])f.sampled=true;
+    for(size_t j=0;j<count;++j)if(candidates[j].field.id==op[2])candidates[j].field.sampled=true;
+   }break;
+   case 54:inEntry=probe&&!overflow&&n==5&&entry&&op[2]==entry;break;
+   case 56:inEntry=false;break;
+   case 61:if(inEntry&&n>=4&&contains(combined,op[1])){
+    for(size_t j=0;j<count;++j)if(candidates[j].field.id==op[3])candidates[j].taps.load(op,words-i);
+   }break;
+  }
+  i+=n;
+ }
+ for(unsigned i=0;i<4;++i)out[i]=fields[i].slot();
+ // _NormalTex can be an additional effect texture alongside _BumpMap.
+ // Accept both only with a proven primary triple and a separate auxiliary slot.
+ const auto auxiliary=fields[4].slot();
+ if(!fields[2].id){out[2]=auxiliary;fields[2]=fields[4];}
+ const bool dual=auxiliary&&out[2]&&auxiliary->binding!=out[2]->binding;
+ const auto unverified=[&](){
+  if(fields[4].id&&fields[2].id!=fields[4].id)out[2].reset();
+  return out;
+ };
+ if(!fragment||unsupported||(!out[0]&&!out[2]))return unverified();
+ for(unsigned i=0;i<3;++i)if(fields[i].id&&!out[i])return unverified();
+ if(fields[4].id&&fields[2].id!=fields[4].id&&
+    (!dual||!bump||!out[0]||!out[1]||out[2]->binding>=3||!fields[4].sampled||
+     auxiliary->set||auxiliary->binding<3))return unverified();
+ uint32_t order=0;
+ for(unsigned i=0;i<3;i++){
+  if(!out[i])continue;
+  const auto& slot=*out[i];
+  if(!fields[i].sampled||slot.set||slot.binding>=16||(order&(3u<<(slot.binding*2))))return unverified();
+  order|=(i+1u)<<(slot.binding*2);
+ }
+ if(out[3]&&!out[3]->set&&out[3]->binding<16&&(order&(3u<<(2*out[3]->binding))))return unverified();
+ // Keep the named LD pair as anchors. Reject aliases, competing candidates,
+ // other named resources and specialized pipelines. No per-draw shader scan.
+ if(probe&&!overflow&&order==6){
+  const Field* unique=nullptr;
+  for(size_t j=0;j<count;++j){
+   const auto& c=candidates[j];
+   if(!c.field.sampled||!c.field.slot()||c.field.set||c.field.binding<3||c.field.binding>=16||
+      c.taps.reads!=4||c.taps.valid!=4)continue;
+   if(unique){unique=nullptr;break;}
+   unique=&c.field;
+  }
+  if(unique){
+   bool unnamed=true;
+   for(size_t i=5;i<namesEnd;i+=code[i]>>16){
+    if((code[i]&65535)==5&&(code[i]>>16)>=3&&code[i+1]==unique->id&&code[i+2]){unnamed=false;break;}
+   }
+   for(size_t j=0;j<count;++j){
+    const auto& f=candidates[j].field;
+    if(f.id!=unique->id&&!f.set&&f.binding==unique->binding)unnamed=false;
+   }
+   if(unnamed){
+    out[2]=unique->slot();out.inferredNormal=true;
+    order|=3u<<(unique->binding*2);
+   }
+  }
+ }
+ out.order=order;
+ // The outline pass reads the colour ramp. On a shaded surface only
+ // the paint mask is the tattoo input. Leave its native ramp untouched.
+ auto effects=out.requiredImages();
+ if(out[3]&&!out[3]->set&&out[3]->binding<16)effects|=1u<<out[3]->binding;
+ const auto extra=[&](unsigned i){
+  auto slot=fields[i].slot();
+  if(!slot||!fields[i].sampled||slot->set||slot->binding>=16||(effects&(1u<<slot->binding)))return false;
+  effects|=1u<<slot->binding;
+  return true;
+ };
+ if(extra(5)&&extra(6)&&out[0]){
+  if(!out[1]&&!out[2]&&!fields[7].id)out[4]=fields[6].slot();
+  else if(out[1]&&extra(7))out[5]=fields[7].slot();
+ }
+ return out;
 }
 
 // The buffers, memory bindings and host mappings needed to find index data in CPU memory: a staging buffer copied
 // into an index buffer (read when the copy is recorded), or an index buffer in mapped memory (read at its first bind).
 struct RenderPerf {
  using Clock=std::chrono::steady_clock;
- enum Time { Resources,Ini,Plan,LockWait,LockHeld,Unity,Submit,MappedCompare,TimeCount };
+ enum Time { Resources,Ini,Plan,LockWait,LockHeld,Unity,Submit,MappedCompare,DrawMatch,BufferTrack,SkinDispatch,SkinInput,Descriptor,Upload,GpuSkin,GpuDraw,TimeCount };
  enum Count { CrcCalls,CrcBytes,CrcNs,MappedEqual,MappedResourceEqual,MappedCompareBytes,SkinHit,SkinMiss,SkinUnmatched,
-              DrawHit,DrawMiss,DrawBinding,DrawContent,DrawOverflow,CountCount };
+              DrawHit,DrawMiss,DrawBinding,DrawContent,DrawOverflow,Uploads,UploadBytes,SkinJobs,SkinVertices,DrawCalls,DrawIndices,PositionSkipped,CountCount };
  std::atomic<bool> enabled{false};
  std::array<std::atomic<uint64_t>,CountCount> counts{};
  std::array<std::atomic<uint64_t>,TimeCount> samples{},times{};
  std::array<std::atomic<uint64_t>,513> frames{};
- std::atomic<uint64_t> previousPresent{0},frameNs{0};
+ std::atomic<uint64_t> previousPresent{0},frameNs{0},session{0};
+ bool replacing=false; // configuration and reporting run on the control thread
+ void configure(bool on,bool active){
+  if(enabled.load(std::memory_order_relaxed)==on&&replacing==active)return;
+  enabled.store(false,std::memory_order_relaxed);
+  session.fetch_add(1,std::memory_order_relaxed);
+  previousPresent=0;frameNs=0;
+  for(auto& value:counts)value=0;
+  for(auto& value:samples)value=0;
+  for(auto& value:times)value=0;
+  for(auto& value:frames)value=0;
+  replacing=active;
+  enabled.store(on,std::memory_order_relaxed);
+ }
  static uint64_t nanos(){return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();}
  void count(Count id,uint64_t value=1){
   if(enabled.load(std::memory_order_relaxed)){counts[id].fetch_add(value,std::memory_order_relaxed);}
  }
+ static constexpr unsigned interval(Time id){
+  return id==Unity||id==Upload||id==SkinInput||id==Descriptor||id==MappedCompare||id==Ini?1:64;
+ }
  bool sample(Time id)const{
   static thread_local std::array<unsigned,TimeCount> sequence{};
-  return enabled.load(std::memory_order_relaxed)&&(!(sequence[id]++&63u)||id==Unity);
+  return enabled.load(std::memory_order_relaxed)&&(interval(id)==1||!(sequence[id]++&63u));
  }
  void duration(Time id,uint64_t ns){
   samples[id].fetch_add(1,std::memory_order_relaxed);times[id].fetch_add(ns,std::memory_order_relaxed);
@@ -504,9 +725,10 @@ struct RenderPerf {
  }
  std::string report(){
   constexpr const char* names[]={"mapped_crc_calls","mapped_crc_bytes","mapped_crc_ns","mapped_unchanged","mapped_resource_unchanged","mapped_compare_range_bytes",
-   "skin_cache_hit","skin_cache_miss","skin_unmatched","draw_cache_hit","draw_cache_miss","draw_binding_changed","draw_resource_changed","draw_overflow"};
+   "skin_cache_hit","skin_cache_miss","skin_unmatched","draw_cache_hit","draw_cache_miss","draw_binding_changed","draw_resource_changed","draw_overflow","upload_images","upload_bytes","skin_jobs","skin_vertices","packed_draws","packed_indices","skin_position_skipped"};
   static_assert(std::size(names)==CountCount);
-  constexpr const char* timing[]={"collect","ini","plan","lock_wait","lock_held","unity_scan","submit","mapped_compare"};
+  constexpr const char* timing[]={"collect","ini","plan","lock_wait","lock_held","unity_scan","submit","mapped_compare",
+                                  "draw_match","buffer_track","skin_dispatch","skin_input","descriptor_clone","upload","gpu_skin","gpu_draw"};
   static_assert(std::size(timing)==TimeCount);
   std::string line;
   std::array<uint64_t,CountCount> measured{};
@@ -516,13 +738,19 @@ struct RenderPerf {
   }
   const auto rate=[&](Count hit,Count miss){const auto n=measured[hit]+measured[miss];return n?measured[hit]*100/n:0;};
   line+="skin_cache_hit_pct="+std::to_string(rate(SkinHit,SkinMiss))+" draw_cache_hit_pct="+std::to_string(rate(DrawHit,DrawMiss))+" ";
-  for(size_t i=0;i<times.size();i++){
-   const auto n=samples[i].exchange(0,std::memory_order_relaxed),ns=times[i].exchange(0,std::memory_order_relaxed);
-   line+=std::string(timing[i])+"_samples="+std::to_string(n)+" "+timing[i]+"_avg_us="+std::to_string(n?ns/n/1000:0)+" ";
-  }
   std::array<uint64_t,513> histogram{};
   uint64_t total=0;
   for(size_t i=0;i<frames.size();i++){histogram[i]=frames[i].exchange(0,std::memory_order_relaxed);total+=histogram[i];}
+  line+="replacement="+std::to_string(replacing)+" ";
+  for(size_t i=0;i<times.size();i++){
+   const auto n=samples[i].exchange(0,std::memory_order_relaxed),ns=times[i].exchange(0,std::memory_order_relaxed);
+   line+=std::string(timing[i])+"_samples="+std::to_string(n)+" "+timing[i]+"_avg_us="+std::to_string(n?ns/n/1000:0)+" ";
+   // CPU scopes may overlap. Extrapolate only periodic CPU samples, never GPU timestamps.
+   if(i<GpuSkin&&total){
+    const auto step=interval(Time(i));
+    line+=std::string(timing[i])+(step==1?"_us_per_frame=":"_est_us_per_frame=")+std::to_string(ns*step/total/1000)+" ";
+   }
+  }
   auto percentile=[&](unsigned p){
    if(!total)return uint64_t(0);
    const auto target=(total*p+99)/100;uint64_t accumulated=0;
@@ -606,6 +834,8 @@ private:
  struct Command {
   std::array<ResourceBinding,32> vertices{};Bindings graphics,compute;std::shared_ptr<const SkinFrameSelection> frames;
   uint64_t observedAt=0,checkedAt=0;
+  unsigned vertexLimit=0;
+  bool constantsCurrent=false;
   std::vector<ResourceMatch> observed,vertexDescriptors,observerHits;
   uint64_t observerVersion=~0ull;
   std::optional<uint32_t> fragmentHash;
@@ -1123,14 +1353,14 @@ private:
   }
   return ref;
  }
- std::optional<uint32_t> resourceHash(uintptr_t command,bool compute,const ResourceSlot& slot,bool useMapped=true){
+ std::optional<uint32_t> resourceHash(uintptr_t command,bool compute,const ResourceSlot& slot,bool useMapped=true,uint64_t* vertexBytes=nullptr){
   if(pendingOverflow.count(command))return {};
   if(slot.kind==ResourceKind::Index){auto i=drawBindings.find(command);if(compute||i==drawBindings.end())return {};
    auto b=buffers.find(i->second.buffer);if(b==buffers.end()||b->second.generation!=i->second.generation)return {};
    return bufferResource(command,{slot.kind,i->second.buffer,i->second.offset},false,useMapped);}
   auto cmd=commands.find(command);if(cmd==commands.end())return {};
   const auto& record=cmd->second;
-  if(slot.kind==ResourceKind::Vertex)return !compute&&slot.binding<record.vertices.size()&&record.vertices[slot.binding].generation?bufferResource(command,record.vertices[slot.binding],false,useMapped):std::nullopt;
+  if(slot.kind==ResourceKind::Vertex)return !compute&&slot.binding<record.vertices.size()&&record.vertices[slot.binding].generation?bufferResource(command,record.vertices[slot.binding],false,useMapped,vertexBytes):std::nullopt;
   const auto& bound=compute?record.compute:record.graphics;
   auto p=pipelines.find(bound.pipeline);if(p==pipelines.end())return {};
   if(slot.kind==ResourceKind::Shader){const auto stage=p->second.stages.find(slot.binding);
@@ -1271,8 +1501,25 @@ public:
   std::pair<Profiles,Profiles> result;
   result.first.swap(skinIndexUploads);result.second.swap(renderIndexUploads);return result;
  }
- std::optional<uint32_t> boundResource(uintptr_t command,const ResourceSlot& slot,bool useMapped=true){
-  std::lock_guard<std::mutex> lock(m);return resourceHash(command,false,slot,useMapped);
+ // Inspect the INI vertex bindings under one tracker lock per draw.
+ // Mapped bytes still need validation on every read, even within one frame.
+ template<size_t N>
+ std::array<std::optional<uint32_t>,N> skinVertexHashes(uintptr_t command,bool skinned,uint64_t& attributeBytes){
+  std::array<std::optional<uint32_t>,N> result{};
+  attributeBytes=0;
+  std::lock_guard<std::mutex> lock(m);
+  const auto cmd=commands.find(command);
+  if(cmd==commands.end()||pendingOverflow.count(command))return result;
+  const auto& vertices=cmd->second.vertices;
+  for(size_t i=0;i<N&&i<vertices.size();++i){
+   // Skinning overwrites VB0 and VB2, invalidating their upload hashes.
+   if(!vertices[i].generation||(skinned&&(i==0||i==2)))continue;
+   result[i]=bufferResource(command,vertices[i],false,true,i==1?&attributeBytes:nullptr);
+  }
+  return result;
+ }
+ std::optional<uint32_t> boundResource(uintptr_t command,const ResourceSlot& slot,bool useMapped=true,uint64_t* vertexBytes=nullptr){
+  std::lock_guard<std::mutex> lock(m);return resourceHash(command,false,slot,useMapped,vertexBytes);
  }
  std::array<std::optional<uint32_t>,6> observationShaders(uintptr_t command,bool compute,uint32_t mask){
   std::lock_guard<std::mutex> lock(m);
@@ -1291,6 +1538,31 @@ public:
  }
  std::optional<uint32_t> observedResource(uintptr_t command,bool compute,const ResourceSlot& slot){
   std::lock_guard<std::mutex> lock(m);return resourceHash(command,compute,slot,false);
+ }
+ // Snapshot the native per-draw set in Vulkan dynamic descriptor order. A
+ // material clone only replaces set 0, not the uniforms in subsequent sets.
+ struct DrawUniforms {
+  uint64_t handle=0,generation=0,version=0;
+  std::array<uint32_t,16> offsets{};
+  unsigned count=0;
+ };
+ std::optional<DrawUniforms> drawUniforms(uintptr_t command,uint64_t layout,uint64_t material){
+  std::lock_guard<std::mutex> lock(m);
+  const auto cmd=commands.find(command);if(cmd==commands.end())return {};
+  const auto& graphics=cmd->second.graphics;
+  if(graphics.layout!=layout||graphics.sets[0].handle!=material||!graphics.sets[0].offsets.empty())return {};
+  const auto& bound=graphics.sets[1];
+  const auto it=descriptors.find(bound.handle);
+  if(it==descriptors.end()||it->second.generation!=bound.generation||!it->second.layout)return {};
+  DrawUniforms result{bound.handle,bound.generation,it->second.readVersion};
+  const auto& dynamic=it->second.layout->dynamic;
+  if(dynamic.size()>result.offsets.size()||bound.offsets.size()!=dynamic.size())return {};
+  for(const auto& key:dynamic){
+   const auto offset=bound.offsets.find(key);
+   if(offset==bound.offsets.end())return {};
+   result.offsets[result.count++]=offset->second;
+  }
+  return result;
  }
  std::optional<ResourceBinding> boundDrawDescriptor(uintptr_t command,const ResourceSlot& slot,bool compute=false){
   std::lock_guard<std::mutex> lock(m);
@@ -1379,8 +1651,32 @@ public:
  void boundDrawResources(uintptr_t command,std::vector<ResourceMatch>& result){
   RenderPerf::Scope timing(perf,RenderPerf::Resources);
   std::lock_guard<std::mutex> lock(m);
-  const auto* state=drawResourcesLocked(command);
+  const auto* state=drawResourcesLocked(command,true);
   if(state)result=state->observed;else result.clear();
+ }
+ // Resolve only requested element-zero slots. Ambiguous PC identities stay
+ // unknown rather than changing the result according to candidate order.
+ template<class Index>
+ std::array<std::optional<uint32_t>,3> skinSamples(uintptr_t command,unsigned mask,const Index& rules,bool* matched=nullptr){
+  std::array<std::optional<uint32_t>,3> raw{},selected{};
+  if(matched)*matched=false;
+  std::lock_guard<std::mutex> lock(m);
+  const auto* state=drawResourcesLocked(command);if(!state)return raw;
+  unsigned ambiguous=0;
+  for(const auto* list:{&state->observed,&state->vertexDescriptors})for(const auto& hit:*list){
+   const auto& slot=hit.slot;const unsigned i=slot.binding;
+   if(slot.kind!=ResourceKind::Texture||slot.set||slot.element||i>=raw.size()||!(mask&(1u<<i)))continue;
+   if(!hit.raw)raw[i]=hit.hash;
+   if(!rules.count(hit.hash))continue;
+   if(matched)*matched=true; // Conflicting matches also exclude a semantic fallback.
+   if(selected[i]&&selected[i]!=hit.hash)ambiguous|=1u<<i;
+   selected[i]=hit.hash;
+  }
+  for(unsigned i=0;i<raw.size();i++){
+   if(ambiguous&(1u<<i))raw[i].reset();
+   else if(raw[i]&&selected[i])raw[i]=selected[i];
+  }
+  return raw;
  }
  // Reuse the draw cache without mutating the separate public observer index.
  template<class Index>
@@ -1435,9 +1731,12 @@ public:
   if(fragment)*fragment=state->fragmentHash;
  }
 private:
- Command* drawResourcesLocked(uintptr_t command){
+ Command* drawResourcesLocked(uintptr_t command,bool needConstants=false){
   const auto at=commands.find(command);if(at==commands.end())return nullptr;
   auto& state=at->second;
+  // Public observers and vertex controls only inspect shaders, textures and
+  // vertex inputs. Dynamic offsets can stale constants without changing those.
+  if(needConstants&&!state.constantsCurrent)invalidate(state,RenderPerf::DrawBinding);
   if(state.observedAt==graphicsEpoch){
    if(state.checkedAt==resourceVersion||std::all_of(state.dependencies.begin(),state.dependencies.end(),[&](const auto& dependency){
     return dependency.version==dependencyVersion(dependency.kind,dependency.handle);
@@ -1450,13 +1749,15 @@ private:
   perf.count(RenderPerf::DrawMiss);
   auto& result=state.observed;
   result.clear();state.vertexDescriptors.clear();state.observerVersion=~0ull;
+  // A texture program can request the full list right after observation.
+  state.constantsCurrent=needConstants||!renderMods.empty();
   state.checkedAt=resourceVersion;
   state.dependencies.clear();
   auto depend=[&](DependencyKind kind,uint64_t handle,uint64_t version){
    if(handle){state.dependencies.push_back({kind,handle,version});}
   };
-  for(unsigned i=0;i<at->second.vertices.size();i++){
-   const auto& vertex=at->second.vertices[i];
+  for(unsigned i=0;i<state.vertexLimit;i++){
+   const auto& vertex=state.vertices[i];
    if(vertex.generation){
     depend(DependencyKind::Buffer,vertex.handle,dependencyVersion(DependencyKind::Buffer,vertex.handle));
     uint64_t bytes=0;
@@ -1510,7 +1811,7 @@ private:
        state.vertexDescriptors.push_back({slot,img.candidates[candidate],*hash});
      }
      if(key.second)continue;
-    }else if(resource.kind==ResourceKind::Constant){
+    }else if(resource.kind==ResourceKind::Constant&&state.constantsCurrent){
      depend(DependencyKind::Buffer,resource.handle,dependencyVersion(DependencyKind::Buffer,resource.handle));
      auto buffer=resource;
      if(auto offset=sets[i].offsets.find(key);offset!=sets[i].offsets.end()){
@@ -1855,17 +2156,28 @@ public:
     if(visits.size()>=128||visits[call.pipeline]>=16||!seen.insert(key).second)return false;
     ++visits[call.pipeline];
    }
-   if(evidenceOwn.size()>=256&&!evidenceOwn.count(call.command))return false;
-   auto& ticket=evidenceOwn[call.command];
-   if(!ticket){
-    ticket=std::make_shared<EvidenceReceipt>();ticket->id=++evidenceSerial;
-    evidenceCommands[call.command].push_back(ticket);
-   }
-   call.windowCall=windowCall;call.recording=ticket;
+   if(!attachEvidenceReceipt(call))return false;
+   call.windowCall=windowCall;
   }else if(seen.size()>=(compute?24u:64u)||!seen.insert(call.pipeline).second)return false;
   call.window=evidenceWindow;call.atUs=now;
+  evidenceBindingsLocked(call,compute,fill,false);
+  return true;
+ }
+ bool attachEvidenceReceipt(EvidenceCall& call){
+  if(evidenceOwn.size()>=256&&!evidenceOwn.count(call.command))return false;
+  auto& ticket=evidenceOwn[call.command];
+  if(!ticket){
+   ticket=std::make_shared<EvidenceReceipt>();ticket->id=++evidenceSerial;
+   evidenceCommands[call.command].push_back(ticket);
+  }
+  call.recording=ticket;
+  return true;
+ }
+ void evidenceBindingsLocked(EvidenceCall& call,bool compute,bool fill,bool matched){
   call.bindings.clear();
-  if(found==commands.end())return true;
+  size_t matchedBytes=0;
+  const auto found=commands.find(call.command);
+  if(found==commands.end())return;
   const auto& state=found->second;
   const auto add=[&](const ResourceSlot& slot,ResourceBinding binding){
    if(binding.kind==ResourceKind::Constant||binding.kind==ResourceKind::Storage||binding.kind==ResourceKind::Vertex){
@@ -1876,7 +2188,7 @@ public:
     if(binding.size>available)return;
    }
    EvidenceBinding item{slot,binding,resourceHash(call.command,compute,slot,false),{}};
-   if(publicAudit.enabled&&(slot.kind==ResourceKind::Texture||slot.kind==ResourceKind::Constant||slot.kind==ResourceKind::Storage)){
+   if((matched||publicAudit.enabled)&&(slot.kind==ResourceKind::Texture||slot.kind==ResourceKind::Constant||slot.kind==ResourceKind::Storage)){
     const auto& set=(compute?state.compute:state.graphics).sets.at(slot.set);
     item.set=set.handle;item.setGeneration=set.generation;
     if(auto dyn=set.offsets.find({slot.binding,slot.element});dyn!=set.offsets.end())item.dynamic=dyn->second;
@@ -1899,17 +2211,19 @@ public:
     item.writer=newest?newest->serial:buffers.at(binding.handle).writer;
    }
    if(slot.kind==ResourceKind::Constant){
-    const auto max=std::min<uint64_t>(binding.size/4,256);
-    auto& uniformBytes=fill?fillUniformBytes:evidenceUniformBytes;
+    // A material block can exceed 1 KiB. Bound the additional diagnostics
+    // per matched sample, independently of the scene audit window.
+    const auto max=std::min<uint64_t>(binding.size/4,matched?512:256);
+    auto& uniformBytes=matched?matchedBytes:fill?fillUniformBytes:evidenceUniformBytes;
     const bool targeted=call.waterMode&&call.waterMode->slot==slot;
     const auto& receipt=call.recording;
     if(item.writer){
      for(uint64_t i=0;i<max;++i){item.words.push_back(recordedBufferWord(call.command,binding,4*i));}
      if(std::none_of(item.words.begin(),item.words.end(),[](const auto& word){return word.has_value();})){item.words.clear();}
-    }else if(publicAudit.enabled&&!compute&&call.recording&&!pendingOverflow.count(call.command)&&
+    }else if((matched||publicAudit.enabled)&&!compute&&call.recording&&!pendingOverflow.count(call.command)&&
              max&&(targeted||binding.size==max*4)&&
              (targeted?receipt->probeUniforms<probeLimit:
-              uniformBytes+binding.size<=16384&&(fill?receipt->fillUniforms<80:
+              uniformBytes+binding.size<=(matched?4096u:16384u)&&(fill?receipt->fillUniforms<80:
                receipt->uniforms.size()-receipt->fillUniforms-receipt->probeUniforms<128))&&
              !call.recording->submitUs.load()){
      auto request=std::make_shared<EvidenceUniform>();
@@ -1961,7 +2275,6 @@ public:
     if(call.bindings.size()>=32)break;
    }
   }
-  return true;
  }
  void noteEvidence(ShaderDrawSample sample){
   std::lock_guard<std::mutex> lock(m);
@@ -2242,7 +2555,7 @@ public:
  std::atomic<uint64_t> lightMapDraws{0},normalMapDraws{0};
  std::deque<std::atomic<uint64_t>> profileDraws;
  struct PartMisses {
-  std::atomic<uint64_t> resources{0},pose{0},current{0},previous{0},host{0},budget{0},beforeFirst{0};
+  std::atomic<uint64_t> resources{0},pose{0},current{0},previous{0},host{0},budget{0},beforeFirst{0},historyReset{0};
  };
  std::deque<PartMisses> partMisses;
  void notePartMiss(unsigned profile,SkinMiss reason){
@@ -2286,7 +2599,11 @@ public:
  }
  std::array<std::atomic<uint64_t>,unsigned(SkinHostReject::Total)> skinHostFailures{};
  std::atomic<uint64_t> skinOriginalVertices{0},skinModVertices{0},skinPackedVertices{0};
+ std::atomic<uint64_t> skinLiveTrims{0},skinLiveSaved{0},skinCompactJobs{0};
  std::atomic<uint64_t> skinTrimmedDispatches{0},skinSavedVertices{0};
+ std::atomic<uint64_t> skinSharedInputs{0},skinNativeRangeReuse{0};
+ std::atomic<uint64_t> skinPairedDispatches{0},skinPairFallbacks{0};
+ std::atomic<uint64_t> skinPairState{0},skinPairPipeline{0},skinPairPending{0},skinPairedSplits{0},skinPairMultiple{0},skinPairPublic{0};
  std::atomic<uint64_t> skinUsageSets{0},skinUsedVertices{0},skinUsageOmitted{0};
 private:
  void replaceDrawHashes(const std::vector<uint32_t>& hashes){
@@ -2430,12 +2747,25 @@ public:
   std::lock_guard<std::mutex> lock(m);
   std::vector<SkinLayoutMiss> out;out.swap(skinLayoutMisses);return out;
  }
- void noteShaderDraw(ShaderDrawSample sample){
+ void noteShaderDraw(ShaderDrawSample sample,EvidenceCall call={}){
   constexpr size_t maxBytes=8u<<20;
   std::lock_guard<std::mutex> lock(m);
   const auto words=(sample.fragment?sample.fragment->size():0)+(sample.vertex?sample.vertex->size():0);
   const auto bytes=words*sizeof(uint32_t);
   if(shaderDrawCount>=maxShaderDrawSamples||bytes>maxBytes-shaderDrawBytes)return;
+  // The broad scene window may be over before the first matching skin.
+  // Capture command-visible updates now. For mapped constants the same
+  // validated submission receipt as public evidence owns the snapshot.
+  if(inspectShaders&&!publicAudit.enabled&&call.command&&call.pipeline){
+   const auto cmd=commands.find(call.command);
+   if(cmd!=commands.end()&&cmd->second.graphics.pipeline==call.pipeline){
+    call.atUs=evidenceNow();
+    call.window=std::make_shared<EvidenceWindow>(EvidenceWindow{"matched-draw",call.atUs,call.atUs});
+    attachEvidenceReceipt(call);
+    evidenceBindingsLocked(call,false,false,true);
+    sample.evidence=std::move(call);
+   }
+  }
   shaderDrawSamples.push_back(std::move(sample));
   ++shaderDrawCount;shaderDrawBytes+=bytes;
  }
@@ -2486,6 +2816,7 @@ public:
    mappedHashBytes-=it->second.data.size();it=mappedHashes.erase(it);
   }}
  void bound(uint64_t buffer,uint64_t memory,uint64_t offset){
+  RenderPerf::Scope measure(perf,RenderPerf::BufferTrack);
   std::lock_guard<std::mutex> l(m);auto b=buffers.find(buffer);if(b==buffers.end())return;
   unindexBinding(buffer,b->second);
   if(b->second.bound){b->second.matches.clear();b->second.origins.clear();b->second.captured=false;}
@@ -2493,11 +2824,13 @@ public:
   ++b->second.skinRevision;b->second.signatures.clear();b->second.readVersion=++resourceVersion;b->second.skinWriteEpoch=skinWriteEpoch;
   auto& aliases=bindingsByMemory[memory];aliases.offsets.emplace(offset,buffer);aliases.widest=std::max(aliases.widest,b->second.size);
  }
- void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){std::lock_guard<std::mutex> l(m);
+ void mapped(uint64_t memory,uint64_t offset,uint64_t size,const void* p){
+  RenderPerf::Scope measure(perf,RenderPerf::BufferTrack);std::lock_guard<std::mutex> l(m);
   mappedMemory[memory].record(offset,size,1+skinMapEpoch.fetch_add(1,std::memory_order_release));
   maps[memory]={static_cast<const uint8_t*>(p),offset,size,++resourceVersion};
  }
  void unmapped(uint64_t memory){
+  RenderPerf::Scope measure(perf,RenderPerf::BufferTrack);
   std::lock_guard<std::mutex> l(m);
   const auto at=maps.find(memory);
   if(at==maps.end())return;
@@ -2512,6 +2845,7 @@ public:
  }
  // A copy into an index buffer: each region's source bytes, as written into the staging memory before the copy.
  void copied(uint64_t src,uint64_t dst,const Copy* regions,uint32_t count,uintptr_t command=0){
+  RenderPerf::Scope measure(perf,RenderPerf::BufferTrack);
   std::lock_guard<std::mutex> l(m);auto d=buffers.find(dst);if(d==buffers.end())return;auto s=buffers.find(src);
   if(gpuBuffersEnabled()&&(d->second.usage&(resourceUsages|transferDst)))for(uint32_t i=0;i<count;i++){
    const auto& r=regions[i];if(!r.size||r.dstOffset>d->second.size||r.size>d->second.size-r.dstOffset)continue;
@@ -2650,11 +2984,11 @@ public:
  }
  void beginCommands(uintptr_t command){std::lock_guard<std::mutex> l(m);
   if(lodWatching)lodRecorded.erase(command);
-  if(publicAudit.enabled){evidenceCommands.erase(command);evidenceOwn.erase(command);}
+  if(!evidenceCommands.empty()){evidenceCommands.erase(command);evidenceOwn.erase(command);}
   drawBindings.erase(command);commands.erase(command);pending.erase(command);pendingOverflow.erase(command);opaqueSkinWrites.erase(command);}
  void executeCommands(uintptr_t primary,uintptr_t secondary){
   std::lock_guard<std::mutex> l(m);auto p=pending.find(secondary);
-  if(publicAudit.enabled&&primary!=secondary&&evidenceCommands.size()<512){
+  if(!evidenceCommands.empty()&&primary!=secondary&&evidenceCommands.size()<512){
    if(auto it=evidenceCommands.find(secondary);it!=evidenceCommands.end()){
     auto& tickets=evidenceCommands[primary];
     for(const auto& receipt:it->second)if(tickets.size()<64)tickets.push_back(receipt);
@@ -2722,7 +3056,7 @@ public:
  }
  void submitted(uintptr_t command,uint64_t queue=0,std::vector<VertexObservation>* accepted=nullptr){std::lock_guard<std::mutex> l(m);
   if(lodWatching&&queue)submitLodDraws(command);
-  if(publicAudit.enabled){
+  if(publicAudit.enabled||!evidenceCommands.empty()){
    const auto order=++evidenceSubmissions;
    if(auto at=evidenceCommands.find(command);at!=evidenceCommands.end()){
     const auto now=evidenceNow();
@@ -2789,6 +3123,7 @@ public:
  }
  void updated(uintptr_t command,uint64_t dst,uint64_t offset,uint64_t size,const void* data,
               std::optional<uint32_t> fill={}){
+  RenderPerf::Scope measure(perf,RenderPerf::BufferTrack);
   if(!gpuBuffersEnabled())return;
   std::lock_guard<std::mutex> l(m);auto d=buffers.find(dst);if(d==buffers.end()||offset>=d->second.size)return;
   if(size==~0ull&&!data)size=d->second.size-offset;
@@ -2935,6 +3270,7 @@ public:
   const auto& old=state.vertices[slot];
   if(std::tie(old.handle,old.offset,old.size,old.generation)!=std::tie(handle,offset,size,generation)){invalidate(state,RenderPerf::DrawBinding);}
   state.vertices[slot]={ResourceKind::Vertex,handle,offset,size,generation};
+  if(generation)state.vertexLimit=std::max(state.vertexLimit,slot+1);
  }
  void descriptorLayout(uint64_t layout,std::vector<DescriptorKey> entries,std::map<unsigned,unsigned> counts,
                        std::map<unsigned,unsigned> storage={},bool opaqueStorage=false){std::sort(entries.begin(),entries.end());
@@ -2997,12 +3333,16 @@ public:
    if(set==descriptors.end()||!set->second.layout){resetTrailing(first+i);return;}
    const auto& dynamic=set->second.layout->dynamic;
    if(dynamic.size()>offsetCount-consumed||(!offsets&&!dynamic.empty())){resetTrailing(first+i);return;}
-   bool same=to.handle==sets[i]&&to.generation==set->second.generation&&to.offsets.size()==dynamic.size();
-   for(size_t j=0;same&&j<dynamic.size();j++){
-    const auto old=to.offsets.find(dynamic[j]);
-    same=old!=to.offsets.end()&&old->second==offsets[consumed+j];
+   if(to.handle==sets[i]&&to.generation==set->second.generation&&to.offsets.size()==dynamic.size()){
+    // Descriptor layout and dynamic keys are fixed for this allocation.
+    for(const auto& key:dynamic){
+     auto& old=to.offsets.at(key);
+     const auto value=offsets[consumed++];
+     if(!compute&&old!=value)c.constantsCurrent=false;
+     old=value;
+    }
+    continue;
    }
-   if(same){consumed+=unsigned(dynamic.size());continue;}
    changed();to={};
    to.handle=sets[i];to.generation=set->second.generation;
    for(const auto& key:dynamic)to.offsets.emplace(key,offsets[consumed++]);
@@ -3039,6 +3379,7 @@ public:
   return b.skinCrc==expected;
  }
  int drawIndexed(uintptr_t command,uint32_t count,uint32_t instances,uint32_t first,int32_t baseVertex,uint32_t firstInstance,SkinHit* skin=nullptr,std::vector<IndexIdentity>* identities=nullptr){
+  RenderPerf::Scope measure(perf,RenderPerf::DrawMatch);
   if(!count||!instances)return -1;
   std::lock_guard<std::mutex> l(m);
   if(!st.indexedDraws)indexedDrawSeen.store(true,std::memory_order_relaxed);

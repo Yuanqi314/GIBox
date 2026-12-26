@@ -10,6 +10,7 @@ public final class NativeBridge {
         if (!loaded) { System.load(absoluteLibrary); loaded=true; }
     }
     public static synchronized byte[] decodeTexture(byte[] image) {
+        if (ConversionTextures.jpeg(image)) return decodePng(image);
         if (image.length >= 8 && image[0] == (byte)137 && image[1] == 80 && image[2] == 78 && image[3] == 71
             && image[4] == 13 && image[5] == 10 && image[6] == 26 && image[7] == 10) return decodePng(image);
         if (!loaded) { System.loadLibrary("gibox"); loaded=true; }
@@ -48,16 +49,16 @@ public final class NativeBridge {
         bounds.inJustDecodeBounds = true; android.graphics.BitmapFactory.decodeByteArray(source, 0, source.length, bounds);
         int w = bounds.outWidth, h = bounds.outHeight;
         if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || 8 + 4L * w * h > Integer.MAX_VALUE)
-            throw new IllegalArgumentException("PNG 纹理尺寸无效");
+            throw new IllegalArgumentException("图片尺寸无效");
         android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
         options.inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888;
         options.inScaled = false;
         // Genshin albedo alpha stores material data and is often zero. Premultiplication would erase its RGB.
         options.inPremultiplied = false;
         android.graphics.Bitmap bitmap = android.graphics.BitmapFactory.decodeByteArray(source, 0, source.length, options);
-        if (bitmap == null) throw new IllegalArgumentException("PNG 纹理解码失败");
+        if (bitmap == null) throw new IllegalArgumentException("图片解码失败");
         try {
-            if (bitmap.getWidth() != w || bitmap.getHeight() != h) throw new IllegalArgumentException("PNG 纹理尺寸不一致");
+            if (bitmap.getWidth() != w || bitmap.getHeight() != h) throw new IllegalArgumentException("图片尺寸不一致");
             java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(8 + 4 * w * h).order(java.nio.ByteOrder.LITTLE_ENDIAN);
             out.putInt(w).putInt(h); int[] row = new int[w];
             for (int y = 0; y < h; y++) {

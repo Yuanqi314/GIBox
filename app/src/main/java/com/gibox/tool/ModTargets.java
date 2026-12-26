@@ -20,6 +20,7 @@ public final class ModTargets {
         @Override public int hashCode() { return Objects.hash(id,outfit,kind); }
     }
     public static final class Labels {
+        boolean needsRefresh=true;
         public final Set<Target> automatic=new LinkedHashSet<>(), candidates=new LinkedHashSet<>();
         public final Set<String> kinds=new LinkedHashSet<>();
         public Target manual;
@@ -45,6 +46,7 @@ public final class ModTargets {
     }
     static final class Rule {
         String hash="", resource="";
+        boolean thisTexture;
         long first=-1,count=-1;
         final Set<String> alternate=new LinkedHashSet<>();
     }
@@ -53,6 +55,10 @@ public final class ModTargets {
         final Map<String,String[]> skin=new HashMap<>();
         final Set<String> ambiguousSkin=new HashSet<>();
         final Map<String,Integer> pcMatrixViews=new HashMap<>();
+        // Only non-conflicting PC draw layouts with auxiliary textures after
+        // Diffuse/LightMap. Extra registers need not imply a leading normal.
+        final Map<String,Integer> auxiliarySlots=new HashMap<>();
+        final Map<String,List<String>> materialLayouts=new HashMap<>();
         // A recorded Android palette is a candidate for opt-in repair only, never proof of PC zero reads.
         final Map<String,Integer> deviceBones=new HashMap<>();
 
@@ -106,8 +112,42 @@ public final class ModTargets {
                         if(!(elements instanceof Number)||((Number)elements).doubleValue()!=count||count<1||count>512||
                             !(view.get("stride") instanceof Number)||((Number)view.get("stride")).doubleValue()!=64)count=0;
                         pcMatrixViews.merge(ib,count,(a,b)->a.equals(b)?a:0);
-                        String[] pair={pos,blend};String[] old=skin.putIfAbsent(ib,pair);
-                        if(old!=null&&!Arrays.equals(old,pair))ambiguousSkin.add(ib);
+                        String[] streams={pos,blend,hash(part.get("texcoord_vb"))};
+                        String[] old=skin.putIfAbsent(ib,streams);
+                        if(old!=null){
+                            if(!old[0].equals(pos)||!old[1].equals(blend))ambiguousSkin.add(ib);
+                            // A conflicting UV provider does not invalidate the skin or matrix view.
+                            if(!old[2].equals(streams[2]))old[2]="";
+                        }
+                    }
+                    List<?> indexes=array(part.get("indexes")),layouts=array(part.get("textures"));
+                    for(int row=0;!ib.isEmpty()&&row<Math.min(indexes.size(),layouts.size());row++){
+                        long first=num(indexes.get(row),-1);
+                        if(first<0)continue;
+                        List<?> slots=array(layouts.get(row));
+                        // A PC capture records the register order per IB segment.
+                        // Never transfer this to another range or an ambiguous entry.
+                        List<String> order=new ArrayList<>();
+                        for(Object slot:slots){
+                            List<?> pair=array(slot);
+                            if(pair.size()!=2)break;
+                            String role=lower(str(pair.get(0)));
+                            if(role.equals("normalmap"))role="normal";
+                            if(order.contains(role)||!role.matches("diffuse|lightmap|normal"))break;
+                            order.add(role);
+                        }
+                        if(order.size()!=slots.size()||!order.contains("diffuse")||!order.contains("lightmap"))order.clear();
+                        materialLayouts.merge(ib+"#"+first,order,(a,b)->a.equals(b)?a:Collections.emptyList());
+                        int mask=0;
+                        for(int n=0;n<Math.min(4,slots.size());n++){
+                            List<?> entry=array(slots.get(n));
+                            if(entry.size()!=2)break;
+                            String role=str(entry.get(0)).toLowerCase(Locale.ROOT);
+                            if(n==0?!role.equals("diffuse"):n==1?!role.equals("lightmap"):
+                                    !role.equals("shadowramp")&&!role.equals("metalmap"))break;
+                            mask|=1<<n;
+                        }
+                        auxiliarySlots.merge(ib+"#"+first,mask,(old,next)->old&next);
                     }
                     for(Object slots:array(part.get("textures")))for(Object texture:array(slots)){
                         List<?> pair=array(texture);
@@ -115,6 +155,8 @@ public final class ModTargets {
                     }
                 }
             }
+            auxiliarySlots.values().removeIf(mask->mask<7);
+            materialLayouts.values().removeIf(List::isEmpty);
             for(String ib:ambiguousSkin){skin.remove(ib);pcMatrixViews.remove(ib);}
             pcMatrixViews.values().removeIf(n->n==0);
         }
@@ -191,6 +233,7 @@ public final class ModTargets {
             int at=line.indexOf('=');if(at<0)continue;
             String key=lower(line.substring(0,at).trim()), value=line.substring(at+1).trim();
             if(key.equals("hash"))rule.hash=hash(value);
+            else if(key.equals("this")&&!lower(value).equals("null"))rule.thisTexture=true;
             else if(key.equals("match_first_index")){rule.first=number(value);rule.resource="ib";}
             else if(key.equals("match_index_count")){rule.count=number(value);rule.resource="ib";}
             else if(key.equals("match_vulkan"))for(String term:value.split("[, ]+")){
@@ -222,10 +265,18 @@ public final class ModTargets {
         Labels labels=new Labels();
         Index index=index(shared);
         List<Set<Target>> evidence=new ArrayList<>();
+        Set<Target> hints=new LinkedHashSet<>();
         for(File ini:ModConfig.activeInis(mod)){
             if(ModConfig.geometry(ini))labels.kinds.add("模型");
             else if(ModConfig.executable(ini))labels.kinds.add("贴图 / UI");
-            for(Rule rule:rules(ini)){
+            List<Rule> parsed=rules(ini);
+            // Labels only. An exact texture INI stem is never rendering evidence.
+            if(parsed.stream().anyMatch(r->r.thisTexture&&!r.hash.isEmpty())&&!ModConfig.geometry(ini)){
+                String stem=lower(ini.getName().substring(0,ini.getName().length()-4));
+                for(Characters.Avatar a:Characters.all())if(a.name.equals(stem)||a.aliases.contains(stem))
+                    hints.add(new Target(a.id,"","角色"));
+            }
+            for(Rule rule:parsed){
                 if(!"shader".equals(rule.resource)&&SceneModels.otherHash(rule.hash)){
                     labels.automatic.add(new Target(0,"","其他"));
                     continue;
@@ -244,6 +295,7 @@ public final class ModTargets {
         labels.candidates.removeAll(labels.automatic);
         if(LoadingImages.ini(mod)!=null||LoadingImages.Profile.ini(mod)!=null)labels.automatic.add(new Target(0,"","其他"));
         if(GliderMod.ini(mod)!=null)labels.automatic.add(new Target(0,"","风之翼"));
+        if(hints.size()==1&&labels.automatic.isEmpty()&&labels.candidates.isEmpty())labels.automatic.addAll(hints);
         return labels;
     }
     private static Target category(Target t) {
@@ -253,6 +305,7 @@ public final class ModTargets {
         Labels out=new Labels();
         try {
             Map<?,?> data=object(Json.read(new File(mod,FILE),512L<<10));
+            out.needsRefresh=num(data.get("version"),0)<2&&array(data.get("automatic")).isEmpty();
             for(Object tag:array(data.get("automatic")))out.automatic.add(category(readTarget(tag)));
             for(Object tag:array(data.get("candidates")))out.candidates.add(category(readTarget(tag)));
             out.candidates.removeAll(out.automatic);
@@ -276,7 +329,7 @@ public final class ModTargets {
         for(Target tag:labels.candidates)candidates.add(json(tag));
         File tmp=Files.createTempFile(mod.toPath(),".gibox-targets-",".tmp").toFile();
         try {
-            Files.write(tmp.toPath(),Json.write(Json.of("automatic",automatic,"candidates",candidates,"types",new ArrayList<>(labels.kinds),"manual",labels.manual==null?null:json(labels.manual))).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            Files.write(tmp.toPath(),Json.write(Json.of("version",2,"automatic",automatic,"candidates",candidates,"types",new ArrayList<>(labels.kinds),"manual",labels.manual==null?null:json(labels.manual))).getBytes(java.nio.charset.StandardCharsets.UTF_8));
             Files.move(tmp.toPath(),new File(mod,FILE).toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
         } finally {Files.deleteIfExists(tmp.toPath());}
     }

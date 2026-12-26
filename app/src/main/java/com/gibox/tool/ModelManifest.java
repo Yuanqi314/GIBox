@@ -36,7 +36,7 @@ public final class ModelManifest {
     /** A [Key] of the model's INI logic the App can press (model.json "logic.keys", 0.7.37): with the logic core on, a
      *  press goes to the core as a key event. */
     public static final class Key {
-        public int file; public String section = "", type = ""; public boolean back, guarded;
+        public int file; public String section = "", type = ""; public boolean back, guarded, controlsGuards;
         /** Its key= values as the INI writes them (labels only: the App never reads the keyboard). */
         public final List<String> binds = new ArrayList<>();
         /** What each preset assigns (a cycle: one per position; the other types: one); empty for models before 0.7.73. */
@@ -48,7 +48,7 @@ public final class ModelManifest {
         /** Direct selection is safe when each position assigns the same complete set of variables. */
         public int directChoices(int runtimeCount) {
             if (!type.equals("cycle")) return 0;
-            if (runtimeCount >= 0) return runtimeCount <= 4096 ? runtimeCount : 0;
+            if (runtimeCount >= 0) return runtimeCount <= Integer.MAX_VALUE - 2 ? runtimeCount : 0; // room for both step actions
             return selectable() ? presets.size() : 0;
         }
         public boolean selectable() {
@@ -121,7 +121,7 @@ public final class ModelManifest {
             Map<String, Object> vo = Json.obj(v, "variants");
             for (Object x : Json.arr(vo.get("vars"), "variants.vars", 0, 16)) {
                 Map<String, Object> e = Json.obj(x, "variants.vars"); String n = Json.str(e.get("name"), "variants.vars.name", 64); Json.check(n.length() > 1 && n.startsWith("$") && !r.vars.containsKey(n), "款式变量：" + n);
-                List<Integer> values = new ArrayList<>(); for (Object k : Json.arr(e.get("values"), n, 1, 64)) values.add((int) Json.integer(k, n, -1000000, 1000000)); r.vars.put(n, values);
+                List<Integer> values = new ArrayList<>(); for (Object k : Json.arr(e.get("values"), n, 1, version == 1 ? 64 : Integer.MAX_VALUE)) values.add((int) Json.integer(k, n, -1000000, 1000000)); r.vars.put(n, values);
             }
             if (version >= 2) {
                 Map<String, Object> d = Json.obj(vo.get("default"), "variants.default");
@@ -142,7 +142,7 @@ public final class ModelManifest {
             Json.check(version >= 3, "replaceWhen 需要模型格式版本 3");
             Map<String, Object> g = Json.obj(gate, "replaceWhen");
             for (Object x : Json.arr(g.get("vars"), "replaceWhen.vars", 1, 16)) { String n = Json.str(x, "replaceWhen.vars", 64); Json.check(r.vars.containsKey(n) && !r.replaceVars.contains(n), "replaceWhen 变量：" + n); r.replaceVars.add(n); }
-            for (Object x : Json.arr(g.get("allow"), "replaceWhen.allow", 1, 4096)) {
+            for (Object x : Json.arr(g.get("allow"), "replaceWhen.allow", 1, Integer.MAX_VALUE)) {
                 List<Integer> row = new ArrayList<>(); List<?> a = Json.arr(x, "replaceWhen.allow", r.replaceVars.size(), r.replaceVars.size());
                 for (int i = 0; i < a.size(); i++) { int value = (int) Json.integer(a.get(i), "replaceWhen.allow", -1000000, 1000000); Json.check(r.vars.get(r.replaceVars.get(i)).contains(value), "replaceWhen 取值不在可选值里：" + r.replaceVars.get(i)); row.add(value); }
                 r.replaceAllow.add(row);
@@ -202,14 +202,17 @@ public final class ModelManifest {
                 ModelManifest parsed = new ModelManifest();
                 readKeys(parsed, ModelConverter.logicKeys(java.util.Collections.singletonList(ModConfig.source(file))));
                 for (Key source : parsed.keys) {
-                    if (!source.guarded || !source.selectable()) continue;
+                    if (!source.controlsGuards && !source.guarded) continue;
                     for (Key old : result.keys) {
                         if (old.file != key.file || !old.section.equalsIgnoreCase(source.section)
                                 || old.presets.size() != source.presets.size()) continue;
                         boolean same = true;
                         for (int i = 0; i < old.presets.size(); i++)
                             same &= old.presets.get(i).values.equals(source.presets.get(i).values);
-                        if (same) old.guarded = true;
+                        if (same) {
+                            old.guarded |= source.guarded && source.selectable();
+                            old.controlsGuards |= source.controlsGuards;
+                        }
                     }
                 }
             } catch (Exception ignored) { /* Keep step controls for unreadable or incomplete older INIs. */ }
@@ -221,6 +224,7 @@ public final class ModelManifest {
         for (Object x : keys) {
             Map<String, Object> e = Json.obj(x, "logic.keys"); Key k = new Key();
             Object file = e.get("file");
+            k.controlsGuards = Json.bool(e.get("controlsGuards"), "logic.keys.controlsGuards", false);
             k.guarded = Json.bool(e.get("guarded"), "logic.keys.guarded", false);
             k.file = (int) Json.integer(file instanceof Integer ? ((Integer) file).doubleValue() : file, "logic.keys.file", 0, 63);
             k.section = Json.str(e.get("section"), "logic.keys.section", 256);
@@ -266,8 +270,22 @@ public final class ModelManifest {
                     remaining -= length;
                     texts.add(ModConfig.source(file));
                 }
-                readKeys(r, ModelConverter.logicKeys(texts));
                 r.mainKeyFile = 0;
+                // source.ini remains the primary file on disk, but Vulkan
+                // numbers key events in the effective recursive load order.
+                if (m.get("gpuOrder") != null) {
+                    List<String> ordered = new ArrayList<>();
+                    boolean[] used = new boolean[count];
+                    for (Object row : Json.arr(m.get("gpuOrder"), "gpuOrder", count, count)) {
+                        int index = (int) Json.integer(row, "gpuOrder", 0, count - 1);
+                        Json.check(!used[index], "重复的 INI 加载序号");
+                        used[index] = true;
+                        if (index == 0) r.mainKeyFile = ordered.size();
+                        ordered.add(texts.get(index));
+                    }
+                    texts = ordered;
+                }
+                readKeys(r, ModelConverter.logicKeys(texts));
             } catch (Exception ignored) { r.keys.clear(); }
         }
         return r;

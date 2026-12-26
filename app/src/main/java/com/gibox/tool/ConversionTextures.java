@@ -41,9 +41,55 @@ final class ConversionTextures {
     private static void release(long cost){
         synchronized(memory){working--;reserved-=cost;memory.notifyAll();}
     }
+    static boolean jpeg(byte[] bytes){
+        return bytes.length>=3&&(bytes[0]&255)==255&&(bytes[1]&255)==216&&(bytes[2]&255)==255;
+    }
+    static boolean dds(byte[] bytes){
+        return bytes.length>=4&&bytes[0]=='D'&&bytes[1]=='D'&&bytes[2]=='S'&&bytes[3]==' ';
+    }
+    private static boolean jpeg(String name){
+        String ext=name.toLowerCase(Locale.ROOT);
+        return ext.endsWith(".jpg")||ext.endsWith(".jpeg");
+    }
+    static boolean supported(String name){
+        String ext=name.toLowerCase(Locale.ROOT);
+        return ext.endsWith(".dds")||ext.endsWith(".png")||jpeg(ext);
+    }
+    // JPEG dimensions are in a variable-position SOF segment. Skip metadata
+    // without allocating it, so the memory reservation precedes pixel decoding.
+    static int[] jpegSize(File file)throws IOException{
+        try(DataInputStream in=new DataInputStream(new BufferedInputStream(new FileInputStream(file)))){
+            if(in.readUnsignedShort()!=0xffd8)throw new IOException("JPEG 文件头无效："+file.getName());
+            for(int i=0;i<65536;i++){
+                if(in.readUnsignedByte()!=0xff)break;
+                int marker;
+                do{marker=in.readUnsignedByte();}while(marker==0xff);
+                if(marker==0xda||marker==0xd9||marker==0)break;
+                if(marker==1||(marker>=0xd0&&marker<=0xd7))continue;
+                int size=in.readUnsignedShort()-2;
+                if(size<0)break;
+                if(marker>=0xc0&&marker<=0xcf&&marker!=0xc4&&marker!=0xc8&&marker!=0xcc){
+                    if(size<6)break;
+                    in.readUnsignedByte();
+                    int h=in.readUnsignedShort(),w=in.readUnsignedShort(),channels=in.readUnsignedByte();
+                    if(channels==0||size!=6+3*channels||w==0||h==0)break;
+                    return new int[]{w,h};
+                }
+                while(size>0){
+                    int n=in.skipBytes(size);
+                    if(n==0)throw new EOFException();
+                    size-=n;
+                }
+            }
+        }catch(EOFException e){throw new IOException("JPEG 文件头不完整："+file.getName(),e);}
+        throw new IOException("无法读取 JPEG 尺寸："+file.getName());
+    }
     static byte[] header(File file)throws IOException{
         try(DataInputStream in=new DataInputStream(new BufferedInputStream(new FileInputStream(file)))){
-            if(!file.getName().toLowerCase(Locale.ROOT).endsWith(".png")){
+            in.mark(8);
+            boolean png=file.length()>=8&&in.readLong()==0x89504e470d0a1a0aL;
+            in.reset();
+            if(!png){
                 byte[] bytes=new byte[(int)Math.min(file.length(),148)];
                 in.readFully(bytes);return bytes;
             }
@@ -94,14 +140,13 @@ final class ConversionTextures {
     }
     static final class Plan {
         final File file;
-        final boolean dds,linear,flip,circle;
+        final boolean linear,flip,circle;
         final float aspect;
         final int color,use,mode;
         final String suppliedDigest;
         Plan(File file,int mode,boolean linear,int color,int use,boolean flip,boolean circle,float aspect,String digest){
             this.file=file;this.mode=mode;this.linear=linear;this.color=color;this.use=use;
             this.flip=flip;this.circle=circle;this.aspect=aspect;this.suppliedDigest=digest;
-            dds=file.getName().toLowerCase(Locale.ROOT).endsWith(".dds");
         }
         private static File directory(File root,String digest,int[] options)throws Exception{
             StringBuilder key=new StringBuilder("v1-").append(digest);
@@ -116,13 +161,19 @@ final class ConversionTextures {
         }
         Entry prepare(ModelConverter.TextureDecoder decoder,ConversionProgress progress,int percent)throws Exception{
             Json.check(file.isFile()&&file.length()<=256*MIB,"贴图不存在或过大："+file.getName());
-            Json.check(dds||file.getName().toLowerCase(Locale.ROOT).endsWith(".png"),"只支持 DDS 或 PNG："+file.getName());
+            Json.check(supported(file.getName()),"只支持 DDS、PNG 或 JPEG："+file.getName());
             long length=file.length(),stamp=file.lastModified();
             byte[] head=header(file);
+            boolean dds=dds(head);
+            int[] size=jpeg(head)?jpegSize(file):null;
+            Json.check(dds||size!=null||(head.length>=8&&ByteBuffer.wrap(head).getLong()==0x89504e470d0a1a0aL),
+                "无法识别贴图文件头："+file.getName());
             ByteBuffer b=ByteBuffer.wrap(head).order(dds?ByteOrder.LITTLE_ENDIAN:ByteOrder.BIG_ENDIAN);
-            int w=head.length<24?0:b.getInt(16),h=head.length<24?0:b.getInt(dds?12:20);
+            int w=size!=null?size[0]:head.length<24?0:b.getInt(16);
+            int h=size!=null?size[1]:head.length<24?0:b.getInt(dds?12:20);
+            String encoding=size!=null?"JPEG":format(b,dds);
             Json.check(w>0&&h>0&&w<=8192&&h<=8192,"贴图尺寸无效："+file.getName());
-            int resolved=dds||color!=0?color:GpuTextures.pngColor(head,0);
+            int resolved=dds||size!=null||color!=0?color:GpuTextures.pngColor(head,0);
             int block=GpuTextures.astcBlock(use,decoder.compression());
             boolean gpu=(mode!=MODEL||block!=0)&&decoder.gpuAllowed();
             int[] options={dds?1:0,linear?1:0,resolved,use,flip?1:0,circle?1:0,Float.floatToIntBits(aspect),gpu?1:0,mode,block};
@@ -133,7 +184,7 @@ final class ConversionTextures {
                 int[] meta=new int[32];
                 if(dir.isDirectory()&&ConversionIO.cache(ConversionIO.path(dir),null,meta)){
                     dir.setLastModified(System.currentTimeMillis());
-                    if(progress!=null)progress.report("正在复用 "+format(b,dds)+" 贴图缓存",percent);
+                    if(progress!=null)progress.report("正在复用 "+encoding+" 贴图缓存",percent);
                     return new Entry(dir,meta,aspect,true);
                 }
                 // The model path keeps one input plus the decoded image and its first
@@ -143,7 +194,7 @@ final class ConversionTextures {
                     16*MIB+length*2+pixels*(gpu?24:10);
                 acquire(decoder,cost);
                 try{
-                    if(progress!=null)progress.report("正在转换 "+format(b,dds)+" 贴图",percent);
+                    if(progress!=null)progress.report("正在转换 "+encoding+" 贴图",percent);
                     Files.createDirectories(root.toPath());
                     dirty=true;
                     File tmp=Files.createTempDirectory(root.toPath(),"writing-").toFile();

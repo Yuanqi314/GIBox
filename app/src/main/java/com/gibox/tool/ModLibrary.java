@@ -97,13 +97,12 @@ public final class ModLibrary {
     }
     /** Find the geometry INI even when a PC package includes help/menu and face-texture sidecars. */
     static File modRoot(File dir) { return mainIni(dir).getParentFile(); }
-    /** The INI that is converted: the scheme stored in modelswap.txt ("ini"), else the only model INI. */
     static File otherImageIni(File mod) { File loading=LoadingImages.ini(mod);return loading!=null?loading:LoadingImages.Profile.ini(mod); }
     static File mainIni(File mod) { File image=otherImageIni(mod);return image!=null?image:ModConfig.find(mod, overrides(mod).get("ini")); }
     static File ini(File mod) { return ModConfig.mainIni(mod); }
     /** Alternative model INIs of a package, as paths relative to the mod folder; one entry or none: nothing to choose. */
     static List<String> schemes(File mod) { List<String> out = new ArrayList<>(); for (File f : ModConfig.schemeInis(mod)) out.add(ModConfig.relative(mod, f)); return out; }
-    /** A package is usable when it has one model INI, several to choose from, or a single INI (its own error later). */
+    /** Multiple active geometry files are allowed in one package. */
     static void check(File dir) {
         if(otherImageIni(dir)!=null||GliderMod.ini(dir)!=null)return;
         Json.check(!ModConfig.allInis(dir).isEmpty(),"找不到 MOD 的 INI 文件");

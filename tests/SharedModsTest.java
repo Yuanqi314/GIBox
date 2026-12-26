@@ -6,6 +6,13 @@ public final class SharedModsTest {
  static String text(File root,String name)throws Exception{return new String(Files.readAllBytes(new File(root,name).toPath()),StandardCharsets.UTF_8);}
  static Map<String,Object> doc(File root)throws Exception{return Json.obj(Json.read(new File(root,"control.json"),1L<<20),"control");}
  public static void main(String[] args)throws Exception{
+  for(int i=100;i<=2000;i++){
+   ok(Control.parseSceneDistance(Double.toString(i/100.0))==i,"distance round trip "+i);
+   ok(Control.distanceAt(Control.distancePosition(i))==i,"slider round trip "+i);
+  }
+  ok(Control.distanceAt(0f)==100&&Control.distanceAt(1f)==2000,"distance limits");
+  ok(Control.parseSceneDistance(" 1,37 ")==137,"decimal comma");
+  for(String input:new String[]{"", "1.", "0.99","20.01","21","1.234","NaN","1e0","-1"})ok(Control.parseSceneDistance(input)==0,"distance accepted "+input);
   File base=Files.createTempDirectory("gibox-shared-mods-").toFile(),files=new File(base,"private"),cn=new File(base,"cn"),global=new File(base,"global"),b=new File(base,"b");
   Map<String,File> roots=new LinkedHashMap<>();roots.put("cn",cn);roots.put("global",global);
   put(cn,"control.json","{\"enabled\":true,\"selected\":[\"A\"],\"variables\":{\"A\":{\"$look\":1}},\"keySeq\":5,\"keys\":{\"A\":[{\"seq\":5}]},\"exportBones\":7,\"logLevel\":\"debug\"}");
@@ -14,6 +21,9 @@ public final class SharedModsTest {
   put(cn,"models/Persisted/model.json","{\"logic\":{\"main\":\"main\"},\"variants\":{\"vars\":[{\"name\":\"$look\",\"values\":[0,1,2]}]}}");
   put(cn,"logic-persist/Persisted.json","{\"format\":\"gibox-logic-persist\",\"main\":\"main\",\"values\":{\"$look\":2}}");
   SharedMods shared=new SharedMods(files,roots);shared.initialize("cn");
+  Map<String,Object> settings=Json.obj(Json.parse(shared.loadControl("cn")),"control");
+  settings.put("sceneDistancePercent",2000);shared.saveControl("cn",Json.write(settings));
+  ok(((Number)doc(cn).get("sceneDistancePercent")).intValue()==2000&&!doc(global).containsKey("sceneDistancePercent"),"scene distance must stay per client");
   ok(doc(global).get("selected").equals(Collections.singletonList("A"))&&Boolean.TRUE.equals(doc(global).get("enabled")),"switch migration");
   ok(((Number)doc(global).get("exportBones")).intValue()==2&&doc(global).get("logLevel").equals("warning"),"local requests/settings changed");
   ok(((Number)((Map<?,?>)((Map<?,?>)doc(cn).get("variables")).get("Persisted")).get("$look")).intValue()==2,"active client's saved style was lost at migration");

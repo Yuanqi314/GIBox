@@ -13,6 +13,36 @@ public final class ConversionTest {
     public static void main(String[] args)throws Exception{
         File root=Files.createTempDirectory("conversion-test").toFile(),cache=new File(root,"cache");
         try{
+            File mislabeled=new File(root,"packed.dds");
+            try(DataOutputStream data=new DataOutputStream(new FileOutputStream(mislabeled))){
+                data.writeShort(0xffd8);data.writeShort(0xffe1);data.writeShort(4098);data.write(new byte[4096]);
+                data.writeShort(0xffc2);data.writeShort(11);data.writeByte(8);data.writeShort(20);data.writeShort(256);
+                data.write(new byte[]{1,1,17,0});
+            }
+            check(ConversionTextures.supported("ramp.JPEG")&&ConversionTextures.supported("image.jpg"));
+            check(ConversionTextures.jpeg(ConversionTextures.header(mislabeled)));
+            check(Arrays.equals(ConversionTextures.jpegSize(mislabeled),new int[]{256,20}));
+            Map<String,Object> description=new HashMap<>();TextureDiag.header(mislabeled,description);
+            check("jpeg".equals(description.get("kind"))&&description.get("width").equals(256));
+            Files.write(mislabeled.toPath(),new byte[]{-1,-40,-1,-32,0,1});
+            try{ConversionTextures.jpegSize(mislabeled);throw new AssertionError("invalid JPEG segment");}
+            catch(IOException expected){}
+            String typo="[TextureOverrideX]\nhash=12345678\nps-t0 = ResourceMap\n[ResourcMap]\nfilename=Map.dds\n";
+            check(ModConfig.conversionSource(typo).contains("[resourcemap]"));
+            String conflict=typo+"[ResourceMap]\nfilename=other.dds\n";
+            check(ModConfig.conversionSource(conflict).equals(conflict));
+            check(ModConfig.conversionSource(typo+typo).equals(typo+typo));
+            // Auxiliary PC registers do not displace the base color or mask.
+            int[] swapped={1,0,-1};
+            check("diffuse".equals(ModelConverter.materialRole(3,false,1,0,swapped)));
+            check("lightmap".equals(ModelConverter.materialRole(3,false,0,0,swapped)));
+            check("diffuse".equals(ModelConverter.materialRole(1,false,0,0,swapped)));
+            check("normal".equals(ModelConverter.materialRole(7,true,0,0,new int[]{2,0,1})));
+            check("diffuse".equals(ModelConverter.materialRole(15,false,0,15)));
+            check("lightmap".equals(ModelConverter.materialRole(7,false,1,15)));
+            check("unknown".equals(ModelConverter.materialRole(7,false,2,7)));
+            check("normal".equals(ModelConverter.materialRole(7,true,0,7)));
+            check("normal".equals(ModelConverter.materialRole(15,false,0,7)));
             File png=new File(root,"colors.png");
             try(DataOutputStream data=new DataOutputStream(new FileOutputStream(png))){
                 data.writeLong(0x89504e470d0a1a0aL);

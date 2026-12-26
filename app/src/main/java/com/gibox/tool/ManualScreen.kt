@@ -37,7 +37,7 @@ internal fun ManualScreen(state: AppState) {
             Divider()
             EditableRow("部件=渲染器;…（可留空）", mapping) { mapping = it }
             Divider()
-            ToggleRow("转换全部款式（最多 32 种组合）", variants) { variants = it }
+            ToggleRow("转换全部款式", variants) { variants = it }
         }
     }
 }

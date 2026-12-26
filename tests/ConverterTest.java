@@ -20,6 +20,51 @@ public final class ConverterTest {
   byte[] rgba=b(24).putInt(2).putInt(2).putInt(0x01020304).putInt(0x05060708).putInt(0x090a0b0c).putInt(0x0d0e0f10).array();
   Fixtures.skeleton(bones,10000107,"Scene/Avatar_Girl_Catalyst_Citlali",new String[]{"Body"},new String[]{"BoneA"},Collections.singletonMap("Body",Fixtures.target("Body",23521,3,1)));
   List<File> outputs=new ArrayList<>(ModelConverter.convert(src,bones,dest,10000107,"",true,dds->rgba,new StringBuilder()));ok(outputs.size()==1,"variants stay in one folder");
+  // One linked group, two meshes and more than 4096 allowed rows for the first mesh.
+  {
+   File large=new File(root,"large");
+   String styles=ini.replace("[Constants]","[Constants]\nglobal persist $b = 0\nglobal persist $c = 0")
+       .replace("if $variant == 0","if $variant != 16 || $b != 16 || $c != 16")
+       .replace("else if $variant == 1","else");
+   for(String key:Arrays.asList("variant","b","c"))
+    styles+="[Key"+key+"]\ntype=cycle\nkey=5\n$"+key+" = 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16\n";
+   put(src,"mod.ini",styles);
+   ModelConverter.Options options=new ModelConverter.Options().variants(true);
+   try(ModelConverter.BoneReview review=new ModelConverter.BoneReview()){
+    options.review=review;
+    try{
+     ModelConverter.convert(src,bones,large,10000107,options,dds->rgba,new StringBuilder());
+     throw new AssertionError("large group did not prompt");
+    }catch(ModelConverter.StyleWarning warning){
+     ok(warning.count==4913&&!large.exists(),"prompt precedes installation");
+     review.approvedStyles=warning.count;
+    }
+    ModelConverter.convert(src,bones,large,10000107,options,dds->rgba,new StringBuilder());
+   }
+   Map<String,Integer> last=new HashMap<>(Fixtures.set("$variant",16));last.put("$b",16);last.put("$c",16);
+   ok(Fixtures.number(Json.obj(Fixtures.draws(large,0,last).get(0),"draw"),"start")==3,"last outfit survives confirmation");
+   outputs.add(large);
+   // The same threshold applies when a single cycle supplies every choice.
+   StringBuilder cycle=new StringBuilder(ini.replace("if $variant == 0","if $variant != 4096").replace("else if $variant == 1","else"))
+       .append("[KeyLong]\ntype=cycle\nkey=5\n$variant=0");
+   for(int i=1;i<=4096;i++)cycle.append(',').append(i);
+   File single=new File(root,"single");
+   put(src,"mod.ini",cycle+"\n");
+   try(ModelConverter.BoneReview review=new ModelConverter.BoneReview()){
+    options.review=review;
+    try{
+     ModelConverter.convert(src,bones,single,10000107,options,dds->rgba,new StringBuilder());
+     throw new AssertionError("long cycle did not prompt");
+    }catch(ModelConverter.StyleWarning warning){
+     ok(warning.count==4097&&!single.exists(),"long cycle count");
+     review.approvedStyles=warning.count;
+    }
+    ModelConverter.convert(src,bones,single,10000107,options,dds->rgba,new StringBuilder());
+   }
+   ok(ModelManifest.read(single).vars.get("$variant").size()==4097,"single cycle was truncated");
+   outputs.add(single);
+   put(src,"mod.ini",ini);
+  }
   ModelManifest mf=ModelManifest.read(dest);ok(mf.version==2&&mf.vars.get("$variant").equals(Arrays.asList(0,1))&&mf.combos.isEmpty()&&mf.defaults.get("$variant")==0&&Variants.read(dest).defaults.get("$variant")==0,"variants in model.json: "+mf.vars+" "+mf.combos);
   Map<String,Object> d1=Json.obj(Fixtures.draws(dest,0,Fixtures.set("$variant",1)).get(0),"draw");ok(Fixtures.number(d1,"start")==3&&Fixtures.number(d1,"count")==3&&"Material0".equals(d1.get("material")),"combo 1 uses the second index range");
   Map<String,Object> p0=Fixtures.part(dest,0);ok(Fixtures.number(Json.obj(p0.get("target"),"target"),"vertices")==23521&&mf.id==10000107&&mf.names.isEmpty()&&!mf.generation.isEmpty(),"target copied, generation written");
@@ -71,7 +116,8 @@ public final class ConverterTest {
       int color=Fixtures.view(nnOut,Json.obj(m.get("main"),"main").get("data")).getInt(0);
       if(Fixtures.number(d,"slot")==0){ok(color==(variant==0?11:22),"NNFix ps-t0 is albedo, including variants");
        ok(Fixtures.view(nnOut,Json.obj(m.get("lightmap"),"lightmap").get("data")).getInt(0)==33&&!m.containsKey("normalmap"),"NNFix ps-t1 is the mask; no normalmap");}
-      else ok(color==33&&m.containsKey("normalmap")&&!m.containsKey("lightmap"),"NNFix must not leak into another draw");
+      else ok(color==33&&!m.containsKey("normalmap")&&Fixtures.view(nnOut,Json.obj(m.get("lightmap"),"mask").get("data")).getInt(0)==11,
+          "next draw uses its own ps-t0/1 even with reversed filenames");
      }
     }
     ok(nnLog.toString().contains("已按 NNFix 识别贴图")&&!nnLog.toString().contains("已忽略外部 CommandList"),"known texture convention is reported accurately");
@@ -96,6 +142,44 @@ public final class ConverterTest {
    ok(ci.choices.get("$variant").containsAll(Arrays.asList(2,3,4)),"a variable no key sets keeps its comparison values");}
   {Map<String,Integer> v=new HashMap<>();v.put("$dress",4);v.put("$a",2);
    ok(new ModelConverter.Expr("$dress!==4",v).eval()==0&&new ModelConverter.Expr("$dress !== 3",v).eval()==1&&new ModelConverter.Expr("$a===2",v).eval()==1&&new ModelConverter.Expr("-7//2",v).eval()==-4&&new ModelConverter.Expr("2**3+$a",v).eval()==10,"3DMigoto operators");}
+  {
+   Map<String,Integer> vars=new HashMap<>();vars.put("$mode",3);
+   ok(new ModelConverter.Expr("$mode / 2 > 1",vars).eval()==1,"fractional branch");
+   ok(new ModelConverter.Expr("2 ** 3 ** 2",vars).eval()==512,"right associative exponent");
+   ok(new ModelConverter.Expr("2 * 3 ** 2",vars).eval()==18,"exponent before product");
+   ok(new ModelConverter.Expr("2 == 1 < 2",vars).eval()==0,"comparison before equality");
+   ok(new ModelConverter.Expr("-0 === 0",vars).eval()==0,"bitwise equality");
+   ok(new ModelConverter.Expr("16777216 + 1 == 16777216",vars).eval()==1,"FP32 rounding");
+   ok(new ModelConverter.Expr("(0x10 >> 2) | 0b11",vars).eval()==7,"binary, hex and shift");
+   ok(new ModelConverter.Expr("frac(1.75) + abs(-.25)",vars).eval()==1,"math functions");
+   ModelConverter.Expr reusable=new ModelConverter.Expr("$mode + $mode",vars);
+   ok(reusable.eval()==6,"initial binding");vars.put("$mode",5);
+   ok(reusable.eval()==10,"refresh on each assignment");
+   ModelConverter.Expr ordered=new ModelConverter.Expr("$mode - $alpha * 2",vars);
+   vars.put("$alpha",2);ok(ordered.eval()==1,"lexical variable ordering");
+   for(int i=0;i<300;i++)ok(new ModelConverter.Expr("$mode + "+i,vars).eval()==5+i,"cache rotation");
+   vars.put("$alpha",3);
+   ok(ordered.eval()==-1,"recompile after cache eviction without stale bindings");
+   ModelConverter.Ini sample=new ModelConverter.Ini(src);
+   sample.numbers.put("$amount",.25);
+   ModelConverter.Section branch=new ModelConverter.Section("CommandListChoice");
+   Collections.addAll(branch.lines,"if $amount * 4 == 1","vb0 = ResourceA","else","vb0 = ResourceB","endif");
+   ok(sample.active(branch,vars).equals(Collections.singletonList("vb0 = ResourceA")),"fractional default");
+   vars.put("$amount",0);
+   ok(sample.active(branch,vars).equals(Collections.singletonList("vb0 = ResourceB")),"assignment overrides default");
+   for(String operand:new String[]{"time","frame_number","ps-t0","random(2)","x1","index_count"}){
+    ModelConverter.Expr guard=new ModelConverter.Expr("$mode + "+operand,vars);
+    ok(ConversionIO.expressionSelector(guard.code)==null,"do not pair changing input "+operand);
+   }
+   String reverse=ConversionIO.expressionSelector(new ModelConverter.Expr("$alpha - $mode",vars).code);
+   ok(reverse!=null&&!reverse.equals(ConversionIO.expressionSelector(new ModelConverter.Expr("$mode - $alpha",vars).code)),
+       "order and variable identity matter even with equal defaults");
+   for(String dynamic:new String[]{"time","frame_number","ps-t0","random(2)","x1","index_count","$missing"}){
+    boolean rejected=false;
+    try{new ModelConverter.Expr(dynamic,vars).eval();}catch(IllegalArgumentException expected){rejected=true;}
+    ok(rejected,"no guessed runtime operand "+dynamic);
+   }
+  }
   // 13 toggles, each in its own section: 8192 assignments in all, but 13 independent groups of 2, so every toggle is
   // offered. A Resource whose file depends on $tex ties $tex to the section that binds it ($b).
   {File wide=new File(root,"wide");wide.mkdirs();for(String f:new String[]{"Position.buf","Blend.buf","Texcoord.buf","Index.buf","Diffuse.dds"})Files.copy(new File(src,f).toPath(),new File(wide,f).toPath());
@@ -233,6 +317,20 @@ public final class ConverterTest {
   put(src,"mod.ini",scoped);File scopedOut=new File(root,"scoped");outputs.addAll(ModelConverter.convert(src,bones2,scopedOut,10000107,"",false,dds->rgba,new StringBuilder()));
   ByteBuffer sg=Fixtures.data(scopedOut,0,"positions");ok(Fixtures.number(Fixtures.part(scopedOut,0),"vertices")==6&&sg.getFloat(0)==2&&sg.getFloat(3*12)==102,"component Position streams stay separate");
   ok(Fixtures.data(scopedOut,0,"weights").getFloat(32*3)==.5f,"component Blend selection");ok(Fixtures.data(scopedOut,0,"uv").getFloat(3*8)==.5f,"component Texcoord selection");
+  // The section stems suggest exactly the wrong meshes. Both IBs use the same file.
+  String linked=scoped;
+  String[] providerNames={"HeroPosition","HeroBlend","HeroTexcoord","HeroHairPosition","HeroHairBlend","HeroHairTexcoord","HeroBodyA","HeroHairA"};
+  String[] ids={"11111111","22222222","33333333","11111112","22222223","33333334","44444444","44444445"};
+  for(int i=0;i<ids.length;i++)linked=linked.replace("[TextureOverride"+providerNames[i]+"]","[TextureOverride"+providerNames[i]+"]\nhash="+ids[i]);
+  put(src,"mod.ini",linked);
+  File linkedOut=new File(root,"linked");
+  Map<String,String[]> links=new HashMap<>();
+  links.put(ids[6],new String[]{ids[3],ids[4],ids[5]});
+  links.put(ids[7],new String[]{ids[0],ids[1],ids[2]});
+  ModelConverter.Options linkedOpt=new ModelConverter.Options();linkedOpt.pcSkin=links;
+  ModelConverter.convert(src,bones2,linkedOut,10000107,linkedOpt,dds->rgba,new StringBuilder());
+  ok(Fixtures.data(linkedOut,0,"positions").getFloat(0)==102&&Fixtures.data(linkedOut,0,"positions").getFloat(36)==2,"IB to Position hash precedence");
+  ok(Fixtures.data(linkedOut,0,"weights").getFloat(0)==.5f&&Fixtures.data(linkedOut,0,"uv").getFloat(0)==.5f,"IB to Blend and Texcoord hash precedence");
   put(src,"mod.ini",scoped+"\n[TextureOverrideUnrelated]\nib=ResourceIndex\ndrawindexed=3,0,0\n");outputs.addAll(ModelConverter.convert(src,bones2,new File(root,"skip"),10000107,"Unrelated=skip",false,dds->rgba,new StringBuilder()));
   // Unused ambiguous defaults must not override explicit per-draw bindings.
   String conflicting="[TextureOverrideBlend1]\nvb1=ResourceBlend\n[TextureOverrideBlend2]\nvb1=ResourceHairBlend\n";

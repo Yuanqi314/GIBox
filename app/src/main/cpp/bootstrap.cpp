@@ -18,6 +18,7 @@
 #include "vk_capture.hpp"
 #include "uid_hide.hpp"
 #include "camera_fade.hpp"
+#include "scene_distance.hpp"
 #include "ui_input.hpp"
 
 extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_inputKey(JNIEnv*,jclass,jint code,jboolean down){
@@ -65,6 +66,18 @@ void onTextSet(uintptr_t text,uintptr_t value,uintptr_t method){
 void onPopulate(uintptr_t text,uintptr_t helper,uintptr_t method){
  if(text&&helper&&ms::uid::on.load(std::memory_order_relaxed)&&ms::uid::managedUid(*reinterpret_cast<const uintptr_t*>(text+ms::abi::uiTextString))){vertexClear(helper,0);uidHidden.fetch_add(1,std::memory_order_relaxed);return;}
  populateOriginal(text,helper,method);}
+// UnityEngine.Vector3 is passed as a homogeneous float aggregate on arm64.
+struct ScenePoint {float x,y,z;};
+using SectorUpdateFn=void(*)(uintptr_t,ScenePoint,uintptr_t,bool,uintptr_t,uintptr_t);
+using SectorDecisionFn=int32_t(*)(uintptr_t,ScenePoint,uintptr_t,uintptr_t,bool,bool,bool,uintptr_t);
+SectorUpdateFn sectorUpdateOriginal=nullptr;
+SectorDecisionFn sectorDecisionOriginal=nullptr;
+void onSectorUpdate(uintptr_t sector,ScenePoint point,uintptr_t context,bool flag,uintptr_t hotspots,uintptr_t method){
+ ms::sceneDistance::updateSector(sector,[&]{sectorUpdateOriginal(sector,point,context,flag,hotspots,method);});
+}
+int32_t onSectorDecision(uintptr_t sector,ScenePoint point,uintptr_t hotspots,uintptr_t context,bool a,bool b,bool c,uintptr_t method){
+ return ms::sceneDistance::decideSector(sector,[&]{return sectorDecisionOriginal(sector,point,hotspots,context,a,b,c,method);});
+}
 using CameraFadeFn=void(*)(uintptr_t,float,uintptr_t);
 CameraFadeFn cameraFadeOriginal=nullptr;
 void onCameraFade(uintptr_t self,float value,uintptr_t method){cameraFadeOriginal(self,ms::cameraFade::adjust(self,value),method);}
@@ -220,7 +233,6 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
    tracker.setDrawHashes(probes);
    ms::vkhook::configureVulkanProbes(probes);
    install();
-   tracker.perf.enabled.store(installed,std::memory_order_relaxed);
    if(installed)try{
     ms::vkhook::stageVulkanRegistry(sharedDir(pkg),selected,compatibility);
     for(const auto& note:ms::vkhook::publishVulkanRegistry(master,selected,compatibility,loadingFit)){
@@ -257,6 +269,17 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
  runtime=std::move(rt);published.store(runtime.get(),std::memory_order_release);
  int result=DobbyInstrument(reinterpret_cast<void*>(image.base+ms::abi::at(ms::abi::tick)),onTick);
  if(result!=0){published.store(nullptr,std::memory_order_release);runtime.reset();throw std::runtime_error("DobbyInstrument 失败："+std::to_string(result));}bootStatus(pkg,"ready","模型运行时已就绪");
+ if(ms::abi::streamingProfileSlot){
+  const ms::abi::CodeCheck update{ms::abi::sectorUpdate,"ff4305d1ef3b0b6ded330c6deb2b0d6d"};
+  const ms::abi::CodeCheck decision{ms::abi::sectorDecision,"ff4303d1ea2b00fde923066dfd7b07a9"};
+  if(!codeMatches(image.base,update)||!codeMatches(image.base,decision))bootLog(pkg,"scene-distance-disabled","区块距离入口校验失败");
+  else if(DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(update.rva)),reinterpret_cast<dobby_dummy_func_t>(onSectorUpdate),
+                    reinterpret_cast<dobby_dummy_func_t*>(&sectorUpdateOriginal))!=0||!sectorUpdateOriginal||
+          DobbyHook(reinterpret_cast<void*>(image.base+ms::abi::at(decision.rva)),reinterpret_cast<dobby_dummy_func_t>(onSectorDecision),
+                    reinterpret_cast<dobby_dummy_func_t*>(&sectorDecisionOriginal))!=0||!sectorDecisionOriginal)
+   bootLog(pkg,"scene-distance-disabled","区块距离挂钩失败");
+  else ms::sceneDistance::installed.store(true,std::memory_order_release);
+ }
  if(vulkanInstalled&&ms::abi::found(ms::abi::at(ms::abi::avatarLodShift))){
   const ms::abi::CodeCheck entry{ms::abi::avatarLodShift,"ff8300d1fe4f01a9e8bf05f0ff130039"};
   if(!codeMatches(image.base,entry))bootLog(pkg,"lod-source-disabled","角色降级入口校验失败，保留普通 LOD 固定");

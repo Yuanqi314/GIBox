@@ -5,6 +5,7 @@
 #include "ui_input.hpp"
 #include "uid_hide.hpp"
 #include "camera_fade.hpp"
+#include "scene_distance.hpp"
 #include "model.hpp"
 #include "logfmt.hpp"
 #include "texture_diag.hpp"
@@ -43,7 +44,7 @@ std::string hex(uint64_t v){char b[24];std::snprintf(b,sizeof(b),"0x%llx",static
 // select: a cycle's preset by index (the App's direct choice); hold: 1 down, 2 up (a hold key as an on / off switch).
 struct KeyPress {long long seq=0;size_t file=0;std::string section;bool back=false;int select=-1,hold=0;uint64_t expires=0;bool operator==(const KeyPress& o)const{return expires==o.expires&&seq==o.seq&&file==o.file&&section==o.section&&back==o.back&&select==o.select&&hold==o.hold;}};
 struct TexModControl {std::string paimonTextureMod,paimonMeshMod;bool capture=false,paimonTint=false;vkcap::Mode hash=vkcap::Mode::Off;std::vector<std::string> vulkanCompatibility;};
-struct ControlState {std::string loadingFit="original";cameraFade::Mode cameraFadeMode=cameraFade::Mode::Original;TexModControl tex;bool enabled=false,hideUid=false,synthesisButton=false;int logLevel=int(Level::Info);std::vector<std::string> selected;long long exportBones=0,refreshBones=0,gimiGuideRequest=0;unsigned refreshBonesCharacter=0;std::map<std::string,std::map<std::string,int>> variables;std::map<std::string,std::vector<KeyPress>> keys;vkcap::SkinChoiceEdits variableEdits;};
+struct ControlState {bool vulkanPerf=false;int sceneDistancePercent=100;std::string loadingFit="original";cameraFade::Mode cameraFadeMode=cameraFade::Mode::Original;TexModControl tex;bool enabled=false,hideUid=false,synthesisButton=false;int logLevel=int(Level::Info);std::vector<std::string> selected;long long exportBones=0,refreshBones=0,gimiGuideRequest=0;unsigned refreshBonesCharacter=0;std::map<std::string,std::map<std::string,int>> variables;std::map<std::string,std::vector<KeyPress>> keys;vkcap::SkinChoiceEdits variableEdits;};
 ControlState parseControl(const std::string& raw){
  Json c=JsonParser(raw).parse();require(c.type==Json::Object,"control.json 不是对象");ControlState s;
  const auto& a=c.at("selected");require(a.type==Json::Array,"selected 列表无效");
@@ -51,6 +52,9 @@ ControlState parseControl(const std::string& raw){
  auto integerOf=[](const Json& j){if(j.type==Json::Null)return 0LL;require(j.type==Json::Number&&std::floor(j.number)==j.number&&std::abs(j.number)<=9007199254740991.,"control.json 计数值无效");return static_cast<long long>(j.number);};
  s.enabled=c.at("enabled").type==Json::Bool&&c.at("enabled").boolean;s.exportBones=integerOf(c.at("exportBones"));
  s.gimiGuideRequest=integerOf(c.at("gimiGuideRequest"));
+ s.vulkanPerf=jbool(c.at("experiments"),"vulkanPerf",false);
+ const auto& distance=c.at("sceneDistancePercent");
+ if(distance.type==Json::Number)s.sceneDistancePercent=sceneDistance::percent(distance.number);
  if(c.at("cameraFade").type==Json::String)s.cameraFadeMode=cameraFade::fromName(c.at("cameraFade").string);
  const auto& synthesis=c.at("synthesisButton");s.synthesisButton=synthesis.type==Json::Bool&&synthesis.boolean;
  s.hideUid=c.at("hideUid").type==Json::Bool&&c.at("hideUid").boolean;
@@ -65,7 +69,7 @@ ControlState parseControl(const std::string& raw){
  for(auto& model:keys.object){require(model.second.type==Json::Array&&model.second.array.size()<=32,"按键列表无效");
   for(auto& k:model.second.array){require(k.type==Json::Object,"按键项无效");KeyPress x;x.seq=integerOf(k.at("seq"));auto file=integerOf(k.at("file"));require(x.seq>0&&file>=0&&file<64,"按键序号或文件无效");x.file=size_t(file);
    require(k.at("section").type==Json::String&&!k.at("section").string.empty()&&k.at("section").string.size()<=256,"按键段名无效");x.section=k.at("section").string;x.back=k.at("back").type==Json::Bool&&k.at("back").boolean;
-   if(k.at("select").type==Json::Number){auto i=integerOf(k.at("select"));require(i>=0&&i<4096,"按键 select 无效");x.select=int(i);}
+   if(k.at("select").type==Json::Number){auto i=integerOf(k.at("select"));require(i>=0&&i<INT32_MAX,"按键 select 无效");x.select=int(i);}
    if(k.at("hold").type==Json::String){require(k.at("hold").string=="down"||k.at("hold").string=="up","按键 hold 无效");x.hold=k.at("hold").string=="down"?1:2;}
    if(k.at("expires").type==Json::Number){auto until=integerOf(k.at("expires"));if(until>0)x.expires=uint64_t(until);}
    s.keys[model.first].push_back(x);}}
@@ -124,15 +128,34 @@ std::string hex8(uint32_t v){char b[12];std::snprintf(b,sizeof b,"%08x",v);retur
 // Loading screens continue to submit Vulkan work even while Runtime::tick is suspended.
 // Drain each bounded window exactly once, from the independent control loop when present.
 template<class Emit> void reportVulkanResources(vkcap::Tracker& capture,Emit emit){
-  for(const auto& sample:capture.takeImageSamples())emit("vulkan-image-resource",sample);
-  for(const auto& sample:capture.takeResourceSamples())
-   emit("vulkan-resource",std::string(sample.compute?"dispatch #":"draw #")+std::to_string(sample.pass)+" "+
-    vkcap::resourceSlotName(sample.identity.slot)+":"+hex8(sample.identity.hash)+
-    (sample.count?"，firstIndex "+std::to_string(sample.first)+"，indexCount "+std::to_string(sample.count):""));
+  auto images=capture.takeImageSamples();
+  if(!images.empty()&&images.front().find("uploads=")==0){
+   std::istringstream fields(images.front());
+   std::string summary,field;
+   while(fields>>field)if(field.size()>2&&field.compare(field.size()-2,2,"=0")!=0){
+    if(!summary.empty())summary+=" ";
+    summary+=field;
+   }
+   if(!summary.empty())emit("vulkan-image-resource",summary);
+  }
+  const auto samples=capture.takeResourceSamples();
+  if(!samples.empty()){
+   std::string detail;
+   for(const auto& sample:samples){
+    if(detail.size()>180){detail+=" …";break;}
+    if(!detail.empty())detail+=" ";
+    detail+=vkcap::resourceSlotName(sample.identity.slot)+"="+hex8(sample.identity.hash);
+   }
+   emit("vulkan-resource",std::to_string(samples.size())+" 项 "+detail);
+  }
 }
 void vulkanSettings(const ControlState& ctl,bool openGuide,bool choicesChanged,bool finishLogic){
  auto& capture=vkcap::tracker();
  std::unique_lock<std::shared_mutex> lock(capture.registryMutex);
+ if(ctl.vulkanPerf&&capture.perf.enabled.load(std::memory_order_relaxed)&&ctl.enabled!=capture.perf.replacing){
+  capture.noteTextureEvent("vulkan-perf",capture.perf.report());
+ }
+ capture.perf.configure(ctl.vulkanPerf,ctl.enabled);
  if(openGuide||!ctl.enabled){capture.openGimiGuide.store(openGuide,std::memory_order_relaxed);}
    if(capture.renderTextures)capture.setRenderReplacement(ctl.enabled,ctl.selected,ctl.loadingFit);
    if(choicesChanged||!std::atomic_load(&capture.skinChoices))capture.setSkinChoices(ctl.variables,ctl.variableEdits);
@@ -173,7 +196,7 @@ void routeVulkanKeys(const ControlState& ctl,std::map<std::string,long long>& ke
    for(const auto& key:input){
     if(key.seq<=seen)continue;
     seen=key.seq;
-    if(active){keys.push_back({mod,key.section,key.file,key.select,key.hold,key.back,uint64_t(key.seq),key.expires});}
+    if(active){keys.push_back({mod,key.section,key.file,key.select,key.hold,key.back,uint64_t(key.seq),key.expires,ctl.logLevel==int(Level::Debug)});}
    }
   }
   if(!keys.empty()){capture.queueSkinKeys(std::move(keys));}
@@ -231,6 +254,16 @@ void writeShaderSamples(const std::string& dir,size_t first,const std::vector<vk
         <<",\"entry\":"<<quote(sample.entry)<<",\"fragmentCrc32c\":"<<quote(hash)<<",\"file\":"<<quote(file)
         <<",\"vertexEntry\":"<<quote(sample.vertexEntry)<<",\"vertexCrc32c\":"<<quote(vertexHash)<<",\"vertexFile\":"<<quote(vertexFile)
         <<",\"subpass\":"<<sample.subpass<<",\"setCount\":"<<sample.setCount<<",\"colorFormats\":["<<formats<<']';
+  if(const auto& probe=sample.probe){
+   using Context=vkcap::ShaderDrawSample::ProbeContext;
+   report<<",\"geometryShaderEnabled\":"<<(probe->geometryEnabled?"true":"false")
+         <<",\"depthAttachment\":"<<quote(probe->depth==Context::Bound?"bound":probe->depth==Context::Empty?"empty":"unknown");
+   if(probe->depth==Context::Bound){
+    report<<",\"depthFormat\":"<<probe->format<<",\"depthUsage\":"<<probe->usage
+          <<",\"depthSamples\":"<<probe->samples<<",\"depthLayout\":"<<probe->layout
+          <<",\"depthSize\":["<<probe->width<<','<<probe->height<<']';
+   }
+  }
   if(const auto& evidence=sample.evidence){
    const auto submitted=evidence->recording?evidence->recording->submitUs.load(std::memory_order_acquire):0;
    if(evidence->recording){
@@ -567,6 +600,7 @@ struct Runtime::Impl {
  // ---- game thread only
  struct Owned {std::vector<uint32_t> handles;};
  struct Character {Ptr entity=0;unsigned runtime=0,config=0;} ch;
+ sceneDistance::Override distance;
  ControlState ctl;std::vector<ModelInfo> models;long long exportSeen=0,boneRefreshDone=0;unsigned boneRefreshDoneId=0;
  Recent<std::pair<Ptr,uint32_t>,Fingerprint> fpCache{8192};
  Recent<std::pair<Ptr,Ptr>,std::string> rendererNames{2048};
@@ -875,7 +909,7 @@ struct Runtime::Impl {
         " peak_bytes="+std::to_string(capture.temporaryPeakBytes.load(std::memory_order_relaxed))+
         " group_budget_fallbacks="+std::to_string(capture.temporaryBudgetFallbacks.load(std::memory_order_relaxed)));
    }
-   for(const auto& p:capture.drawStats()){targets+=(targets.empty()?"":"，")+hex8(p.hash)+"：上传 "+std::to_string(p.uploads)+" / 绘制样本 "+std::to_string(p.draws);}
+   for(const auto& p:capture.drawStats()){if(!p.uploads&&!p.draws)continue;if(targets.size()>256){targets+=" …";break;}targets+=(targets.empty()?"":"，")+hex8(p.hash)+"：上传 "+std::to_string(p.uploads)+" / 绘制样本 "+std::to_string(p.draws);}
    log("vulkan-draw-status","函数查询已包装 "+std::to_string(stats.wrapped)+
     " 次，Vulkan 设备创建 "+std::to_string(capture.deviceCreates.load(std::memory_order_relaxed))+
     " 次，队列提交 "+std::to_string(capture.queueSubmits.load(std::memory_order_relaxed))+
@@ -885,15 +919,16 @@ struct Runtime::Impl {
      log("vulkan-skin-layout",capture.skinMods[miss.profile]+"，管线 "+hex(miss.pipeline)+"，"+miss.details);
     std::map<std::string,uint64_t> draws;for(size_t i=0;i<capture.skinMods.size();i++){
      const auto total=capture.profileDraws[i].load(std::memory_order_relaxed);
-     draws[capture.skinMods[i]]+=total;
+     if(total)draws[capture.skinMods[i]]+=total;
      if(i<capture.partMisses.size()){
       auto& part=capture.partMisses[i];
       const auto resources=part.resources.exchange(0),pose=part.pose.exchange(0),budget=part.budget.exchange(0);
       const auto current=part.current.exchange(0),previous=part.previous.exchange(0),host=part.host.exchange(0);
-      if(resources||pose||budget||current||previous)log("vulkan-skin-part",capture.skinMods[i]+" profile="+std::to_string(i)+
+      const auto historyReset=part.historyReset.exchange(0);
+      if(resources||pose||budget||current||previous||historyReset)log("vulkan-skin-part",capture.skinMods[i]+" profile="+std::to_string(i)+
        " draws_total="+std::to_string(total)+" resources="+std::to_string(resources)+" pose="+std::to_string(pose)+
        " output_budget="+std::to_string(budget)+" gate_current="+std::to_string(current)+
-       " gate_previous="+std::to_string(previous)+" gate_host="+std::to_string(host));
+       " gate_previous="+std::to_string(previous)+" gate_host="+std::to_string(host)+" history_reset="+std::to_string(historyReset));
      }
      if(const auto bones=capture.skinBoneErrors[i].exchange(0,std::memory_order_relaxed))
       log("vulkan-skin-bounds",capture.skinMods[i]+"：MOD 骨骼索引至少需要 "+std::to_string(bones>>16)+" 根，实时矩阵只有 "+std::to_string(bones&0xffffu)+" 根，未确认 PC 矩阵读取范围或额外矩阵来源，保留原版绘制");
@@ -947,14 +982,28 @@ struct Runtime::Impl {
      "，单次原版蒙皮复用 "+std::to_string(capture.nativeSkinReused.load(std::memory_order_relaxed))+
      "，已生成姿态的后续换绑 "+std::to_string(capture.sharedPoseDraws.load(std::memory_order_relaxed))+
      "，已验证跨命令缓冲换绑 "+std::to_string(capture.skinCrossDraws.load(std::memory_order_relaxed))+
-     "，MOD 蒙皮 "+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed))+"，换绑 "+std::to_string(capture.sharedDraws.load(std::memory_order_relaxed))+
+     "，独立 MOD 派发 "+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed))+"，双输出派发 "+std::to_string(capture.skinPairedDispatches.load(std::memory_order_relaxed))+"，换绑 "+std::to_string(capture.sharedDraws.load(std::memory_order_relaxed))+
      "，光照贴图换绑 "+std::to_string(capture.lightMapDraws.load(std::memory_order_relaxed))+"，法线贴图换绑 "+std::to_string(capture.normalMapDraws.load(std::memory_order_relaxed))+
      "，保持原样 "+std::to_string(capture.sharedMisses.load(std::memory_order_relaxed))+models);
     log("vulkan-skin-work","original_vertices="+std::to_string(capture.skinOriginalVertices.load(std::memory_order_relaxed))+
      " packed_vertices="+std::to_string(capture.skinPackedVertices.load(std::memory_order_relaxed))+
      " mod_dispatch_vertices="+std::to_string(capture.skinModVertices.load(std::memory_order_relaxed))+
      " trimmed_dispatches="+std::to_string(capture.skinTrimmedDispatches.load(std::memory_order_relaxed))+
+     " live_trims="+std::to_string(capture.skinLiveTrims.load(std::memory_order_relaxed))+
+     " live_saved="+std::to_string(capture.skinLiveSaved.load(std::memory_order_relaxed))+
      " saved_vertices="+std::to_string(capture.skinSavedVertices.load(std::memory_order_relaxed))+
+     " shared_inputs="+std::to_string(capture.skinSharedInputs.load(std::memory_order_relaxed))+
+     " native_range_reuse="+std::to_string(capture.skinNativeRangeReuse.load(std::memory_order_relaxed))+
+     " paired_dispatches="+std::to_string(capture.skinPairedDispatches.load(std::memory_order_relaxed))+
+     " pair_fallbacks="+std::to_string(capture.skinPairFallbacks.load(std::memory_order_relaxed))+
+     " pair_state="+std::to_string(capture.skinPairState.load(std::memory_order_relaxed))+
+     " pair_pipeline="+std::to_string(capture.skinPairPipeline.load(std::memory_order_relaxed))+
+     " pair_pending="+std::to_string(capture.skinPairPending.load(std::memory_order_relaxed))+
+     " compact_jobs="+std::to_string(capture.skinCompactJobs.load(std::memory_order_relaxed))+
+     " paired_split_jobs="+std::to_string(capture.skinPairedSplits.load(std::memory_order_relaxed))+
+     " pair_multiple="+std::to_string(capture.skinPairMultiple.load(std::memory_order_relaxed))+
+     " pair_public="+std::to_string(capture.skinPairPublic.load(std::memory_order_relaxed))+
+     " separate_mod_dispatches="+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed))+
      " submitted_input_sets="+std::to_string(capture.skinUsageSets.load(std::memory_order_relaxed))+
      " submitted_distinct_vertices="+std::to_string(capture.skinUsedVertices.load(std::memory_order_relaxed))+
      " usage_omitted="+std::to_string(capture.skinUsageOmitted.load(std::memory_order_relaxed))+
@@ -963,7 +1012,7 @@ struct Runtime::Impl {
     if(textured){const int upload=capture.textureUpload.load(std::memory_order_relaxed);line+=upload==1?"，贴图已排入队列":upload<0?"，贴图准备失败":"，等待贴图上传";}
     for(size_t i=0;i<2;i++)line+=(textured?(i==0?"，槽 0":"，槽 1"):(i==0?"，绿":"，紫"))+std::string("：换绑 ")+std::to_string(capture.tintDraws[i].load(std::memory_order_relaxed))+"，保持原样 "+std::to_string(capture.tintMisses[i].load(std::memory_order_relaxed));
     if(capture.skinnedModel)line+="，已匹配原版蒙皮 "+std::to_string(capture.originalSkinJobs.load(std::memory_order_relaxed))+
-     "，MOD 蒙皮 "+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed));
+     "，独立 MOD 派发 "+std::to_string(capture.skinDispatches.load(std::memory_order_relaxed))+"，双输出派发 "+std::to_string(capture.skinPairedDispatches.load(std::memory_order_relaxed));
     log(capture.skinnedModel?"vulkan-skin-status":textured?"vulkan-texture-status":"vulkan-tint-status",line);
    }}
  }
@@ -2237,6 +2286,8 @@ struct Runtime::Impl {
   if(control){
    const bool choicesChanged=ctl.variables!=control->variables||ctl.variableEdits!=control->variableEdits;
    const bool finishLogic=(ctl.enabled&&!control->enabled)||ctl.selected!=control->selected;
+   if(!abi::streamingProfileSlot&&control->sceneDistancePercent!=100&&ctl.sceneDistancePercent!=control->sceneDistancePercent)
+    log("scene-distance-disabled","当前客户端不支持场景渲染距离");
    ctl=std::move(*control);synthesis.setEnabled(ctl.synthesisButton);
    if(!externalVulkan){
     vulkanSettings(ctl,openGuide,choicesChanged,finishLogic);
@@ -2258,6 +2309,11 @@ struct Runtime::Impl {
     perfReportAt=now+5000;
    }
    tickPhase="读取文件与当前角色";if(!worker.background()){workerTick(now);}consume();synthesis.collect();
+   tickPhase="场景渲染距离";
+   if(distance.update(e,ctl.sceneDistancePercent))
+    log("scene-distance",ctl.sceneDistancePercent==100?"已恢复原版":"区块距离与场景模型细节 "+std::to_string(ctl.sceneDistancePercent)+"%，图层预加载与激活保持原版");
+   if(distance.reportDue(now))log("scene-distance-stats",sceneDistance::counters.report());
+   tickPhase="读取当前角色";
    const auto previous=ch;ch=current();
    if(previous.entity!=ch.entity||previous.config!=ch.config)lodPinAt=0;
    tickPhase="骨骼库与预览";
@@ -2302,6 +2358,7 @@ int32_t Runtime::beforeAvatarLodShift(Ptr helper,int32_t shift)noexcept{
 }
 void Runtime::shutdown(){
  if(!p->externalVulkan)p->worker.post([impl=p.get()]{flushLogicPersist(impl->shared);});
+ p->distance.reset(p->e);
  p->synthesis.setEnabled(false);
  p->stopLodTrace();
  p->releaseDeferredLods(true);

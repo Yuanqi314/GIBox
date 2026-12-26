@@ -1,6 +1,7 @@
 // Fake managed objects exercise runtime state transitions without a game process.
 #include "runtime.hpp"
 #include "camera_fade.hpp"
+#include "scene_distance.hpp"
 #include "logic_game.hpp"
 #include "vk_capture.hpp"
 #include "texture_diag.hpp"
@@ -61,7 +62,7 @@ struct Fake {
  Ptr gameObjectOf(std::vector<Ptr> renderers){Ptr g=object("gameobject","Avatar_Girl_Catalyst_Citlali_Manekin");for(Ptr r:renderers)goOfRenderer[r]=g;goChildren[g]=renderers;return g;}
  void world(Ptr r){store<Ptr>(owner+0x68,r?array(8,1,&r):array(8,0));}
  Fake(unsigned listOffset=kList,unsigned currentOffset=kCurrent,unsigned runtimeOffset=kRuntime,unsigned configOffset=kConfig){
-  void* p=mmap(nullptr,0x16000000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);assert(p!=MAP_FAILED);base=reinterpret_cast<Ptr>(p);Ptr root=alloc(abi::managerSlot+0x10);manager=alloc(0x300);store<Ptr>(base+abi::at(abi::manager),root);store<Ptr>(root+abi::managerSlot,manager);store<uint32_t>(manager+currentOffset,7);
+  void* p=mmap(nullptr,0x16000000,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);assert(p!=MAP_FAILED);base=reinterpret_cast<Ptr>(p);Ptr root=alloc(std::max(abi::managerSlot,abi::streamingProfileSlot)+0x10);manager=alloc(0x300);store<Ptr>(base+abi::at(abi::manager),root);store<Ptr>(root+abi::managerSlot,manager);store<uint32_t>(manager+currentOffset,7);
   Ptr entity=alloc(0x520),list=alloc(0x20);store<Ptr>(manager+listOffset,list);store<Ptr>(list+0x10,array(8,1,&entity));store<uint32_t>(list+0x18,1);store<uint32_t>(entity+runtimeOffset,7);store<uint32_t>(entity+configOffset,10000107);owner=alloc(0x70);store<Ptr>(entity+abi::entityVisual,owner);
   klass=kindClass("renderer");Ptr scenes=object("transform","Scene");skeletonRoot=object("transform","Avatar_Girl_Catalyst_Citlali");obj[skeletonRoot].parent=scenes;kavehRoot=object("transform","Avatar_Boy_Sword_Kaveh");obj[kavehRoot].parent=scenes;}
  ~Fake(){for(void* p:allocated)std::free(p);munmap(reinterpret_cast<void*>(base),0x16000000);}
@@ -210,22 +211,103 @@ int main(){
   std::string media=root+(global?"/global73":"/cn73"),package=global?"com.miHoYo.GenshinImpact":pkg;
   auto shared=media+"/"+package+"/GIBox";
   std::filesystem::create_directories(shared);
-  write(shared+"/control.json",R"({"enabled":false,"selected":[],"cameraFade":"disabled"})");
+  write(shared+"/control.json",R"({"enabled":false,"selected":[],"experiments":{"vulkanPerf":true},"cameraFade":"disabled"})");
   Runtime runtime(engine,package,media+"/private",media,false);
   runtime.tick(1000);
   assert(cameraFade::adjust(0,1.f)==1.f&&!cameraFade::intercepted.load());
   assert(cameraFade::adjust(0,.35f)==1.f&&cameraFade::intercepted.load());
   runtime.tick(1600);
+  assert(vkcap::tracker().perf.enabled);
   assert(cameraFade::adjust(0,0.f)==1.f);
   runtime.tick(2200);
   write(shared+"/control.json",R"({"enabled":false,"selected":[],"cameraFade":"original"})");
   runtime.tick(2800);
+  assert(!vkcap::tracker().perf.enabled);
   assert(cameraFade::adjust(0,.35f)==.35f&&!cameraFade::intercepted.load());
   auto events=text(shared+"/GIBox Log.txt");
   assert(events.find("camera-fade-applied")!=std::string::npos&&events.find("camera-fade-applied")==events.rfind("camera-fade-applied"));
   auto skeleton=text(shared+"/skeletons/10000107/skeleton.json");
   assert(skeleton.find(id)!=std::string::npos&&skeleton.find("\"vertices\":123")!=std::string::npos);
+  // Distance works with MOD replacement off. The old profile may survive a
+  // teleport and be reused, so restore it before releasing its GC handle.
+  const Ptr slot=load<Ptr>(engine.base+abi::at(abi::manager))+abi::streamingProfileSlot;
+  auto profile=[&]{
+   Ptr obj=f->alloc(0xc0);
+   store<Ptr>(obj+0x10,f->alloc(0x20));
+   store<float>(obj+0x2c,1.25f);store<float>(obj+0x30,.5f);
+   store<float>(obj+0x34,.75f);store<float>(obj+0x40,2.f);store<float>(obj+0x44,1.f);
+   store<float>(obj+0x48,40.f);store<float>(obj+0x58,800.f);
+   return obj;
+  };
+  auto distance=[&](const std::string& value,uint64_t now){
+   write(shared+"/control.json","{\"enabled\":false,\"selected\":[],\"sceneDistancePercent\":"+value+"}");
+   runtime.tick(now);
+  };
+  const Ptr first=profile(),second=profile();
+  store<Ptr>(slot,first);
+  distance("150",3000);
+  assert(load<float>(first+0x34)==.75f&&sceneDistance::activePercent==100);
+  sceneDistance::installed=true;
+  runtime.tick(3200);runtime.tick(3400);
+  assert(load<float>(first+0x34)==1.125f&&load<float>(first+0x40)==3.f&&load<float>(first+0x44)==1.5f);
+  assert(load<float>(first+0x2c)==1.25f&&load<float>(first+0x30)==.5f);
+  assert(load<float>(first+0x48)==40.f&&load<float>(first+0x58)==1200.f);
+  const Ptr sector=f->alloc(0x190),limit=sector+abi::sector.limit,state=sector+abi::sector.state;
+  store<float>(limit,600.f);store<int32_t>(state,2);
+  // At 750 units, the stock local limit of 600 would mask the profile change.
+  sceneDistance::updateSector(sector,[&]{
+   assert(load<float>(limit)==900.f);
+   auto result=sceneDistance::decideSector(sector,[&]{
+    assert(load<float>(limit)==900.f);
+    return 750.f<load<float>(limit)?1:2;
+   });
+   store<float>(sector+abi::sector.distance,750.f);store<int32_t>(state,result);
+  });
+  assert(load<float>(limit)==600.f&&load<int32_t>(state)==1);
+  assert(sceneDistance::counters.fromHlod==1&&sceneDistance::counters.furthest==750);
+  assert(sceneDistance::decideSector(sector,[&]{return int(load<float>(limit));})==900);
+  assert(load<float>(limit)==600.f&&sceneDistance::counters.extended==2);
+  sceneDistance::updateSector(sector,[&]{store<float>(limit,500.f);});
+  assert(load<float>(limit)==500.f);
+  store<float>(limit,-1.f);
+  sceneDistance::updateSector(sector,[&]{assert(load<float>(limit)==-1.f);});
+  store<float>(first+0x40,4.f);
+  distance("125",3600);
+  assert(load<float>(first+0x40)==5.f&&load<float>(first+0x44)==1.25f&&load<float>(first+0x58)==1000.f);
+  store<Ptr>(slot,second);runtime.tick(3800);
+  assert(load<float>(first+0x40)==4.f&&load<float>(first+0x44)==1.f&&load<float>(second+0x40)==2.5f);
+  assert(load<float>(first+0x34)==.75f&&load<float>(first+0x58)==800.f);
+  store<float>(second+0x34,.25f);
+  distance("100",4000);
+  assert(load<float>(second+0x34)==.25f&&load<float>(second+0x40)==2.f&&sceneDistance::activePercent==100);
+  store<float>(limit,600.f);
+  assert(sceneDistance::decideSector(sector,[&]{return int(load<float>(limit));})==600);
+  distance("200",4200);
+  assert(load<float>(second+0x40)==4.f);
+  distance("2000",4300);
+  assert(load<float>(second+0x40)==40.f&&load<float>(second+0x34)==5.f&&load<float>(second+0x58)==16000.f);
+  assert(load<float>(second+0x2c)==1.25f&&load<float>(second+0x30)==.5f&&load<float>(second+0x48)==40.f);
+  assert(sceneDistance::decideSector(sector,[&]{return int(load<float>(limit));})==12000);
+  distance("2001",4400);
+  assert(load<float>(second+0x40)==2.f);
+  distance("137",4500);
+  assert(sceneDistance::activePercent==137&&load<float>(second+0x40)==2.74f);
+  distance("115.5",4700);
+  assert(load<float>(second+0x40)==2.f);
+  store<Ptr>(slot,0);distance("200",5000);
+  assert(sceneDistance::activePercent==100);
+  store<Ptr>(slot,second);runtime.tick(5200);
+  assert(load<float>(second+0x40)==4.f);
+  store<int32_t>(state,2);
+  sceneDistance::updateSector(sector,[&]{store<int32_t>(state,1);});
+  runtime.tick(15100);
+  assert(text(shared+"/GIBox Log.txt").find("scene-distance-stats")==std::string::npos);
+  runtime.tick(15200);
+  assert(text(shared+"/GIBox Log.txt").find("其中HLOD转LOD=1")!=std::string::npos);
+  assert(sceneDistance::counters.updates==0);
   runtime.shutdown();assert(f->handles.empty());
+  assert(load<float>(second+0x40)==2.f&&load<float>(second+0x58)==800.f&&sceneDistance::activePercent==100);
+  sceneDistance::installed=false;
  }
  assert(abi::select("6d85e3141bcd6b508f3e853bab508cc407278eac"));
  Fake fake;f=&fake;

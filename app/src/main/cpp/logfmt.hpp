@@ -26,7 +26,7 @@ inline Level levelOf(const std::string& state){
  if(state=="error"||state=="buildid-mismatch"||ends("-error"))return Level::Error;
  for(const char* w:{"find-disabled","bind-incompatible","restore-materials-dead","hook-skip","attach-skip","attachment-dropped","renderer-type-dump","target-missing","handoff-type-wait","bone-export-skip","build-retry","world-renderers","bone-library-partial","slot-textures-lost","logic-miss"})if(state==w)return Level::Warning;
  if(ends("-disabled"))return Level::Warning;
- if(state=="vulkan-install-diag")return Level::Debug;
+ if(state=="vulkan-install-diag"||state=="vulkan-key-guard")return Level::Debug;
  for(const char* d:{"bind-passed","bind-filter-stats","discover-skip","direct-mesh-prepared","handoff-type","array-classes","bone-library-unchanged","bone-library-wait","preload","texture-read","variant-textures-loading","experiments","experiment-mesh","experiment-rebuild","appearance","glow-hooks","glow-note","glow-window","glow-write","glow-diff","direct-textures-copied","animation-load","animation-read","animation-build","animation-ready","animation-frame","animation-stats","animation-mark","logic-persist-saved"})if(state==d)return Level::Debug;
  return Level::Info;}
 // control.json "logLevel": disabled / warning / info / debug (the d3dx.ini [Logging] values XXMI writes). Default info.

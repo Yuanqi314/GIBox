@@ -421,7 +421,9 @@ struct Catalog {
    if(recipe){
     auto& restored=recipe->definitions[ref.attachment];
     if(main){restored.loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;restored.storeOp=VK_ATTACHMENT_STORE_OP_STORE;}
+    else{restored.loadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;}
     if(stencil){restored.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_LOAD;restored.stencilStoreOp=VK_ATTACHMENT_STORE_OP_STORE;}
+    else{restored.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_DONT_CARE;}
     restored.initialLayout=restored.finalLayout;
    }
    return true;

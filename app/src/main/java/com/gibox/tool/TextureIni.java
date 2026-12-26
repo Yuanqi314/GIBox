@@ -53,7 +53,7 @@ final class TextureIni {
                 suspect=!SECTION.matcher(key).matches();
                 if(end<0){suspect=true;issue="INI 段缺少右方括号，按 XXMI 读取至行末，请检查段名是否被其他命令截断";}
                 else if(suspect)issue="未知的 INI 段类型，请检查前缀";
-                else if(previous!=null)issue="重复段，首次定义在第 "+previous+" 行，请核对作用域和执行顺序";
+                else if(previous!=null&&!key.equals("constants")&&!key.equals("present"))issue="重复段，首次定义在第 "+previous+" 行，请核对作用域和执行顺序";
             }else if(l.endsWith("]")&&!l.contains("=")&&!l.contains("[")&&!l.contains(" ")){
                 issue="疑似截断段头或缺少左方括号，请核对完整段名";
                 suspect=true;
@@ -232,7 +232,6 @@ final class TextureIni {
         ini.sharedIni=sharedIni;
         if(!component)ini.add(entry.getCanonicalFile(),log);
         List<File> helpers=allActive?ModConfig.activeInis(root):ModConfig.allInis(root);
-        helpers.sort(Comparator.comparing(File::getAbsolutePath));
         for(File helper:helpers){
             File file=helper.getCanonicalFile();
             if(ini.sources.containsKey(file)||!Importer.inside(file,root))continue;
@@ -289,7 +288,7 @@ final class TextureIni {
                 if(!section.startsWith("resource")||eq<0||!line.substring(0,eq).trim().equalsIgnoreCase("filename")||!seen.add(section))continue;
                 String path=line.substring(eq+1).replace("\"","").trim();
                 boolean geometry=geometryAsset(path)||fileBuffers.contains(section);
-                if(!geometry&&!lower(path).endsWith(".dds")&&!lower(path).endsWith(".png"))continue;
+                if(!geometry&&!ConversionTextures.supported(path))continue;
                 String resource=ns.isEmpty()?section:"resource\\"+lower(ns)+"\\"+section.substring(8);
                 if(needed!=null&&!needed.contains(resource))continue;
                 try{
@@ -420,6 +419,8 @@ final class TextureIni {
                 int index=written.indexOf(source.getCanonicalFile());
                 if(index>=0)order.add(index);
             }
+            // Explicit includes outside the recursive list follow that list.
+            for(int j=0;j<written.size();j++)if(!order.contains(j))order.add(j);
             manifest.put("gpuOrder",order);
         }
         if(!includes.isEmpty())manifest.put("gpuIncludes",includes);
@@ -479,7 +480,7 @@ final class TextureIni {
 
     private void shaderLine(File ini,String namespace,String section,String line,int eq)throws Exception{
         String stage=lower(line.substring(0,eq).trim());
-        if(!stage.equals("vs")&&!stage.equals("ps")&&!stage.equals("cs"))return;
+        if(!stage.equals("vs")&&!stage.equals("ps")&&!stage.equals("cs")&&!stage.equals("gs"))return;
         String name=qualified(section,namespace);
         String path=line.substring(eq+1).replace("\"","").trim();
         if(path.equalsIgnoreCase("null"))return;
@@ -582,7 +583,7 @@ final class TextureIni {
                     Json.check(bytes<(16L<<20)&&stages.size()<128,"Shader 资源超过转换包预算");
                     byte[] code=NativeBridge.graphicsShader(root.getAbsolutePath(),stage.getValue().getAbsolutePath(),
                         directory(bundledIncludes),directory(managedIncludes),directory(libraryIncludes),
-                        stage.getKey().equals("vs")?0:stage.getKey().equals("ps")?1:2);
+                        stage.getKey().equals("vs")?0:stage.getKey().equals("ps")?1:stage.getKey().equals("cs")?2:3);
                     Json.check(code!=null&&code.length>=20&&code.length%4==0&&bytes+code.length<=(16L<<20),"SPIR-V 大小无效");
                     String file="shaders/"+stages.size()+".spv";
                     Files.createDirectories(new File(dir,"shaders").toPath());
@@ -590,20 +591,20 @@ final class TextureIni {
                     java.util.zip.CRC32 crc=new java.util.zip.CRC32();
                     crc.update(code);
                     Map<String,Object> output=Json.of("section",section.getKey(),"stage",stage.getKey(),"file",file,"bytes",code.length,"crc32",crc.getValue());
-                    if(stage.getKey().equals("vs")){
+                    if(stage.getKey().equals("vs")||stage.getKey().equals("gs")){
                         try(DataInputStream source=new DataInputStream(Files.newInputStream(stage.getValue().toPath()))){
                             if(source.readInt()!=0x03022307)output.put("positiveViewport",true);
                         }
                     }
                     stages.add(output);
                     bytes+=code.length;
-                    log.append("vulkan-shader-compiled ").append(label).append(" ").append(code.length).append(" 字节\n");
                 }catch(Exception|LinkageError e){
                     String message=String.valueOf(e.getMessage());
                     shaderErrors.add(label+"："+message.substring(0,Math.min(1500,message.length())));
                 }
             }
         }
+        if(!stages.isEmpty())log.append("vulkan-shader-compiled ").append(stages.size()).append(" 个阶段，").append(bytes).append(" 字节\n");
         manifest.put("gpuShaderVersion",1);
         manifest.put("gpuShaders",stages);
         if(!shaderErrors.isEmpty())manifest.put("gpuShaderErrors",shaderErrors);

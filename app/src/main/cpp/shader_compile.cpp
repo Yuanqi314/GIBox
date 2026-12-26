@@ -101,6 +101,60 @@ public:
  IncludeResult* includeSystem(const char* name,const char*,size_t depth)override{return include(name,root,depth);}
  void releaseInclude(IncludeResult* value)override{if(value){delete static_cast<Include*>(value->userData);}}
 };
+// glslang can lower a read-only HLSL image parameter to a function-local
+// temporary. Vulkan forbids storing opaque resources. Pass the loaded SSA value
+// directly, only for a single assignment and call in the same basic block.
+void passOpaqueArguments(std::vector<uint32_t>& code){
+ using namespace spv;
+ std::set<uint32_t> opaque,params,temps,used;
+ std::map<uint32_t,uint32_t> pointers;
+ std::map<uint32_t,std::pair<uint32_t,uint32_t>> stores;
+ std::map<size_t,uint32_t> edits;
+ std::set<size_t> remove;
+ uint32_t label=0;
+ for(size_t i=5;i<code.size();){
+  auto w=code.data()+i;const size_t n=w[0]>>16;
+  if(!n||n>code.size()-i)throw std::runtime_error("SPIR-V 指令长度错误");
+  const auto op=Op(w[0]&65535);
+  if(op==OpTypeImage||op==OpTypeSampler||op==OpTypeSampledImage)opaque.insert(w[1]);
+  if(op==OpTypePointer&&w[2]==StorageClassFunction&&opaque.count(w[3]))pointers[w[1]]=w[3];
+  if(op==OpTypeFunction){
+   for(size_t j=3;j<n;j++)if(pointers.count(w[j]))edits[i+j]=pointers.at(w[j]);
+  }
+  if(op==OpFunctionParameter&&pointers.count(w[1])){
+   params.insert(w[2]);edits[i+1]=pointers.at(w[1]);
+  }
+  if(op==OpLabel)label=w[1];
+  if(op==OpVariable&&pointers.count(w[1]))temps.insert(w[2]);
+  if(op==OpLoad&&params.count(w[3])){
+   if(n!=4)return;
+   edits[i]=(4u<<16)|OpCopyObject;
+  }
+  if(op==OpStore&&temps.count(w[1])){
+   if(n!=3||!stores.emplace(w[1],std::make_pair(label,w[2])).second)return;
+   remove.insert(i);
+  }
+  if(op==OpFunctionCall){
+   for(size_t j=4;j<n;j++)if(temps.count(w[j])){
+    const auto found=stores.find(w[j]);
+    if(found==stores.end()||found->second.first!=label||!used.insert(w[j]).second)return;
+    edits[i+j]=found->second.second;
+   }
+  }
+  i+=n;
+ }
+ if(used.empty()||used!=temps)return;
+ std::vector<uint32_t> out(code.begin(),code.begin()+5);
+ for(const auto& [index,value]:edits)code[index]=value;
+ for(size_t i=5;i<code.size();){
+  const size_t n=code[i]>>16;
+  const auto op=Op(code[i]&65535);
+  if(!remove.count(i)&&!(op==OpVariable&&temps.count(code[i+2]))&&!(op==OpName&&temps.count(code[i+1])))
+   out.insert(out.end(),code.begin()+i,code.begin()+i+n);
+  i+=n;
+ }
+ code.swap(out);
+}
 // glslang lays out storage blocks using std430. D3D structured records of
 // 32-bit scalars and vectors instead use word alignment. Lower padded records
 // to arrays of scalar lanes, keeping arithmetic in the original vector types.
@@ -164,6 +218,7 @@ void packStructuredRecords(std::vector<uint32_t>& code){
  }
  bool decorated=false;
  std::map<uint32_t,Words> access;
+ std::map<uint32_t,uint32_t> loaded,records;
  std::set<uint32_t> declared;
  visit([&](Op op,const uint32_t* w,size_t n){
   if(!decorated&&op==OpTypeVoid){out.insert(out.end(),annotations.begin(),annotations.end());decorated=true;}
@@ -193,7 +248,23 @@ void packStructuredRecords(std::vector<uint32_t>& code){
   if(op==OpMemberDecorate&&n==5&&w[3]==DecorationOffset&&offsets.count(w[1])){
    emit(out,op,{w[1],w[2],w[3],offsets.at(w[1]).at(w[2])});return;
   }
-  if((op==OpAccessChain||op==OpInBoundsAccessChain)&&n==7&&targets.count(w[3])&&
+  // A whole-record read is often followed by extracts into an unpacked
+  // local struct. Reconstruct the original vector from the stored scalar lanes.
+  if(op==OpLoad&&offsets.count(w[1]))loaded[w[2]]=w[1];
+  if(op==OpCompositeExtract&&n==5&&loaded.count(w[3])&&laneTypes.count(w[1])){
+   const auto& row=members.at(loaded.at(w[3]));
+   if(w[4]>=row.size()||row[w[4]]!=w[1])throw std::runtime_error("StructuredBuffer 成员类型不符");
+   const auto v=vectors.at(w[1]);Words parts;
+   for(unsigned k=0;k<v.count;k++){
+    const auto lane=id();emit(out,OpCompositeExtract,{v.scalar,lane,w[3],w[4],k});parts.push_back(lane);
+   }
+   out.insert(out.end(),{uint32_t((3+parts.size())<<16)|OpCompositeConstruct,w[1],w[2]});
+   out.insert(out.end(),parts.begin(),parts.end());return;
+  }
+  const bool chain=op==OpAccessChain||op==OpInBoundsAccessChain;
+  if(chain&&n==6&&targets.count(w[3])&&pointers.count(w[1])&&pointers.at(w[1])==targets.at(w[3]))
+   records[w[2]]=targets.at(w[3]);
+  if(chain&&((n==7&&targets.count(w[3]))||(n==5&&records.count(w[3])))&&
      pointers.count(w[1])&&laneTypes.count(pointers.at(w[1]))){
    access[w[2]]=Words(w,w+n);return;
   }
@@ -205,7 +276,8 @@ void packStructuredRecords(std::vector<uint32_t>& code){
    Words parts;
    for(unsigned k=0;k<v.count;k++){
     const auto ptr=id(),value=id();
-    emit(out,OpAccessChain,{scalarPointers.at(v.scalar),ptr,chain[3],chain[4],chain[5],chain[6],index[k]});
+    if(chain.size()==5)emit(out,OpAccessChain,{scalarPointers.at(v.scalar),ptr,chain[3],chain[4],index[k]});
+    else emit(out,OpAccessChain,{scalarPointers.at(v.scalar),ptr,chain[3],chain[4],chain[5],chain[6],index[k]});
     if(load){emit(out,OpLoad,{v.scalar,value,ptr});parts.push_back(value);}
     else{emit(out,OpCompositeExtract,{v.scalar,value,w[2],k});emit(out,OpStore,{ptr,value});}
    }
@@ -224,7 +296,7 @@ void packStructuredRecords(std::vector<uint32_t>& code){
 
 std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int stage,const std::array<fs::path,3>& libraries){
  if(!inside(root,entry)||!fs::is_regular_file(entry))throw std::runtime_error("Shader 路径超出 MOD 目录");
- if(stage<0||stage>2)throw std::runtime_error("只接受 VS、PS 和 CS");
+ if(stage<0||stage>3)throw std::runtime_error("只接受 VS、PS、CS 和 GS");
  auto contents=readShader(entry,maxCode);
  if(contents.compare(0,4,"DXBC")==0||contents.compare(0,4,"DXIL")==0)
   throw std::runtime_error("DXBC / DXIL 无法直接转换，请提供 HLSL 源码或 Vulkan SPIR-V");
@@ -239,7 +311,7 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
   static const bool initialized=glslang::InitializeProcess();
   if(!initialized)throw std::runtime_error("无法初始化 HLSL 编译器");
   contents=normalizeHlslSystemValues(contents);
-  constexpr EShLanguage languages[]{EShLangVertex,EShLangFragment,EShLangCompute};
+  constexpr EShLanguage languages[]{EShLangVertex,EShLangFragment,EShLangCompute,EShLangGeometry};
   const auto language=languages[stage];
   glslang::TShader shader(language);
   const auto path=entry.string();
@@ -249,14 +321,14 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
   shader.setStringsWithLengthsAndNames(&data,&bytes,&name,1);
   shader.setEntryPoint("main");
   shader.setSourceEntryPoint("main");
-  constexpr const char* macros[]{"#define VERTEX_SHADER 1\n","#define PIXEL_SHADER 1\n","#define COMPUTE_SHADER 1\n"};
+  constexpr const char* macros[]{"#define VERTEX_SHADER 1\n","#define PIXEL_SHADER 1\n","#define COMPUTE_SHADER 1\n","#define GEOMETRY_SHADER 1\n"};
   shader.setPreamble(macros[stage]);
   shader.setEnvInput(glslang::EShSourceHlsl,language,glslang::EShClientVulkan,100);
   shader.setEnvClient(glslang::EShClientVulkan,glslang::EShTargetVulkan_1_1);
   shader.setEnvTarget(glslang::EShTargetSpv,glslang::EShTargetSpv_1_3);
   shader.setAutoMapLocations(true);
   shader.setHlslIoMapping(true);
-  if(stage==0){shader.setInvertY(true);}
+  if(stage==0||stage==3){shader.setInvertY(true);}
   if(stage==2){
    // D3D uses separate register spaces for SRV, UAV, constant buffers and samplers.
    shader.setShiftBinding(glslang::EResUav,256);
@@ -270,6 +342,7 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
   program.addShader(&shader);
   if(!program.link(messages)||!program.mapIO())throw std::runtime_error(program.getInfoLog());
   glslang::GlslangToSpv(*program.getIntermediate(language),code);
+  passOpaqueArguments(code);
   packStructuredRecords(code);
  }
  if(code.empty()||code.size()>maxCode/4)throw std::runtime_error("SPIR-V 超出大小上限");
@@ -277,7 +350,7 @@ std::vector<uint32_t> shaderCode(const fs::path& root,const fs::path& entry,int 
  std::string error;
  validator.SetMessageConsumer([&](auto,const char*,const spv_position_t&,const char* message){if(error.empty()){error=message;}});
  if(!validator.Validate(code))throw std::runtime_error("SPIR-V 校验失败："+error);
- constexpr uint32_t models[]{spv::ExecutionModelVertex,spv::ExecutionModelFragment,spv::ExecutionModelGLCompute};
+ constexpr uint32_t models[]{spv::ExecutionModelVertex,spv::ExecutionModelFragment,spv::ExecutionModelGLCompute,spv::ExecutionModelGeometry};
  for(size_t i=5;i<code.size();i+=code[i]>>16){
   if((code[i]&0xffff)==spv::OpEntryPoint&&(code[i]>>16)>=5&&code[i+1]==models[stage]&&
      std::memcmp(code.data()+i+3,"main",5)==0)return code;

@@ -748,7 +748,7 @@ void publicProbe(Trial& gpu){
           unsigned(rules.front().at("first").number));
 }
 // Both callers share the installed INI and its post lists. The ORFix API
-// consumes the three saved material references before Clear. No assumption
+// consumes the five saved material references before Clear. No assumption
 // about Android lighting or original pass membership is made by this test.
 void componentSnapshots(Trial& gpu){
  auto shared=publicLogic(gpu.live(),publicObservers);
@@ -757,6 +757,8 @@ void componentSnapshots(Trial& gpu){
 [ResourcePaint]
 [ResourceLight]
 [ResourceNormal]
+[ResourceGlow]
+[ResourceTattoo]
 [ResourceMask]
 [TextureOverrideSurface]
 hash = 13572468
@@ -765,6 +767,8 @@ ib = ResourceGeometry
 Resource\GIMI\Diffuse = ref ResourcePaint
 Resource\GIMI\LightMap = ref ResourceLight
 Resource\GIMI\NormalMap = ref ResourceNormal
+Resource\GIMI\NatlanGlow = ref ResourceGlow
+Resource\GIMI\NatlanTattoo = ref ResourceTattoo
 run = CommandList\GIMI\SetTextures
 $\global\offset\offset = 0.1
 run = CommandList\global\offset\Offset
@@ -780,10 +784,10 @@ run = CommandList\global\offset\Offset
 drawindexed = 3, 3, 0
 )ini";
  ms::LogicSpec spec;spec.files.push_back({"","",ini});
- spec.resources={{"resourcegeometry","mesh"},{"resourcepaint","paint"},{"resourcelight","light"},{"resourcenormal","normal"}};
+ spec.resources={{"resourcegeometry","mesh"},{"resourcepaint","paint"},{"resourcelight","light"},{"resourcenormal","normal"},{"resourceglow","glow"},{"resourcetattoo","tattoo"}};
  auto& fields=spec.parts["Surface"];
  fields.push_back({"ib","Surface","ib"});
- for(auto name:{"diffuse","lightmap","normalmap"}){
+ for(auto name:{"diffuse","lightmap","normalmap","natlanglow","natlantattoo"}){
   auto slot=std::string("mat-")+name;
   spec.materialCalls["commandlist\\gimi\\settextures"][slot]=std::string("resource\\gimi\\")+name;
   fields.push_back({slot,"Surface",slot});
@@ -809,6 +813,8 @@ drawindexed = 3, 3, 0
    assert(draw.bindings.at("mat-diffuse")==migoto::Ref::mod("resourcepaint"));
    assert(draw.bindings.at("mat-lightmap")==migoto::Ref::mod("resourcelight"));
    assert(draw.bindings.at("mat-normalmap")==migoto::Ref::mod("resourcenormal"));
+   assert(draw.bindings.at("mat-natlanglow")==migoto::Ref::mod("resourceglow"));
+   assert(draw.bindings.at("mat-natlantattoo")==migoto::Ref::mod("resourcetattoo"));
    const auto& effect=packed.effects[i];
    assert(draw.shaderRegex.offset==effect.offset&&effect.offset.params[0]==(i?-.5f:.1f));
    assert(draw.shaderRegex.textures==effect.textures&&draw.shaderRegex.params==effect.params);

@@ -717,6 +717,15 @@ static void sharedOverridesAndRandom(){
  random.frame(34);CHECK(seeded!=var(random,"$value"));
  random.seedRandom(41);
  random.frame(35);CHECK_EQ(var(random,"$value"),seeded);
+ Engine inputs=loaded({{"","[Constants]\nglobal $x = 0\n[TextureOverrideVB]\nhash = abcd1234\n$x = random(1)\n"}});
+ inputs.seedRandom(41);
+ auto vertex=drawOf({{"vb0",Ref::game(0xabcd1234)}},{"vb0"});
+ {
+  DrawUndo undo;undo.probing=true;
+  inputs.draw(vertex,&undo);
+  CHECK(undo.indeterminate);
+ }
+ inputs.draw(vertex);CHECK_EQ(var(inputs,"$x"),seeded);
 }
 
 static void attachmentClearCommands(){
@@ -876,6 +885,44 @@ post cs-u0 = null
  CHECK(unknown.unsupported&&var(raw,"$seen")==3&&var(raw,"$value")==20);
 }
 
+static void conditionalScratch(){
+ Engine engine;
+ engine.load({{"",R"ini(
+[Constants]
+global $extra = 0
+[TextureOverrideInput]
+hash = 10203040
+if $extra
+ cs-t2 = copy vb0
+endif
+run = CommandListStage
+run = CommandListStage
+[CommandListStage]
+cs-u3 = copy vb0
+)ini"}},true);
+ engine.start();
+ auto draw=drawOf({{"vb0",Ref::game(0x10203040)}},{"vb0"});
+ draw.live=true;
+ draw.bindings.at("vb0").buffer={71,5,0,1024,16};
+ draw.checkBufferCopy=[](const Ref&)->const char*{return nullptr;};
+ std::map<std::string,uint64_t> cache;
+ draw.allocateBuffer=[&](uint64_t,const std::string& key,const Ref& source){
+  auto ref=source;ref.kind=Ref::Buffer;
+  ref.buffer.handle=cache.try_emplace(key,101+cache.size()).first->second;
+  ref.bufferLease=std::make_shared<int>(0);
+  return ResourceAllocation{ref};
+ };
+ for(int i=0;i<100;++i){
+  engine.globals.at("$extra").value=float(i%2);
+  auto result=engine.draw(draw);
+  CHECK(!result.unsupported&&result.copies.size()==2u+i%2);
+  if(result.copies.size()!=2u+i%2)return;
+  CHECK(result.copies[i%2].destination.buffer.handle==101);
+  CHECK(result.copies[i%2+1].destination.buffer.handle==102);
+ }
+ CHECK(cache.size()==3);
+}
+
 static void writableFileBuffers(){
  Engine engine;
  engine.load({{"",R"ini(
@@ -898,12 +945,21 @@ filename = b.buf
 type = RWBuffer
 format = R32_FLOAT
 array = 16
+[ResourceVectors]
+type = RWBuffer
+format = DXGI_FORMAT_R32G32B32A32_FLOAT
+array = 64
+[ResourceInvalidVectors]
+type = RWBuffer
+format = R32G32B32A32_FLOAT
+byte_width = 68
 [ResourceScratch]
 type = RWByteAddressBuffer
 byte_width = 120
 [CustomShaderAdjust]
 cs = adjust.hlsl
 cs-u1 = copy ResourceWork
+cs-u4 = copy ResourceA
 cs-t0 = copy ResourceA
 cs-t1 = copy ResourceB
 cs-u2 = ref ResourceA
@@ -932,16 +988,22 @@ post cs-u1 = null
  };
  auto result=engine.draw(draw);
  for(const auto& line:result.unsupportedCommands)std::cerr<<line<<'\n';
- CHECK(!result.unsupported&&result.draws.size()==1&&result.copies.size()==7);
+ CHECK(!result.unsupported&&result.draws.size()==1&&result.copies.size()==8);
  CHECK(engine.resourceDefinition("resourcescratch")->buffer->size==120);
  const auto& typed=engine.resourceDefinition("resourcetyped")->buffer;
  CHECK(typed&&typed->size==64&&typed->texel==BufferTexel::Float);
- if(result.draws.size()!=1||result.copies.size()!=7)return;
+ const auto& vectors=engine.resourceDefinition("resourcevectors")->buffer;
+ CHECK(vectors&&vectors->stride==16&&vectors->size==1024&&vectors->texel==BufferTexel::Float4);
+ CHECK(engine.resourceDefinition("resourceinvalidvectors")->buffer->error);
+
+ if(result.draws.size()!=1||result.copies.size()!=8)return;
  const auto& dispatch=result.draws[0];
  CHECK(dispatch.kind=="dispatch"&&result.copies.front().source.buffer.handle==1);
  const auto& slots=dispatch.bindings;
  CHECK(slots.at("cs-u2").buffer.handle!=slots.at("cs-u3").buffer.handle);
  CHECK(slots.at("cs-t0").buffer.handle!=slots.at("cs-u2").buffer.handle);
+ CHECK(slots.at("cs-u4").buffer.handle!=slots.at("cs-u2").buffer.handle);
+ CHECK(!slots.at("cs-u1").fileSeed&&slots.at("cs-u4").fileSeed&&*slots.at("cs-u4").fileSeed=="resourcea");
  CHECK(slots.at("cs-u1").buffer.handle==result.copies.back().source.buffer.handle);
  CHECK(result.copies.back().beforeDraw==1&&result.copies.front().beforeDraw==0);
  CHECK(result.bindings.at("vb0").buffer.handle==result.copies.back().destination.buffer.handle);
@@ -1420,6 +1482,87 @@ draw = 3, 0
  CHECK_EQ(shared.global("$written","SharedWriter")->value,0.f);
  CHECK_EQ(shared.global("$position","SharedPointer")->value,0.25f);
  CHECK_EQ(shared.global("$frames","SharedPointer")->value,1.f);
+ // A fixed offscreen composite must not freeze the time variable or
+ // discard other Present work. A dependent resource copy stays atomic.
+ const std::string effect=R"ini(
+[Constants]
+global $phase = 0
+[Present]
+$phase = $phase + 1
+if $phase >= 4
+ $phase = 0
+endif
+if $phase == 2
+ run = CommandListLayer
+endif
+run = CustomShaderOverlay
+[CommandListLayer]
+clear = ResourceField 0
+run = BuiltInCommandListUnbindAllRenderTargets
+run = CustomShaderLayer
+run = BuiltInCommandListUnbindAllRenderTargets
+run = CustomShaderCombine
+[CustomShaderLayer]
+o0 = set_viewport no_view_cache ResourceField
+draw = 6, 0
+[CustomShaderCombine]
+o0 = set_viewport bb
+ps-t6 = ResourceField
+draw = 3, 0
+post ps-t6 = null
+[CustomShaderOverlay]
+o0 = set_viewport bb
+draw = 4, 0
+[ResourceField]
+type = Texture2D
+width = 256
+height = 128
+format = R16G16B16A16_FLOAT
+)ini";
+ for(const auto& ns:std::array<std::string,2>{"","Mods\\layers\\panel.ini"})for(int mode=0;mode<5;mode++){
+  auto source=effect;
+  if(mode==3)source+="filename = image.dds\n";
+  if(mode==2)source.insert(source.find("run = CustomShaderCombine"),"ResourceSaved = copy ResourceField\n");
+  Engine anim;anim.load({{ns,source}},true);anim.start();
+  info.isolateComposites=mode!=0;
+  info.presentTarget={};
+  if(mode==4){
+   info.describeAttachment=[&](const AttachmentRef& ref)->std::optional<ImageDimensions>{
+    if(ref==back.attachment)return ImageDimensions{1200,600,1,1};
+    if(ref.view==41)return ImageDimensions{256,128,1,1};
+    return {};
+   };
+   info.presentTarget=[](uint64_t,const ResourceDef& def){
+    CHECK_EQ(def.values.at("width"),"256");
+    auto field=Ref::attached({41,2});
+    field.attachmentLease=std::make_shared<int>(1);
+    return AttachmentAllocation{field};
+   };
+  }
+  for(int frame=1;frame<=12;++frame){
+   {
+    DrawUndo undo;
+    const auto draw=anim.planPresentPre(info,undo);
+    if(mode!=1&&mode!=4&&frame>=2){CHECK(draw.unsupported);}
+    else{
+     CHECK(!draw.unsupported&&draw.draws.size()==1&&draw.clears.empty());
+     CHECK_EQ(draw.omittedComposites.size(),size_t(mode==1&&frame%4==2));
+     CHECK_EQ(draw.composites.size(),size_t(mode==4&&frame%4==2));
+     if(!draw.composites.empty()){
+      const auto& layer=*draw.composites[0].plan;
+      CHECK(layer.clears.size()==1&&layer.preDraws==2&&layer.draws.size()==2);
+      const auto& field=layer.draws.at(0).outputs.at(0);
+      CHECK(field.attachmentLease&&field.attachment.view==41&&layer.draws.at(1).bindings.at("ps-t6")==field);
+      CHECK(layer.draws.at(1).outputs.at(0)==back&&layer.draws.at(0).viewport.value()[0]==256);
+      CHECK(draw.draws.at(0).outputs.at(0)==back);
+     }
+     undo.commit();
+    }
+   }
+   anim.frame(frame,true);
+   CHECK_EQ(anim.privateGlobal("$phase",ns)->value,float((mode==1||mode==4)?frame%4:1));
+  }
+ }
 }
 
 static void timing(){
@@ -1462,6 +1605,46 @@ static void keys(){
 // A single physical shortcut initializes several independent conditional cycles on first use.
 // Later presses must only change the enabled group, even at positions after the first.
 static void sharedShortcut(){
+ // The mobile selector is a request, not a physical step. A failed request
+ // must not move the cursor used by the next non-smart keyboard cycle.
+ {
+  auto palette=loaded({{"",R"ini([Constants]
+global $visible = 0
+global $palette = 0
+global $open = 1
+[KeyColour]
+key = C
+type = cycle
+smart = false
+condition = $visible == 1 && $open == 1
+$palette = 0,1,2
+[KeyZClose]
+key = Z
+$open = 0
+[Present]
+post $visible = 0
+)ini"}});
+  auto choose=[&](int value,unsigned seq){
+   palette.sampleKeyGuards=true;
+   CHECK(palette.appKey(palette.keys[0],Engine::KeyInput::Select,value,seq));
+   palette.frame(seq*.01);
+  };
+  palette.globals["$visible"].value=1;
+  choose(0,1);
+  CHECK(palette.appResult==Engine::KeyResult::Applied&&palette.keyStates()[0].available==1);
+  choose(2,2);
+  CHECK(palette.appResult==Engine::KeyResult::Blocked&&palette.keyStates()[0].available==0);
+  CHECK_EQ(palette.keys[0].current,0);
+  CHECK_EQ(var(palette,"$palette"),0.f);
+  palette.globals["$visible"].value=1;
+  palette.keyDown("KeyColour");palette.frame(.03);
+  CHECK_EQ(var(palette,"$palette"),1.f);
+  palette.globals["$visible"].value=1;
+  palette.sampleKeyGuards=true;
+  CHECK(palette.appKey(palette.keys[1],Engine::KeyInput::Press,-1,3));palette.frame(.04);
+  CHECK_EQ(var(palette,"$open"),0.f);
+  CHECK_EQ(palette.keyStates()[0].available,0);
+ }
  const std::string ini=R"ini([Constants]
 global persist $first = 1
 global persist $left = -1
@@ -1502,6 +1685,15 @@ endif
  probe.frame(0.01);
  auto snapshot=probe.keyStates();
  CHECK(snapshot[0].available==1&&snapshot[1].available==0&&snapshot[1].choices==3);
+ {
+  std::string cycle="[Constants]\nglobal $style=0\n[KeyLarge]\ntype=cycle\nkey=5\n$style=0";
+  for(int i=1;i<=4096;++i)cycle+=","+std::to_string(i);
+  auto large=loaded({{"",cycle+"\n"}});
+  CHECK(large.keyStates().front().choices==4097);
+  CHECK(large.appKey(large.keys.front(),Engine::KeyInput::Select,4096,1));
+  large.frame(0);
+  CHECK(large.keyStates().front().current==4096);
+ }
  CHECK(probe.appSeq==41&&probe.appResult==Outcome::Blocked);
  CHECK(probe.appKey(probe.keys.front(),Engine::KeyInput::Press,-1,42));
  probe.frame(0.02);
@@ -1626,6 +1818,21 @@ static void matching(){
 // AfterDraw runs the post lists of what each checked slot holds after the pre lists: a slot rebound to a mod
 // resource matches nothing (the core's model of upstream, where mod resources carry no tracked hash; unverified).
 static void postRematch(){
+ // A packed draw may finish with only MOD slots. A remaining live game
+ // binding must still run its post commands on a separate binding snapshot.
+ {
+  auto engine=loaded({{"","[ResourceA]\nfilename = a.ib\n[TextureOverrideMesh]\nhash = 11111111\nib = ResourceA\n"
+                            "[TextureOverridePost]\nhash = 22222222\npost ib = null\npost draw = 3,0\n"}});
+  auto draw=drawOf({{"ib",Ref::game(0x11111111)}},{"ib","ps-t0"});
+  draw.live=draw.packedMaterials=true;
+  auto onlyMod=engine.draw(draw);
+  CHECK(onlyMod.bindings.at("ib").kind==Ref::Mod&&onlyMod.draws.empty());
+  CHECK(count(engine,Diagnostic::Notice,"没有可追踪的 hash")==1);
+  draw.bindings["ps-t0"]=Ref::game(0x22222222);
+  auto mixed=engine.draw(draw);
+  CHECK(mixed.bindings.at("ib").kind==Ref::Mod&&mixed.draws.size()==1);
+  CHECK(!mixed.draws.empty()&&mixed.draws.front().bindings.at("ib").kind==Ref::Null);
+ }
  Engine e=loaded({{"","[Constants]\nglobal $post = 0\nglobal $post2 = 0\n[ResourceA]\nfilename = a.ib\n"
   "[TextureOverrideRebind]\nhash = f0000001\nib = ResourceA\npost $post = 1\n[TextureOverrideKeep]\nhash = f0000002\npost $post2 = 1\n"}});
  e.draw(drawOf({{"ib",Ref::game(0xf0000001)}},{"ib"}));CHECK_EQ(var(e,"$post"),0.0f);CHECK(count(e,Diagnostic::Notice,"没有可追踪的 hash")>=1);
@@ -2007,6 +2214,22 @@ draw = from_caller
 }
 
 static void indirectCommands(){
+ {
+  auto decimal=loaded({{"",R"ini(
+[TextureOverrideDirect]
+hash = a1111111
+drawindexedinstanced = 7 / 2, 2.9, 1.5, -1.75, 0.25
+dispatch = 7 / 2, 0x02, 0b1
+)ini"}});
+  auto call=drawOf({{"ib",Ref::game(0xa1111111)}},{"ib"});call.live=true;
+  const auto out=decimal.draw(call);
+  CHECK(!out.unsupported&&out.draws.size()==2);
+  if(out.draws.size()==2){
+   auto a=out.draws[0].explicitArguments();
+   CHECK(a&&a->count==3&&a->instances==2&&a->first==1&&a->baseVertex==-1&&a->firstInstance==0);
+   CHECK(out.draws[1].args==std::vector<float>({3,2,1}));
+  }
+ }
  Engine e;
  e.load({{"",R"ini(
 [ResourceArguments]
@@ -2191,7 +2414,7 @@ int main(){
  sampledDescriptionRules();
  explicitPointerRegions();
  publicTextOwnership();
- expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();sharedGpuRefs();storeBuffers();attachmentClearCommands();bufferOperations();writableFileBuffers();declaredBuffers();attachmentDescriptions();scopedViewport();attachmentBindings();officialResourceCommands();presentResources();timing();keys();sharedShortcut();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
+ expressions();namespaces();conditions();prePost();customShaders();frameLimits();customShaderOutputs();shaderRegexSnapshots();shaderRegexHsvSnapshots();publicComponents();publicScope();sharedGpuRefs();storeBuffers();attachmentClearCommands();bufferOperations();conditionalScratch();writableFileBuffers();declaredBuffers();attachmentDescriptions();scopedViewport();attachmentBindings();officialResourceCommands();presentResources();timing();keys();sharedShortcut();physicalInput();matching();postRematch();selection();outfits();finiteness();animation();rehearsal();
  if(failures){std::cerr<<failures<<" failure(s)\n";return 1;}
  std::cout<<"3DMigoto logic core: PASS (float expressions and precedence, namespaces, nested if / else if / locals, run and pre/post placement, abort, "
   "Present / input / transition order, keys: cycle, toggle, hold, condition, transition; TextureOverride draw matching and order, texture filters, "

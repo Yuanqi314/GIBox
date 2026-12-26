@@ -47,6 +47,17 @@ public final class DirectImportTest {
         require(!Importer.pendingConversion(geometry,models)&&original.equals(ModLibrary.signature(source)),
                 "folder conversion changed the source or left it pending");
     }
+    private static void capturedLayouts(File dir) throws Exception {
+        List<String> color=Arrays.asList("Diffuse","12345678"),light=Arrays.asList("LightMap","87654321");
+        Object a=Json.of("ib","abcd1234","indexes",Arrays.asList(0,3,6),
+                "textures",Arrays.asList(Arrays.asList(light,color),Arrays.asList(color,light),Arrays.asList(light,light)));
+        Object b=Json.of("ib","abcd1234","indexes",Collections.singletonList(3),
+                "textures",Collections.singletonList(Arrays.asList(light,color)));
+        write(dir,"pc-hashes.json",Json.write(Json.of("characters",Collections.singletonList(
+                Json.of("name","Synthetic","avatar",0,"components",Arrays.asList(a,b))))));
+        require(ModTargets.index(dir).materialLayouts.equals(Collections.singletonMap("abcd1234#0",Arrays.asList("lightmap","diffuse"))),
+                "only unambiguous complete material layouts should survive");
+    }
     private static void allIb(File assets) throws Exception {
         ModTargets.Index index=ModTargets.index(assets);
         Map<String,Object> db=Json.obj(Json.read(new File(assets,"pc-hashes.json"),8L<<20),"PC");
@@ -149,13 +160,61 @@ public final class DirectImportTest {
         require(Importer.list(library,models).get(0).targets.display().iterator().next().id==Characters.SCENE,
                 "manifest overrode a manual category");
     }
+    private static void iniBundles(File root,File assets)throws Exception{
+        File mod=new File(root,"Independent parts");
+        String staticPart="[TextureOverrideModel]\nhash=13572468\nvb0=ResourceVertices\n"+
+            "[TextureOverrideIndex]\nhash=abcdef01\nhandling=skip\ndrawindexed=auto\n"+
+            "[TextureOverridePart]\nhash=abcdef01\nmatch_first_index=0\nib=ResourceIndex\n"+
+            "[ResourceVertices]\ntype=Buffer\nstride=28\nfilename=one.buf\n"+
+            "[ResourceIndex]\ntype=Buffer\nformat=DXGI_FORMAT_R32_UINT\nfilename=one.ib\n";
+        File first=write(mod,"one.ini",staticPart);
+        File second=write(mod,"two.ini",staticPart.replace("13572468","13572469").replace("abcdef01","abcdef02"));
+        ModLibrary.setOverride(mod,"ini",first.getName());
+        write(mod,"Citlali.ini","[TextureOverrideImage]\nhash=12121212\nthis=ResourceImage\n");
+        require(ModConfig.schemeInis(mod).isEmpty()&&ModConfig.activeInis(mod).size()==3,"independent meshes excluded by stale scheme");
+        write(mod,ModTargets.FILE,"{\"automatic\":[],\"manual\":{\"id\":10000063,\"kind\":\"角色\"}}");
+        require(ModTargets.read(mod).needsRefresh,"old empty classification");
+        ModTargets.refresh(mod,assets);
+        ModTargets.Labels labels=ModTargets.read(mod);
+        require(!ModTargets.read(mod).needsRefresh&&labels.manual.id==10000063&&labels.automatic.size()==1&&
+            labels.automatic.iterator().next().id==10000107,"texture INI label or manual override lost");
+        write(mod,second.getName(),staticPart.replace("13572468","13572469"));
+        require(ModConfig.schemeInis(mod).size()==2&&!ModConfig.activeInis(mod).contains(second),"conflicting IB schemes were combined");
+
+        Importer.setScheme(mod,"");
+        require(Importer.iniOverride(mod).isEmpty()&&ModConfig.activeInis(mod).contains(second),
+                "restoring recursive loading lost a conflicting geometry file");
+        File sorted=new File(root,"Recursive");
+        File nested=write(sorted,"a/q/2.ini","[Constants]\nglobal $x=1\n");
+        File peer=write(sorted,"B/m.ini","[Constants]\nglobal $x=2\n");
+        File rootFile=write(sorted,"Z.ini","[Constants]\nglobal $x=3\n");
+        File local=write(sorted,"a/Z.ini","[Constants]\nglobal $x=4\n");
+        File early=write(sorted,"b.ini","[Constants]\nglobal $x=5\n");
+        write(sorted,"disabled test/x.ini","[Present]\n");
+        write(sorted,"a/DISABLED_local.ini","[Present]\n");
+        write(sorted,"a/desktop.ini","[Present]\n");
+        require(ModConfig.activeInis(sorted).equals(Arrays.asList(early,rootFile,local,nested,peer)),
+                "recursive order must load files before case-insensitively sorted directories");
+        File src=new File(root,"Tag evidence");
+        StringBuilder table=new StringBuilder("[TextureOverrideSampleTagDiffuse]\nhash=aaaa1111\nfilter_index=23\n"+
+            "[ResourceColor]\nfilename=one.dds\n[TextureOverrideSegment]\nhash=bbbb2222\nmatch_first_index=12\n");
+        for(int i=0;i<3;i++)table.append("local $t"+i+" = ps-t"+i+"\nif $t"+i+" == 23\nps-t"+i+"=ResourceColor\nendif\n");
+        Map<String,Set<String>> ranges=new HashMap<>();
+        for(boolean complete:new boolean[]{false,true}){
+            File f=write(src,"sample.ini",complete?table.toString():table.toString().replace("$t2 == 23","$t2 == 24"));
+            TextureMod.diffuseEvidence(new ModelConverter.Ini(src,f),Collections.singleton("aaaa1111"),ranges,new HashSet<>());
+            require(complete?Collections.singleton("aaaa1111").equals(ranges.get("bbbb2222#12")):ranges.isEmpty(),"asymmetric filter accepted or symmetric table lost");
+        }
+    }
     public static void main(String[] args) throws Exception {
         File assets=new File(args[0]);
         Outfits.use(Outfits.load(new File(assets,"outfits.json")));
         allIb(assets);
         File root=Files.createTempDirectory("gibox-direct-import").toFile();
         try {
+            capturedLayouts(new File(root,"PC layouts"));
             pendingFolders(new File(root,"Pending folders"));
+            iniBundles(root,assets);
             mixedCategories(root);
             sceneCategories(new File(root,"Scene categories"),assets);
             File mod=new File(root,"Arbitrary label");
@@ -197,6 +256,50 @@ public final class DirectImportTest {
             require(Arrays.equals(packed,Files.readAllBytes(new File(relabelled.model,"model.bin").toPath())),
                 "manual classification altered Vulkan geometry");
 
+            // A nested this assignment is executed by the texture companion. The
+            // misleading section name must not bake a texture onto the skinned draw.
+            String nestedCfg=GimiPatternsTest.ini("","","","")
+                .replace("ps-t0 = ResourceCitlaliHeadDiffuse\n","")
+                +"\n[TextureOverrideCitlaliHeadDiffuse]\nhash=abcd9988\nrun=CommandListA\n"
+                +"[CommandListA]\npre run=CommandListB\n[CommandListB]\nthis=ref ResourceCitlaliHeadDiffuse\n";
+            File nestedThis=GimiPatternsTest.mod(root,"Nested texture",nestedCfg);
+            File nestedResult=Importer.convertAuto(nestedThis,models,emptyBones,decoder,new StringBuilder(),false).model;
+            List<File> nestedParts=ModelManifest.bundleParts(nestedResult);
+            require(nestedParts.size()==2,"nested this missing from model bundle");
+            File mesh=nestedParts.get(0),images=nestedParts.get(1);
+            Map<String,Object> meta=Json.obj(Json.read(new File(images,"texture.json"),4L<<20),"manifest");
+            require(meta.containsKey("gpuIni")&&meta.get("textures").toString().contains("citlaliheaddiffuse"),
+                "nested override resource absent from companion "+meta.keySet());
+            require(!Fixtures.material(mesh,"Material0").containsKey("main"),"name-based texture baked into model");
+
+            String faces=GimiPatternsTest.ini("global $choice = 0","","","")
+                +"\n[TextureOverrideFaceDiffuse]\nhash=ab128888\nrun=CommandListImages\n"
+                +"[CommandListImages]\nif $choice == 2\nps-t0 = ResourceSun\nelse if $choice == 3\nps-t0 = ResourceMoon\nendif\n"
+                +"[ResourceSun]\nfilename = sun.jpg\n[ResourceMoon]\nfilename = moon.jpeg\n";
+            File expressive=GimiPatternsTest.mod(root,"Variants",faces);
+            GimiPatternsTest.put(expressive,"sun.jpg",new byte[128]);
+            GimiPatternsTest.put(expressive,"moon.jpeg",new byte[129]);
+            List<File> variants=ModelManifest.bundleParts(Importer.convertAuto(expressive,models,emptyBones,decoder,new StringBuilder(),false).model);
+            require(variants.size()==2,"conditional ps-t0 missing from bundle");
+            String textures=Json.obj(Json.read(new File(variants.get(1),"texture.json"),4L<<20),"manifest").get("textures").toString();
+            require(textures.contains("resourcesun")&&textures.contains("resourcemoon"),"inactive image dropped "+textures);
+
+            File mixed=GimiPatternsTest.mod(root,"MixedGeometry",GimiPatternsTest.ini("","","",""));
+            String staticIni="[TextureOverrideStream]\nhash=88aa9988\nvb0=ResourcePacked\n"
+                +"[TextureOverrideIndices]\nhash=99bb9988\nhandling=skip\ndrawindexed=auto\n"
+                +"[TextureOverridePart]\nhash=99bb9988\nmatch_first_index=0\nib=ResourceIndex\n"
+                +"[ResourcePacked]\ntype=Buffer\nstride=28\nfilename=packed.buf\n"
+                +"[ResourceIndex]\ntype=Buffer\nformat=DXGI_FORMAT_R16_UINT\nfilename=part.ib\n";
+            GimiPatternsTest.put(mixed,"static.ini",staticIni);
+            byte[] vb=new byte[3*28];
+            for(int j=0;j<vb.length;j+=28){vb[j+7]=0x3c;vb[j+9]=127;vb[j+24]=127;vb[j+27]=127;}
+            GimiPatternsTest.put(mixed,"packed.buf",vb);
+            GimiPatternsTest.put(mixed,"part.ib",new byte[]{0,0,1,0,2,0});
+            List<File> pieces=ModelManifest.bundleParts(Importer.convertAuto(mixed,models,emptyBones,decoder,new StringBuilder(),false).model);
+            int rigidCount=0;
+            for(File piece:pieces)if(Boolean.TRUE.equals(Fixtures.part(piece,0).get("rigid")))rigidCount++;
+            require(pieces.size()==2&&rigidCount==1,"packed VB0 and skinned geometry mixed");
+
             File library=new File(root,"android/data/library");
             File nestedMod=new File(library,"Aliased import (2)");
             File nestedIni=new File(nestedMod,"Merged");
@@ -237,6 +340,31 @@ public final class DirectImportTest {
             Files.delete(escape.toPath());
             Files.delete(aliasedLibrary.toPath());
 
+            File ordered=new File(root,"Ordered keys");
+            write(ordered,"z.ini","[Constants]\nglobal $mode=0\n[KeyParent]\nkey=F2\ntype=cycle\n$mode=0,1\n");
+            write(ordered,"a/entry.ini","[Constants]\nglobal $mode=0\n[KeyChild]\nkey=F3\ntype=cycle\n$mode=0,1\n"+
+                "[TextureOverrideTint]\nhash=edcba987\nthis=ResourceImage\n[ResourceImage]\nfilename=image.dds\n");
+            GimiPatternsTest.put(new File(ordered,"a"),"image.dds",new byte[]{11});
+            File ot=Importer.convertAuto(ordered,models,emptyBones,decoder,new StringBuilder(),false).model;
+            ModelManifest orderedKeys=ModelManifest.read(ot);
+            require(orderedKeys.keys.size()==2&&orderedKeys.keys.get(0).section.equals("KeyParent")
+                &&orderedKeys.keys.get(1).section.equals("KeyChild")&&orderedKeys.mainKeyFile==1,
+                "key event indexes differ from runtime namespace order");
+            // Same IB in two folders: report it but do not pick a winner at import time.
+            File conflict=new File(root,"Overlapping");
+            String variant=GimiPatternsTest.ini("global $creditinfo = 0\n","","","");
+            for(int priority:new int[]{2,1})
+                GimiPatternsTest.mod(conflict,"part"+priority,variant.replace("hash = 44444444","hash = 44444444\nmatch_priority = "+priority));
+            StringBuilder warnings=new StringBuilder();
+            File both=Importer.convert(conflict,10000107,models,emptyBones,decoder,warnings,false).model;
+            require(ModelManifest.bundleParts(both).size()==2&&warnings.toString().contains("44444444#"),
+                "legacy avatar import did not load the complete package: "+warnings);
+            for(File part:ModelManifest.bundleParts(both))
+                require(new File(part,"logic/1.ini").isFile(),"missing sibling in INI session");
+            Importer.setScheme(conflict,"part2/Citlali.ini");
+            require(ModConfig.activeInis(conflict).size()==1,"explicit filter lost");
+            Importer.setScheme(conflict,"");
+            require(ModConfig.activeInis(conflict).size()==2,"recursive load not restored");
             File combined=new File(root,"Combined collection");
             Files.createDirectories(combined.toPath());
             Importer.copy(source,new File(combined,"base"),0);

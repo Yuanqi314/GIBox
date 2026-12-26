@@ -1,5 +1,6 @@
 // Converter bridge. All paths are explicit UTF-8 (JNI modified UTF-8 loses supplementary characters).
 #include "core.hpp"
+#include "migoto/expr.hpp"
 #include <jni.h>
 #include <array>
 #include <fstream>
@@ -8,6 +9,59 @@
 #include <android/imagedecoder.h>
 #endif
 namespace {
+// Packing can use declared variables, never an invented draw, clock, IniParam
+// or random sample. Use the same expression tree and FP32 operations as live INI.
+struct ImportContext final:migoto::StaticContext {
+ float keywordValue(const migoto::Keyword&) override{failed=true;return 0;}
+ float param(int,char) override{failed=true;return 0;}
+};
+struct Formula {
+ std::map<std::string,migoto::Var> inputs;
+ migoto::Expression expression;
+ explicit Formula(const std::string& source){
+  expression=migoto::parseExpression(source,[this](const std::string& key){
+   auto& var=inputs[key];var.name=key;return &var;
+  },true);
+ }
+};
+Formula& formula(const std::string& source){
+ // AST variable references point into this thread's own map. Eviction and
+ // recompilation preserve lexical input order. No native handles cross JNI.
+ static thread_local std::map<std::string,std::unique_ptr<Formula>> cache;
+ static thread_local size_t bytes=0;
+ if(auto it=cache.find(source);it!=cache.end())return *it->second;
+ ms::require(!source.empty()&&source.size()<=16384,"INI 表达式长度无效");
+ // Bound recursive grouping and unary/operator chains on Android worker
+ // stacks before entering the parser. Long variable names cost no depth.
+ unsigned depth=0,operators=0;
+ for(char ch:source){
+  if(ch=='('){ms::require(++depth<=96,"INI 表达式嵌套过深");}
+  else if(ch==')'&&depth){--depth;}
+  else if(std::strchr("!~+-*/%<>=&^|",ch)&&++operators>512){throw std::invalid_argument("INI 表达式过长");}
+ }
+ if(cache.size()>=256||bytes+source.size()>32768){cache.clear();bytes=0;}
+ auto parsed=std::make_unique<Formula>(source);
+ bytes+=source.size();
+ return *cache.emplace(source,std::move(parsed)).first->second;
+}
+// An import-only prefix encoding. Preserve operand order, variable identity
+// and all FP32 bits. Comparing evaluated defaults would merge unrelated keys.
+bool selectorKey(const migoto::Node& n,std::string& key){
+ using migoto::Node;
+ switch(n.kind){
+  case Node::Variable:
+   if(!migoto::validVariableName(n.var->name))return false;
+   key+=n.var->name+";";return true;
+  case Node::Value:key+="v"+std::to_string(migoto::bitsOf(n.value))+";";return true;
+  case Node::Unary:
+   if(n.op==migoto::Op::Random)return false;
+   key+="u"+std::to_string(int(n.op))+";";return selectorKey(*n.rhs,key);
+  case Node::Binary:
+   key+="b"+std::to_string(int(n.op))+";";
+   return selectorKey(*n.lhs,key)&&selectorKey(*n.rhs,key);
+  default:return false; // caller state, slots, IniParams, pools, etc.
+ }
+}
 struct Blob;
 struct View {const uint8_t* data;size_t len;};
 extern "C" {
@@ -58,6 +112,58 @@ bool emit(void* opaque,const uint8_t* data,size_t count,const uint32_t* indices,
 }
 #define API extern "C" JNIEXPORT
 #define CONV(NAME) Java_com_gibox_tool_ConversionIO_##NAME
+API jobjectArray JNICALL CONV(expressionInputs)(JNIEnv* e,jclass,jbyteArray input){
+ try{
+  const auto source=path(e,input);
+  const auto& parsed=formula(source);
+  const auto type=e->FindClass("[B");
+  if(!type)return nullptr;
+  auto names=e->NewObjectArray(jsize(parsed.inputs.size()),type,nullptr);
+  if(!names)return nullptr;
+  jsize i=0;
+  for(const auto& item:parsed.inputs){
+   const auto& key=item.first;
+   auto name=e->NewByteArray(jsize(key.size()));
+   if(!name)return nullptr;
+   e->SetByteArrayRegion(name,0,jsize(key.size()),reinterpret_cast<const jbyte*>(key.data()));
+   e->SetObjectArrayElement(names,i++,name);
+   e->DeleteLocalRef(name);
+   if(e->ExceptionCheck())return nullptr;
+  }
+  return names;
+ }catch(const std::exception&){
+  if(!e->ExceptionCheck())e->ThrowNew(e->FindClass("java/lang/IllegalArgumentException"),"Invalid INI expression");
+  return nullptr;
+ }
+}
+API jstring JNICALL CONV(expressionSelector)(JNIEnv* e,jclass,jbyteArray input){
+ try{
+  const auto source=path(e,input);
+  const auto& parsed=formula(source);
+  std::string key;
+  if(selectorKey(*parsed.expression.root,key))return e->NewStringUTF(key.c_str());
+ }catch(const std::exception&){}
+ return nullptr;
+}
+API jfloat JNICALL CONV(expressionValue)(JNIEnv* e,jclass,jbyteArray input,jfloatArray values){
+ try{
+  const auto source=path(e,input);
+  auto& parsed=formula(source);
+  ms::require(values&&size_t(e->GetArrayLength(values))==parsed.inputs.size(),"INI 表达式变量数量错误");
+  if(!parsed.inputs.empty()){
+   auto data=e->GetFloatArrayElements(values,nullptr);
+   if(!data)return 0;
+   size_t i=0;
+   for(auto& var:parsed.inputs)var.second.value=data[i++];
+   e->ReleaseFloatArrayElements(values,data,JNI_ABORT);
+  }
+  ImportContext context;
+  float result=0;
+  if(migoto::staticEvaluate(parsed.expression,context,result))return result;
+ }catch(const std::exception&){}
+ if(!e->ExceptionCheck())e->ThrowNew(e->FindClass("java/lang/IllegalArgumentException"),"Non-static INI expression");
+ return 0;
+}
 API jint JNICALL CONV(pack)(JNIEnv* e,jclass,jobjectArray streams,jintArray params,jintArray remap,jobjectArray chunks,jintArray indices,jint offset){
  std::array<jint,15> a{};
  e->GetIntArrayRegion(params,0,a.size(),a.data());
@@ -139,21 +245,21 @@ API void JNICALL CONV(trim)(JNIEnv* e,jclass,jbyteArray dir,jlong bytes){
  gi_trim(path(e,dir).c_str(),bytes);
 }
 namespace {
-ms::Texture pngImage(const ms::Bytes& bytes){
+ms::Texture bitmapImage(const ms::Bytes& bytes){
 #if defined(__ANDROID__) && !defined(GIBOX_NO_PNG)
  AImageDecoder* raw=nullptr;
- ms::require(AImageDecoder_createFromBuffer(bytes.data(),bytes.size(),&raw)==ANDROID_IMAGE_DECODER_SUCCESS,"PNG 图片无法打开");
+ ms::require(AImageDecoder_createFromBuffer(bytes.data(),bytes.size(),&raw)==ANDROID_IMAGE_DECODER_SUCCESS,"图片无法打开");
  std::unique_ptr<AImageDecoder,decltype(&AImageDecoder_delete)> decoder(raw,AImageDecoder_delete);
  const auto* info=AImageDecoder_getHeaderInfo(raw);
  const unsigned w=AImageDecoderHeaderInfo_getWidth(info),h=AImageDecoderHeaderInfo_getHeight(info);
- ms::require(w&&h&&w<=8192&&h<=8192,"PNG 纹理尺寸无效");
+ ms::require(w&&h&&w<=8192&&h<=8192,"图片尺寸无效");
  ms::require(AImageDecoder_setAndroidBitmapFormat(raw,ANDROID_BITMAP_FORMAT_RGBA_8888)==ANDROID_IMAGE_DECODER_SUCCESS&&
-             AImageDecoder_setUnpremultipliedRequired(raw,true)==ANDROID_IMAGE_DECODER_SUCCESS,"PNG 无法保留透明像素颜色");
+             AImageDecoder_setUnpremultipliedRequired(raw,true)==ANDROID_IMAGE_DECODER_SUCCESS,"无法保留图片透明像素颜色");
  ms::Texture image{w,h,ms::Bytes(size_t(w)*h*4)};
- ms::require(AImageDecoder_decodeImage(raw,image.pixels.data(),4*w,image.pixels.size())==ANDROID_IMAGE_DECODER_SUCCESS,"PNG 解码失败");
+ ms::require(AImageDecoder_decodeImage(raw,image.pixels.data(),4*w,image.pixels.size())==ANDROID_IMAGE_DECODER_SUCCESS,"图片解码失败");
  return image;
 #else
- (void)bytes;throw std::runtime_error("PNG requires Android");
+ (void)bytes;throw std::runtime_error("PNG and JPEG require Android");
 #endif
 }
 ms::Texture originalUi(const ms::Texture& t){
@@ -189,7 +295,7 @@ void makeTexture(const std::string& file,const std::string& dir,const jint* opt,
   row[0]=image.w;row[1]=image.h;row[2]=image.mips;row[3]=int(image.color);row[4]=int(image.storage);row[5]=int(size);
  };
  ms::Texture original{};
- if(!dds)original=pngImage(bytes);
+ if(!dds)original=bitmapImage(bytes);
  else if(ui)original=ms::shrinkTexture(ms::decodeDds(bytes),1024);
  ms::Texture base;
  if(ui)base=originalUi(original);

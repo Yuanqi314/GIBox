@@ -79,17 +79,143 @@ public final class CompatibilityTest {
                 if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start().waitFor()==0,"native NNFix material snapshots");}
             for(int state=0;state<5;state++)for(Object raw:Fixtures.draws(out,0,Fixtures.set("$swapvar",state))){
                 Map<String,Object> draw=Json.obj(raw,"draw"),m=Fixtures.material(out,(String)draw.get("material"));
-                if(mode==0){ok(pixel(out,m,"main")== (state==4?44:22),"legacy IB must select real color across variants");
+                if(mode!=1){ok(pixel(out,m,"main")== (state==4?44:22),"identical three-slot layouts must select the same color for any IB");
                     ok(pixel(out,m,"lightmap")==33&&pixel(out,m,"normalmap")==11,"legacy mask/normal roles");}
-                else {ok(pixel(out,m,"main")==11&&pixel(out,m,"lightmap")== (state==4?44:22),"explicit NNFix and unknown IB preserve their conventions");
-                    ok(!m.containsKey("normalmap"),"no inferred normal on NNFix or unknown layout");}
+                else {ok(pixel(out,m,"main")==11&&pixel(out,m,"lightmap")== (state==4?44:22),"explicit NNFix overrides the normal layout");
+                    ok(!m.containsKey("normalmap"),"no inferred normal on NNFix");}
             }
             ok((mode!=0)||log.toString().contains("优先于文件名"),"layout decision must be explained");
         }
     }
+    private static void geometryRouting(File base)throws Exception{
+        String standalone="[TextureOverrideA]\nhash=12345678\npre vb0=reference no_view_cache ResourceLink\n"
+            +"draw=3,0\n[ResourceActual]\ntype=Buffer\nformat=R32G32B32_FLOAT\nfilename=Position.buf\n"
+            +"[ResourceOther]\ntype=Buffer\nstride=32\nfilename=Blend.buf\n";
+        File src=GimiPatternsTest.mod(base,"raw-vertex",standalone.replace("pre vb0","ResourceLink=ref ResourceActual\npre vb0"));
+        ok(ModelConverter.independentGeometry(new ModelConverter.Ini(src)),"unbound Blend or filenames routed an independent VB to skin");
+        String cfg=GimiPatternsTest.ini("","","","")
+            .replace("TextureOverrideCitlaliHead]","TextureOverrideRangeZ]")
+            .replace("TextureOverrideCitlaliBody]","TextureOverrideRangeA]")
+            .replace("TextureOverrideCitlaliPosition]","TextureOverrideOpaqueX]")
+            .replace("TextureOverrideCitlaliBlend]","TextureOverrideOpaqueY]")
+            .replace("TextureOverrideCitlaliTexcoord]","TextureOverrideOpaqueZ]")
+            .replace("vb0 = ResourceCitlaliPosition","pre vb0 = ref no_view_cache ResourceCitlaliPosition")
+            .replace("CitlaliPosition.buf","raw.vb0").replace("CitlaliBlend.buf","weights.data")
+            .replace("CitlaliTexcoord.buf","attributes.data");
+        src=GimiPatternsTest.mod(base,"geometry-slots",cfg);
+        for(String[] rename:new String[][]{{"CitlaliPosition.buf","raw.vb0"},{"CitlaliBlend.buf","weights.data"},{"CitlaliTexcoord.buf","attributes.data"}})
+            Files.move(new File(src,rename[0]).toPath(),new File(src,rename[1]).toPath());
+        ok(!ModelConverter.independentGeometry(new ModelConverter.Ini(src)),"VB layout lost to filename extension");
+        File out=new File(base,"geometry-slots-out");
+        ModelConverter.convert(src,null,out,10000107,new ModelConverter.Options().fallback("Body"),DECODE,new StringBuilder());
+        List<Object> draws=Fixtures.draws(out,0,Collections.emptyMap());
+        ok(draws.size()==2&&Fixtures.number(Json.obj(draws.get(0),"first"),"slot")==0
+           &&Fixtures.number(Json.obj(draws.get(1),"second"),"slot")==1,"material order changed by section suffixes "+draws);
+    }
+    private static void slotRouting(File base)throws Exception{
+        String statements="ps-t0 = ResourceCitlaliHeadDiffuse\nrun = CommandListSave\n"
+            +"ps-t0 = ResourceCitlaliBodyDiffuse\nps-t1 = ref ResourceSaved\n"
+            +"ps-t1 = ref null unless_null\nps-t2 = ResourceNormal\n";
+        String assets="[ResourceSaved]\n[CommandListSave]\nResourceSaved = ref ps-t0\n"
+            +"[ResourceNormal]\nfilename = Normal.dds\n";
+        String cfg=GimiPatternsTest.ini("","","","").replace("ps-t0 = ResourceCitlaliHeadDiffuse\n",statements)+assets;
+        File src=GimiPatternsTest.mod(base,"slot-routing",cfg),out=new File(base,"slot-routing-out");
+        GimiPatternsTest.put(src,"CitlaliHeadDiffuse.dds",new byte[]{11});
+        GimiPatternsTest.put(src,"CitlaliBodyDiffuse.dds",new byte[]{22});
+        GimiPatternsTest.put(src,"Normal.dds",new byte[]{33});
+        ModelConverter.convert(src,null,out,10000107,new ModelConverter.Options().fallback("Body"),DECODE,new StringBuilder());
+        Map<String,Object> mat=Fixtures.material(out,"Material0");
+        ok(pixel(out,mat,"main")==11&&pixel(out,mat,"normalmap")==22&&pixel(out,mat,"lightmap")==33,
+           "an alias captures the original SRV before its source slot changes");
+        String raw="[TextureOverrideA]\nhash=1111abcd\nmatch_first_index=0\nif $style == 0\n"
+            +"pre ps-t0 = ResourceNormal\nps-t1 = ResourceCitlaliBodyDiffuse\nelse\n"+statements
+            +"endif\nps-t69 = ResourceCitlaliHeadDiffuse\n"
+            +"[TextureOverrideB]\nhash=1111abcd\nmatch_first_index=9\nps-t0=ResourceNormal\n"
+            +"ps-t2=ResourceCitlaliHeadDiffuse\nps-t3=ResourceCitlaliBodyDiffuse\nrun=CommandList\\global\\ORFix\\ORFix\n"
+            +"[TextureOverrideC]\nhash=1111abcd\nmatch_first_index=13\nps-t0=ResourceNormal\n"
+            +"ps-t1=ResourceCitlaliHeadDiffuse\nps-t2=ResourceCitlaliBodyDiffuse\nrun=CommandList\\global\\ORFix\\NNFix\n"
+            +"[ShaderOverrideCustom]\nhash=abcdefff45674567\nps-t1=ResourceNormal\n"
+            +assets+"[ResourceCitlaliHeadDiffuse]\nfilename=CitlaliHeadDiffuse.dds\n"
+            +"[ResourceCitlaliBodyDiffuse]\nfilename=CitlaliBodyDiffuse.dds\n";
+        GimiPatternsTest.put(src,"Citlali.ini","[Constants]\nglobal $style=0\n"+raw);
+        Map<String,Object> diag=TextureDiag.analyze(src,new ModelConverter.Ini(src),0,"test",new StringBuilder());
+        List<Object> rules=Json.arr(diag.get("rules"),"rules",4,4);
+        String[][] expected={{"diffuse","lightmap","normal","normal","diffuse","lightmap","mask"},
+                             {"normal","diffuse","lightmap"},{"diffuse","lightmap","unknown"},{"unknown"}};
+        for(int i=0;i<expected.length;i++){
+            List<Object> ts=Json.arr(Json.obj(rules.get(i),"rule").get("textures"),"textures",expected[i].length,expected[i].length);
+            for(int j=0;j<ts.size();j++){
+                Map<String,Object> t=Json.obj(ts.get(j),"texture");
+                ok(expected[i][j].equals(t.get("role")),"wrong layout "+i+" "+j+" "+ts);
+                if(i==0&&j==4)ok("resourcecitlaliheaddiffuse".equals(t.get("resource")),"stale alias "+t);
+            }
+        }
+
+        ModelConverter.SlotSources state=new ModelConverter.SlotSources();
+        state.begin();state.bind("resourcealias","resourceone",false);
+        state.alternative(true);state.bind("resourcealias","resourcetwo",false);state.end();
+        ok(state.bind("ps-t0","resourcealias",false).equals(new HashSet<>(Arrays.asList("resourceone","resourcetwo"))),
+            "both aliases survive a branch join");
+        state.begin();state.bind("ps-t1","resourceone",false);state.end();
+        ok(state.bind("ps-t2","ps-t1",false).contains("ps-t1"),"the branch without a write inherits the game view");
+        StringBuilder filters=new StringBuilder();
+        for(int slot=0;slot<3;slot++)filters.append("local $tag"+slot+" = ps-t"+slot+"\n"
+            +"if $tag"+slot+" == 31\nps-t"+slot+" = ResourceCitlaliHeadDiffuse\n"
+            +"elif $tag"+slot+" == 32\nps-t"+slot+" = ResourceNormal\nendif\n");
+        cfg=GimiPatternsTest.ini("","","","").replace("ps-t0 = ResourceCitlaliHeadDiffuse\n",filters.toString())
+            +"[ResourceNormal]\nfilename = Normal.dds\n[TextureOverrideFirst]\nhash=abcdef01\nfilter_index=31\n"
+            +"[TextureOverrideSecond]\nhash=abcdef02\nfilter_index=32\n";
+        GimiPatternsTest.put(src,"Citlali.ini",cfg);
+        ModelConverter.Options opt=new ModelConverter.Options().variants(true);
+        opt.resourceOnly=true;opt.indexedVulkan=true;
+        opt.pcTextures.put("abcdef01",Collections.singletonList(new String[]{"44444444","0","normalmap"}));
+        opt.pcTextures.put("abcdef02",Collections.singletonList(new String[]{"44444444","0","diffuse"}));
+        for(boolean known:new boolean[]{true,false}){
+            File packed=new File(base,"slot-routing-live-"+known);
+            if(!known)opt.pcTextures.clear();
+            ModelConverter.convert(src,null,packed,10000107,opt,DECODE,new StringBuilder());
+            Map<String,Object> logic=Json.obj(Fixtures.manifest(packed).get("logic"),"logic");
+            Map<String,Object> rows=Json.obj(logic.get("slotMaterials"),"slots");
+            if(known){
+                ok(Fixtures.material(packed,(String)rows.get("file:citlaliheaddiffuse.dds")).containsKey("normalmap")
+                    &&Fixtures.material(packed,(String)rows.get("file:normal.dds")).containsKey("main"),"filter roles "+rows);
+            }else Json.arr(logic.get("unclassifiedSlots"),"unclassified",2,2);
+        }
+        String nested=cfg.replace("[Constants]","[Constants]\nglobal $mode = 0")
+            +"[ResourceAlternate]\nfilename=Alternate.dds\n";
+        for(int slot=0;slot<3;slot++){
+            String bind="ps-t"+slot+" = ResourceCitlaliHeadDiffuse\n";
+            nested=nested.replace(bind,"if $mode == 1\nps-t"+slot+" = ResourceAlternate\nelse\n"+bind+"endif\n");
+        }
+        GimiPatternsTest.put(src,"Alternate.dds",new byte[]{44});
+        GimiPatternsTest.put(src,"Citlali.ini",nested);
+        opt.pcTextures.put("abcdef01",Collections.singletonList(new String[]{"44444444","0","normalmap"}));
+        opt.pcTextures.put("abcdef02",Collections.singletonList(new String[]{"44444444","0","diffuse"}));
+        File conditional=new File(base,"slot-routing-nested");
+        ModelConverter.convert(src,null,conditional,10000107,opt,DECODE,new StringBuilder());
+        Map<String,Object> routes=Json.obj(Fixtures.manifest(conditional).get("logic"),"logic");
+        Map<String,Object> images=Json.obj(routes.get("slotMaterials"),"slots");
+        for(String key:Arrays.asList("file:alternate.dds","file:citlaliheaddiffuse.dds"))
+            ok(Fixtures.material(conditional,(String)images.get(key)).containsKey("normalmap"),"nested material role "+key);
+        opt.pcTextures.clear();
+        cfg=cfg.replace("ps-t0 = ResourceCitlaliBodyDiffuse","if $style == 1\nResourceSaved = ref ResourceA\n"
+            +"else\nResourceSaved = ref ResourceB\nendif\nps-t0 = ref ResourceSaved")
+            .replace("[Constants]","[Constants]\nglobal $style = 0")+
+            "[ResourceSaved]\n[ResourceA]\nfilename=A.dds\n[ResourceB]\nfilename=B.dds\n";
+        GimiPatternsTest.put(src,"Citlali.ini",cfg);
+        for(String file:new String[]{"A.dds","B.dds"})GimiPatternsTest.put(src,file,new byte[]{88});
+        File joined=new File(base,"slot-routing-joined");
+        ModelConverter.convert(src,null,joined,10000107,opt,DECODE,new StringBuilder());
+        Map<String,Object> live=Json.obj(Fixtures.manifest(joined).get("logic"),"logic");
+        Map<String,Object> joinedMaterials=Json.obj(live.get("slotMaterials"),"slots");
+        ok(joinedMaterials.containsKey("file:a.dds")&&joinedMaterials.containsKey("file:b.dds"),
+            "live branch resources incomplete "+joinedMaterials);
+    }
     private static void materialSnapshots(File base)throws Exception{
         for(boolean named:new boolean[]{false,true}){
-            String apply=named?"Resource\\GIMI\\LightMap = ref ps-t2 unless_null\n"
+            String apply=named?"Resource\\GIMI\\NatlanGlow = ref ResourceGlow\n"
+                +"Resource\\GIMI\\NatlanTattoo = ref ps-t2\n"
+                +"Resource\\GIMI\\LightMap = ref ps-t2 unless_null\n"
                 +"Resource\\GIMI\\LightMap = ref null unless_null\nrun = CommandList\\GIMI\\SetTextures\n"
                 :"run = CommandList\\global\\ORFix\\ORFix\n";
             String draw="run = CommandListApply\nps-t2 = ResourceRamp\ndrawindexed = 3,0,0\n";
@@ -100,7 +226,7 @@ public final class CompatibilityTest {
                 .replace("ps-t0 = ResourceCitlaliHeadDiffuse\n",commands)
                 .replace("ps-t0 = ResourceCitlaliBodyDiffuse\n","ps-t0 = ResourceCitlaliBodyDiffuse\ndrawindexed = auto\n")
                 +"[CommandListApply]\n"+apply+"[KeyHorns]\nkey = h\ntype = cycle\n$horns = 0,1\n";
-            String[] names={"First","Second","Ramp","Mask"};
+            String[] names={"First","Second","Ramp","Mask","Glow"};
             for(String n:names)text+="[Resource"+n+"]\nfilename = "+n+".dds\n";
             File src=GimiPatternsTest.mod(base,"material-"+named,text);
             for(int i=0;i<names.length;i++)GimiPatternsTest.put(src,names[i]+".dds",new byte[]{(byte)(71+i)});
@@ -122,7 +248,11 @@ public final class CompatibilityTest {
                     List<Integer> pixels=new ArrayList<>();
                     for(Object row:Fixtures.draws(out,0,Fixtures.set("$horns",horns))){
                         Map<String,Object> m=Fixtures.material(out,(String)Json.obj(row,"draw").get("material"));
-                        if(m.containsKey("lightmap"))pixels.add(pixel(out,m,"lightmap"));
+                        if(m.containsKey("lightmap")){
+                            int value=pixel(out,m,"lightmap");pixels.add(value);
+                            if(named)ok(pixel(out,m,"natlanglow")==75&&pixel(out,m,"natlantattoo")==value,"GIMI effect snapshot");
+                            else ok(!m.containsKey("natlanglow")&&!m.containsKey("natlantattoo"),"unexpected effect channel");
+                        }
                     }
                     ok(pixels.equals(horns==1?Arrays.asList(71,72):Collections.singletonList(71)),"packed draw masks: "+pixels);
                 }
@@ -185,10 +315,9 @@ public final class CompatibilityTest {
             ok(new ProcessBuilder(nativeChecker,vulkanOut.toString()).inheritIO().start().waitFor()==0,
                 "native replay finds Component variants from the dedicated Vulkan converter");
         }
-        // Two actual geometry INIs must never silently pick one, even when both have a face sidecar.
-        GimiPatternsTest.put(src,"second.ini",text);boolean refused=false;
-        try{ModLibrary.modRoot(archive);}catch(IllegalArgumentException e){refused=e.getMessage().contains("套 INI 方案");}ok(refused,"ambiguous geometry must be refused until a scheme is chosen");
-        // Several model INIs are schemes: listed, the choice stored in modelswap.txt, and only that one converted.
+        GimiPatternsTest.put(src,"second.ini",text);
+        ok(ModLibrary.modRoot(archive).equals(src)&&ModConfig.activeInis(archive).contains(new File(src,"second.ini")),
+            "a second geometry entry must not force an exclusive choice");
         ModLibrary.check(archive);List<String> schemes=Importer.schemes(archive);
         ok(schemes.equals(Arrays.asList("HoHE/Citlali.ini","HoHE/second.ini")),"schemes are the model INIs, not help/face sidecars: "+schemes);
         boolean help=false,escape=false;try{Importer.setScheme(archive,"HoHE/help.ini");}catch(IllegalArgumentException e){help=true;}
@@ -197,11 +326,13 @@ public final class CompatibilityTest {
         File chosenOut=new File(base,"scheme-out");StringBuilder chosenLog=new StringBuilder();
         ModelConverter.convert(src,null,chosenOut,10000073,new ModelConverter.Options().variants(true).fallback("Body").ini(ModLibrary.mainIni(archive)),DECODE,chosenLog);
         ok(chosenLog.toString().contains("模型主 INI：second.ini")&&chosenLog.toString().contains("未导入辅助 INI：Citlali.ini"),"conversion uses the chosen scheme: "+chosenLog);
-        Files.delete(new File(src,"second.ini").toPath());refused=false;try{ModLibrary.mainIni(archive);}catch(IllegalArgumentException e){refused=e.getMessage().contains("已不存在");}ok(refused,"a removed scheme asks again");
+        Files.delete(new File(src,"second.ini").toPath());
+        ok(ModLibrary.mainIni(archive).getName().equals("Citlali.ini")&&Importer.iniOverride(archive).isEmpty(),
+            "a stale choice must return to recursive loading");
         ModLibrary.setOverride(archive,"ini",null);GimiPatternsTest.put(src,"second.ini",text);
         // A second section of a name already used: as 3DMigoto (IniHandler), only the first is read, the rest said.
         Files.delete(new File(src,"second.ini").toPath());GimiPatternsTest.put(src,"Citlali.ini",text+"\n[TextureOverrideCitlaliHead]\nib = ResourceCitlaliBodyIB\n");
-        {ModelConverter.Ini dup=new ModelConverter.Ini(src);ok(dup.compatibility.contains("重复的 INI 段 [TextureOverrideCitlaliHead]：与 3DMigoto 一样只用第一个，后面的忽略")&&!dup.sections.get("textureoverridecitlalihead").lines.contains("ib = ResourceCitlaliBodyIB"),"the first of two sections of one name is used: "+dup.compatibility);}
+        {ModelConverter.Ini dup=new ModelConverter.Ini(src);ok(dup.compatibility.stream().anyMatch(msg->msg.contains("重复的 INI 段 [TextureOverrideCitlaliHead]"))&&!dup.sections.get("textureoverridecitlalihead").lines.contains("ib = ResourceCitlaliBodyIB"),"the first of two sections of one name is used: "+dup.compatibility);}
     }
     // A Present program the frame-loop pattern does not cover (back and forth), through the logic core's rehearsal
     // (core_test --rehearse in place of NativeBridge.rehearse): frames by the values the draws read, the order
@@ -235,6 +366,40 @@ public final class CompatibilityTest {
     static String runNative(String flag,String request,File base)throws Exception{File req=File.createTempFile("native-",".json",base);Files.write(req.toPath(),request.getBytes("UTF-8"));
         Process p=new ProcessBuilder(nativeChecker,flag,req.getAbsolutePath()).redirectErrorStream(true).start();java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream();byte[] chunk=new byte[65536];
         for(int n;(n=p.getInputStream().read(chunk))>0;)bytes.write(chunk,0,n);String reply=new String(bytes.toByteArray(),"UTF-8").trim();ok(p.waitFor()==0,"native tool "+flag+": "+reply);return reply;}
+    private static void localFilters(File base)throws Exception{
+        String cfg=GimiPatternsTest.ini("global $tag = 1\nglobal $speed = 0.5\n","","","")
+            .replace("vb0 = ResourceCitlaliPosition","vb0 = ref ResourceCitlaliPosition")
+            .replace("ps-t0 = ResourceCitlaliHeadDiffuse","local $Tag = ps-t0\nif $TAG == 17\nps-t0 = ResourceCitlaliHeadDiffuse\nelif $tag == 18\nps-t0 = ResourceCitlaliBodyDiffuse\nendif")
+            +"\n[TextureOverrideTag]\nhash=abcd1234\nfilter_index=17\n[TextureOverrideOther]\nhash=12345678\nfilter_index=18\n[Present]\nif $speed > 0.005\n$speed=$speed*0.5\nendif\n"
+            +"[CommandListUnused]\nlocal $other = ps-t2\nif $other == 42\nendif\n";
+        File src=GimiPatternsTest.mod(base,"local-filters",cfg),out=new File(base,"out-local-filters");
+        ModelConverter.Ini parsed=new ModelConverter.Ini(src);
+        ok(parsed.choices.get("$tag").equals(Collections.singleton(1))&&!parsed.choices.containsKey("$speed"),"shadowed globals");
+        ModelConverter.Options opt=new ModelConverter.Options().variants(true);
+        opt.resourceOnly=true;opt.indexedVulkan=true;
+        ModelConverter.convert(src,null,out,10000107,opt,DECODE,new StringBuilder());
+        Map<String,Object> logic=Json.obj(Fixtures.manifest(out).get("logic"),"logic");
+        ok(Boolean.TRUE.equals(logic.get("bindBySlot")),"live material routing");
+        ok(Json.obj(logic.get("slotMaterials"),"slots").size()==2&&((Number)logic.get("sampledSlots")).intValue()==1,"live slots");
+        ok(Arrays.equals(Files.readAllBytes(new File(src,"Citlali.ini").toPath()),Files.readAllBytes(new File(out,"logic/0.ini").toPath())),"original logic");
+        Json.arr(Fixtures.part(out,0).get("runtimeDraws"),"rows",2,2);
+        if(nativeChecker!=null){
+            Process p=new ProcessBuilder(nativeChecker,"--live-slots",out.getAbsolutePath(),"CitlaliHead").inheritIO().start();
+            ok(p.waitFor()==0,"native local filters");
+        }
+        String indirect=cfg.replace("vb0 = ref ResourceCitlaliPosition","run = CommandListSource\npre vb0 = ref ResourceView")
+            .replace("ib = ResourceCitlaliHeadIB","ResourceIndex = ref ResourceCitlaliHeadIB\nib = ref ResourceIndex")
+            +"\n[CommandListSource]\nResourceView = ref ResourceCitlaliPosition\n[ResourceView]\n[ResourceIndex]\n";
+        File alias=GimiPatternsTest.mod(base,"local-filters-ref",indirect),aliasOut=new File(base,"local-filters-ref-out");
+        ModelConverter.convert(alias,null,aliasOut,10000107,opt,DECODE,new StringBuilder());
+        ok(Boolean.TRUE.equals(Json.obj(Fixtures.manifest(aliasOut).get("logic"),"logic").get("bindBySlot")),"lost local filter path");
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-slots",aliasOut.getAbsolutePath(),"CitlaliHead").inheritIO().start().waitFor()==0,"native local aliases");
+        try{
+            new ModelConverter.Ini(GimiPatternsTest.mod(base,"local-scope",cfg+"\n[CommandListScope]\nif 1\nlocal $ghost = 4\nendif\nif $ghost == 4\nendif\n"));
+            throw new AssertionError("local escaped its branch");
+        }catch(IllegalArgumentException ex){ok(ex.getMessage().contains("$ghost"),"unknown globals remain errors");}
+    }
+
     private static void mixedVertexLayouts(File base)throws Exception{
         // Two draws share a position/weight stream and IB hash, but their auxiliary bindings differ.
         for(int stride:new int[]{28,36,20})for(boolean wideFirst:new boolean[]{false,true}){
@@ -330,6 +495,237 @@ public final class CompatibilityTest {
             ok(nativeLoad.waitFor()==0,"the native loader accepts runtime geometry and its Unity fallback");
         }
     }
+    private static void geometryReferences(File base)throws Exception{
+        String cfg=GimiPatternsTest.ini(GimiPatternsTest.varDecls(21),"","","")
+            .replace("handling = skip\ndrawindexed = auto","handling = skip")
+            .replace("ps-t0 = ResourceCitlaliHeadDiffuse\n","ps-t0 = ResourceCitlaliHeadDiffuse\ndrawindexed = auto\n")
+            .replace("ps-t0 = ResourceCitlaliBodyDiffuse\n","ps-t0 = ResourceCitlaliBodyDiffuse\n"
+                +"vb0 = ResourceCitlaliPosition\npre run = CommandListSave\n"
+                +"if $v20 == 1\nResourceChosen = ref ResourceOther\nps-t69 = ResourceMask\nelse\nResourceChosen = reference ResourceSaved\nendif\n"
+                +"pre vb0 = no_view_cache ref ResourceChosen\nResourceChosen = null\n"
+                +"ib = ref ResourceIndex\ndrawindexed = auto\n")
+            +"\n[CommandListSave]\nResourceSaved = ref vb0\nResourceIndex = ref ib\n"
+            +"[ResourceChosen]\n[ResourceSaved]\n[ResourceIndex]\n[ResourceMask]\nfilename = mask.dds\n"
+            +"[ResourceOther]\ntype = Buffer\nstride = 40\nfilename = alternate.bin\n";
+        File src=GimiPatternsTest.mod(base,"slot-ref",cfg),out=new File(base,"slot-ref-out");
+        byte[] data=Files.readAllBytes(new File(src,"CitlaliPosition.buf").toPath());data[0]^=1;
+        GimiPatternsTest.put(src,"alternate.bin",data);
+        GimiPatternsTest.put(src,"mask.dds",new byte[128]);
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)!=null,"indirect vertex and index references lost");
+        ModelConverter.Options opt=new ModelConverter.Options().variants(true);
+        opt.indexedVulkan=opt.resourceOnly=true;
+        StringBuilder log=new StringBuilder();
+        ModelConverter.convert(src,null,out,0,opt,DECODE,log);
+        List<Object> rows=Json.arr(Fixtures.part(out,0).get("runtimeDraws"),"aliased draws",3,3);
+        ok(rows.toString().contains("alternate.bin")&&rows.toString().contains("citlaliposition.buf"),"slot snapshots "+rows);
+        ok(Arrays.equals(Files.readAllBytes(new File(src,"Citlali.ini").toPath()),Files.readAllBytes(new File(out,"logic/0.ini").toPath())),"keep original INI");
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-branches",out.getAbsolutePath(),"CitlaliBody","$v20").inheritIO().start().waitFor()==0,"native slot references");
+        for(String replacement:new String[]{"ResourceCitlaliBlend","null","ResourceMissing","copy ResourceOther"}){
+            GimiPatternsTest.put(src,"Citlali.ini",cfg.replace("ref ResourceOther",replacement));
+            ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"unproven alias "+replacement);
+        }
+    }
+    private static void liveProviderSlots(File base)throws Exception{
+        StringJoiner flags=new StringJoiner(" || ");
+        for(int i=0;i<18;i++)flags.add("$v"+i+" == 1");
+        String text=GimiPatternsTest.ini(GimiPatternsTest.varDecls(20),"","","")
+            .replace("vb0 = ResourceCitlaliPosition","if "+flags+"\nvb0 = ResourceA\nelse\nvb0 = ResourceCitlaliPosition\nendif")
+            .replace("vb1 = ResourceCitlaliBlend","if $v18 == 0\nvb1 = ResourceCitlaliBlend\nelse\nvb1 = ResourceB\nendif")
+            .replace("vb1 = ResourceCitlaliTexcoord","if $v19 == 1\nResourceView = ref ResourceC\nvb1 = ref ResourceView\nelse\nvb1 = ResourceCitlaliTexcoord\nendif")
+            +"\n[ResourceView]\n[ResourceA]\ntype = Buffer\nstride = 40\nfilename = first.buf\n"
+            +"[ResourceB]\ntype = Buffer\nstride = 32\nfilename = second.buf\n"
+            +"[ResourceC]\ntype = Buffer\nstride = 20\nfilename = third.buf\n";
+        File src=GimiPatternsTest.mod(base,"live-providers",text),out=new File(base,"live-providers-out");
+        String[] inputs={"CitlaliPosition","CitlaliBlend","CitlaliTexcoord"},outputs={"first","second","third"};
+        for(int i=0;i<3;i++){
+            byte[] data=Files.readAllBytes(new File(src,inputs[i]+".buf").toPath());
+            if(i==1)ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).putInt(16,1);
+            else data[0]^=1;
+            GimiPatternsTest.put(src,outputs[i]+".buf",data);
+        }
+        ModelConverter.Options options=new ModelConverter.Options().variants(true);
+        options.indexedVulkan=options.resourceOnly=true;
+        StringBuilder log=new StringBuilder();
+        ModelConverter.convert(src,null,out,0,options,DECODE,log);
+        Map<String,Object> m=Fixtures.manifest(out);
+        ok(!m.containsKey("variants")&&m.containsKey("logic")&&Fixtures.part(out,0).containsKey("runtimeDraws"),"provider fallback "+log);
+        Map<String,Object> part=Fixtures.part(out,0);
+        ok(Boolean.TRUE.equals(part.get("splitAttributes")),"UVs must not multiply the four skin input pairs");
+        String rows=Json.arr(part.get("runtimeDraws"),"independent banks",10,10).toString().toLowerCase(Locale.ROOT);
+        for(String file:outputs)ok(rows.contains(file+".buf"),"missing file view "+file+" "+rows);
+        if(nativeChecker!=null){
+            Process check=new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start();
+            ok(check.waitFor()==0,"native provider layout");
+        }
+        // Separate input hashes are still separate checks. Both guards read
+        // the same global in the same skin pass without intervening writes.
+        String synced=text.replace("if "+flags,"if $v0 == 1")
+            .replace("if $v18 == 0\nvb1 = ResourceCitlaliBlend\nelse\nvb1 = ResourceB",
+                     "if $v0==1\nvb1 = ResourceB\nelse\nvb1 = ResourceCitlaliBlend");
+        GimiPatternsTest.put(src,"Citlali.ini",synced);
+        File locked=new File(base,"live-lockstep");
+        ModelConverter.convert(src,null,locked,0,options,DECODE,new StringBuilder());
+        Map<String,Object> lockPart=Fixtures.part(locked,0);
+        List<Object> lockRows=Json.arr(lockPart.get("runtimeDraws"),"correlated guards",6,6);
+        System.out.println("Provider packing: independent="+new File(out,"model.bin").length()+" paired="+new File(locked,"model.bin").length());
+        for(Object row:lockRows)ok(row.toString().contains("first.buf")==row.toString().contains("second.buf"),"unreachable pair "+row);
+        ok(Json.obj(lockPart.get("sourceSkin"),"separate inputs").equals(Json.of("position","11111111","blend","22222222")),
+            "preserve both source hashes");
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-paired",locked.getAbsolutePath())
+            .inheritIO().start().waitFor()==0,"paired inputs from separate checks");
+        // Same pure selector, different spelling of literals, spaces and grouping.
+        String expressions=synced.replace("if $v0 == 1","if (($v0 & 0x01) / 2) >= 0.5")
+            .replace("if $v0==1","if ($v0&0b1)/2.0>=.5");
+        GimiPatternsTest.put(src,"Citlali.ini",expressions);
+        File correlated=new File(base,"live-expression-pair");
+        ModelConverter.convert(src,null,correlated,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(correlated,0).get("runtimeDraws"),"equivalent expression trees must keep the two providers paired",6,6);
+        ok(Arrays.equals(Files.readAllBytes(new File(locked,"model.bin").toPath()),Files.readAllBytes(new File(correlated,"model.bin").toPath())),
+            "equivalent provider guards changed the packaged streams");
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-paired",correlated.getAbsolutePath())
+            .inheritIO().start().waitFor()==0,"paired expression playback");
+        GimiPatternsTest.put(src,"Citlali.ini",expressions.replace(">=.5",">=.75"));
+        File unequal=new File(base,"live-expression-different");
+        ModelConverter.convert(src,null,unequal,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(unequal,0).get("runtimeDraws"),"different thresholds must remain independent",10,10);
+        String mutated=synced.replace("if $v0==1","$v0 = 0\nif $v0==1");
+        GimiPatternsTest.put(src,"Citlali.ini",mutated);
+        File uncertain=new File(base,"live-uncertain");
+        ModelConverter.convert(src,null,uncertain,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(uncertain,0).get("runtimeDraws"),"mutable guards must remain independent",10,10);
+        // Equal initial values and exit counts alone cannot correlate two selectors.
+        GimiPatternsTest.put(src,"Citlali.ini",synced.replace("if $v0==1","if $v18==1"));
+        File distinct=new File(base,"live-distinct");
+        ModelConverter.convert(src,null,distinct,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(distinct,0).get("runtimeDraws"),"distinct guards must remain independent",10,10);
+        // Two separate checks have the same decision tree. The first two
+        // leaves repeat a complete pair, and the last two share Position.
+        String nested=synced.replace("if $v0 == 1\nvb0 = ResourceA\nelse\nvb0 = ResourceCitlaliPosition\nendif",
+            "vb0 = ResourceCitlaliPosition\nif ($v0 == 1 || $v3 == 1)\nif $v4\nvb0 = ref ResourceA\nelse\nvb0 = ResourceA\nendif\nelse if $v18 == 1\nvb0 = ResourceCitlaliPosition\nendif")
+            .replace("if $v0==1\nvb1 = ResourceB\nelse\nvb1 = ResourceCitlaliBlend\nendif",
+            "vb1 = ResourceCitlaliBlend\nif ($v0==1||$v3==1)\nif $v4\nvb1 = ResourceB\nelse\nvb1 = ref ResourceB\nendif\nelse if $v18==1\nvb1 = ResourceB\nendif");
+        nested=nested.replace("else if $v18==1","elif $v18==1");
+        GimiPatternsTest.put(src,"Citlali.ini",nested);
+        ModelConverter.Ini checked=new ModelConverter.Ini(src);
+        ModelConverter.Section blendCheck=checked.section("TextureOverrideCitlaliBlend");
+        Map<String,Integer> state=new HashMap<>(checked.vars);
+        state.put("$v18",1);
+        ok(checked.active(blendCheck,state).contains("vb1 = ResourceB"),"elif missed its selected weight");
+        ModelConverter.Section flow=new ModelConverter.Section("CommandListFlow");
+        Collections.addAll(flow.lines,"if $v0 == 0","vb0 = ResourceA","elif 1 / $v0 == 1","vb0 = ResourceB",
+            "else if $v0 == 2","vb0 = ResourceC","else","if 1 / $v0","vb0 = null","endif","endif");
+        for(int i=0;i<3;i++){
+            state.put("$v0",i);
+            ok(checked.active(flow,state).equals(Collections.singletonList("vb0 = Resource"+"ABC".charAt(i))),
+                "only evaluate and bind the first matching arm "+i);
+        }
+        File tree=new File(base,"live-tree");
+        ModelConverter.convert(src,null,tree,0,options,DECODE,new StringBuilder());
+        List<Object> treeRows=Json.arr(Fixtures.part(tree,0).get("runtimeDraws"),"three reachable pairs plus UV",8,8);
+        for(Object row:treeRows)ok(!row.toString().contains("first.buf")||row.toString().contains("second.buf"),"crossed exits "+row);
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-tree",tree.getAbsolutePath())
+            .inheritIO().start().waitFor()==0,"nested shared input playback");
+        GimiPatternsTest.put(src,"Citlali.ini",nested.replace("$v18==1","$v17==1"));
+        File divergent=new File(base,"live-divergent");
+        ModelConverter.convert(src,null,divergent,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(divergent,0).get("runtimeDraws"),"different nested selectors",10,10);
+        // A single checked override can write both skin inputs. Its exits are
+        // tuples; mixing A with the original weights is never a legal choice.
+        String joint=text.substring(0,text.indexOf("[TextureOverrideCitlaliPosition]"))
+            +"[TextureOverrideInput]\nhash = 11111111\nrun = CommandListBoth\nhandling = skip\ndraw = 6,0\n"
+            +"[CommandListBoth]\nif "+flags+"\nResourceView = ref ResourceA\nvb0 = ref ResourceView\nvb1 = ResourceB\n"
+            +"else\nvb0 = ResourceCitlaliPosition\nvb1 = ResourceCitlaliBlend\nendif\n"
+            +text.substring(text.indexOf("[TextureOverrideCitlaliTexcoord]"));
+        GimiPatternsTest.put(src,"Citlali.ini",joint);
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)!=null,"joint provider fell back to enumeration");
+        File paired=new File(base,"paired-output");
+        ModelConverter.convert(src,null,paired,0,options,DECODE,new StringBuilder());
+        Map<String,Object> pairedPart=Fixtures.part(paired,0);
+        ok(!pairedPart.containsKey("sourceSkin"),"one override is not evidence for two PC input hashes");
+        List<Object> pairedRows=Json.arr(pairedPart.get("runtimeDraws"),"two pairs plus independent UV per part",6,6);
+        for(Object row:pairedRows){
+            String sig=row.toString();
+            ok(sig.contains("first.buf")==sig.contains("second.buf"),"mixed mutually exclusive inputs "+sig);
+        }
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-paired",paired.getAbsolutePath())
+            .inheritIO().start().waitFor()==0,"paired input playback");
+        // A static pair is still a single check, including when only the
+        // independently supplied UV stream has a selector.
+        String constant=joint.substring(0,joint.indexOf("[CommandListBoth]"))
+            +"[CommandListBoth]\nvb0 = ResourceCitlaliPosition\nvb1 = ResourceCitlaliBlend\n"
+            +joint.substring(joint.indexOf("[TextureOverrideCitlaliTexcoord]"));
+        for(boolean uv:new boolean[]{true,false}){
+            String cfg=uv?constant:constant.replace("if $v19 == 1\nResourceView = ref ResourceC\nvb1 = ref ResourceView\nelse\nvb1 = ResourceCitlaliTexcoord\nendif","vb1 = ResourceCitlaliTexcoord");
+            GimiPatternsTest.put(src,"Citlali.ini",cfg);
+            File fixedPair=new File(base,"constant-pair-"+uv);
+            ModelConverter.convert(src,null,fixedPair,0,options,DECODE,new StringBuilder());
+            ok(!Fixtures.part(fixedPair,0).containsKey("sourceSkin"),"constant pair invented a second hash, UV selector="+uv);
+            Map<String,Object> logic=Json.obj(Fixtures.manifest(fixedPair).get("logic"),"constant logic");
+            Map<String,Object> pass=Json.obj(Json.arr(logic.get("passes"),"passes",1,64).get(0),"skin");
+            ok("vb1".equals(pass.get("pairedOutput"))&&Json.obj(pass.get("bindings"),"bindings").size()==1,
+                "constant pair checked twice "+pass);
+            if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,uv?"--live-pair-uv":"--live-pair-fixed",fixedPair.getAbsolutePath())
+                .inheritIO().start().waitFor()==0,"static input pair playback");
+        }
+        // The same Position may legitimately have two Blend views. Do not
+        // infer the missing fourth pair. Moving the slots changes no layout.
+        String triples=joint.replace("else\nvb0 = ResourceCitlaliPosition",
+            "else if $v18 == 1\nvb0 = ResourceCitlaliPosition\nvb1 = ResourceB\nelse\nvb0 = ResourceCitlaliPosition");
+        int attributes=triples.indexOf("[TextureOverrideCitlaliTexcoord]");
+        triples=triples.substring(0,attributes).replace("vb0 =","vb3 =").replace("vb1 =","vb5 =")+triples.substring(attributes);
+        File moved=new File(base,"paired-moved");
+        GimiPatternsTest.put(src,"Citlali.ini",triples);
+        ModelConverter.convert(src,null,moved,0,options,DECODE,new StringBuilder());
+        List<Object> movedRows=Json.arr(Fixtures.part(moved,0).get("runtimeDraws"),"three pairs plus UV per part",8,8);
+        for(Object row:movedRows)ok(!row.toString().contains("first.buf")||row.toString().contains("second.buf"),
+            "invented a fourth combination "+row);
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-paired",moved.getAbsolutePath())
+            .inheritIO().start().waitFor()==0,"non-default slots and shared position");
+        GimiPatternsTest.put(src,"Citlali.ini",joint.replace("ib = ResourceCitlaliHeadIB",
+            "ib = ResourceCitlaliHeadIB\nvb0 = ResourceCitlaliPosition"));
+        File fixedPart=new File(base,"paired-fixed");
+        ModelConverter.convert(src,null,fixedPart,0,options,DECODE,new StringBuilder());
+        List<Object> fixedRows=Json.arr(Fixtures.part(fixedPart,0).get("runtimeDraws"),"one local slot",6,6);
+        for(Object row:fixedRows)if(Fixtures.number(Json.obj(row,"pinned"),"sourceSlot")==0)
+            ok(!row.toString().contains("first.buf"),"pinned Position switched with the paired Blend");
+        GimiPatternsTest.put(src,"Citlali.ini",joint+"\n[TextureOverrideOther]\nhash = 11111111\nhandling = skip\n");
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"do not synthesize ambiguous triggers");
+        for(String unsafe:new String[]{"vb1 = null","vb1 = ResourceC","vb1 = ResourceA","vb1 = ref vb7","vb1 = ResourceB\nvb2 = ResourceC"}){
+            GimiPatternsTest.put(src,"Citlali.ini",joint.replace("vb1 = ResourceB",unsafe));
+            ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"invalid stream pair "+unsafe);
+        }
+        // A draw can pin the default Position even when its provider switches.
+        // Sharing the initial file must not import the provider's other views.
+        String fixed=text.replace("ib = ResourceCitlaliHeadIB","ib = ResourceCitlaliHeadIB\nvb0 = ResourceCitlaliPosition");
+        GimiPatternsTest.put(src,"Citlali.ini",fixed);
+        File pinned=new File(base,"live-pinned-out");
+        ModelConverter.convert(src,null,pinned,0,options,DECODE,new StringBuilder());
+        List<Object> independent=Json.arr(Fixtures.part(pinned,0).get("runtimeDraws"),"pinned and inherited",8,8);
+        for(Object row:independent){
+            Map<String,Object> info=Json.obj(row,"pinned stream");
+            if(Fixtures.number(info,"sourceSlot")==0)ok(!info.toString().contains("first.buf"),"local VB inherited an unrelated alternate");
+        }
+        // A temporary used and released inside each branch is not a
+        // persistent geometry dimension. Only two VB0 views reach the draw.
+        StringBuilder sequence=new StringBuilder(),declarations=new StringBuilder();
+        for(int i=0;i<20;i++){
+            String alias="ResourceTemp"+i;
+            declarations.append("[").append(alias).append("]\n");
+            sequence.append("if $v").append(i).append(" == 1\n").append(alias)
+                .append(" = ref ResourceA\nvb0 = ref ").append(alias).append("\nendif\n");
+        }
+        String many=text.replace("if "+flags+"\nvb0 = ResourceA\nelse\nvb0 = ResourceCitlaliPosition\nendif",
+            "vb0 = ResourceCitlaliPosition\n"+sequence)+declarations;
+        GimiPatternsTest.put(src,"Citlali.ini",many);
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)!=null,"temporary aliases multiplied 20 independent conditions");
+        File compact=new File(base,"live-temps-out");
+        ModelConverter.convert(src,null,compact,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(compact,0).get("runtimeDraws"),"only distinct file views",10,10);
+        GimiPatternsTest.put(src,"Citlali.ini",text.replace("vb0 = ResourceA","vb0 = null"));
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"a null slot cannot be projected as a file view");
+        GimiPatternsTest.put(src,"Citlali.ini",text.replace("vb0 = ResourceA","vb0 = ResourceB"));
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"do not join incompatible layouts");
+    }
     private static void nestedRuntimeDraws(File base)throws Exception{
         StringJoiner predicate=new StringJoiner(" || ");
         StringBuilder keys=new StringBuilder();
@@ -360,6 +756,77 @@ public final class CompatibilityTest {
             Process p=new ProcessBuilder(nativeChecker,"--live-branches",out.getAbsolutePath(),"CitlaliBody","$v19").inheritIO().start();
             ok(p.waitFor()==0,"native live branch selection failed");
         }
+        // A shader mask can be captured through a temporary SRV. Only the
+        // view at the read belongs to the effect, not the later slot write.
+        String routed=text.replace("ps-t69 = ResourceMask",
+            "ps-t7 = ResourceMask\nrun = CommandListSnapshot\nps-t7 = ResourceCitlaliBodyDiffuse\n"
+            +"ps-t7 = null\nps-t69 = no_view_cache ref ResourceSaved\nps-t70 = ref ps-t69")
+            +"\n[CommandListSnapshot]\nResourceSaved = ref ps-t7\n[ResourceSaved]\n";
+        File routedOut=new File(base,"nested-effects");
+        GimiPatternsTest.put(src,"Citlali.ini",routed);
+        ModelConverter.convert(src,null,routedOut,0,options,DECODE,new StringBuilder());
+        Map<String,Object> routedManifest=Fixtures.manifest(routedOut);
+        Map<String,Object> images=Json.obj(routedManifest.get("shaderTextures"),"referenced effect views");
+        for(String prefix:new String[]{"69:","70:"})ok(images.keySet().stream().anyMatch(key->key.startsWith(prefix)&&key.contains("\\mask")),
+            "secondary effect source missing "+images.keySet());
+        ok(!images.keySet().toString().contains("bodydiffuse"),"late slot assignment changed a captured resource");
+        Json.arr(Fixtures.part(routedOut,0).get("runtimeDraws"),"temporary slots should not add geometry",3,3);
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-effects",routedOut.getAbsolutePath(),"CitlaliBody","$v19")
+            .inheritIO().start().waitFor()==0,"live mask via temporary SRV");
+        // Saving a register and restoring it after rebind must also work
+        // when the final destination is a packed material slot.
+        File saved=new File(base,"nested-srv-material");
+        GimiPatternsTest.put(src,"Citlali.ini",text.replace("ps-t0 = ResourceCitlaliHeadDiffuse\nps-t69",
+            "ps-t7 = ResourceCitlaliHeadDiffuse\nResourceTemp = ref ps-t7\nps-t7 = null\nps-t0 = ref ResourceTemp\nps-t69")
+            +"\n[ResourceTemp]\n");
+        ModelConverter.convert(src,null,saved,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(saved,0).get("runtimeDraws"),"material views",3,3);
+        ok(Arrays.equals(Files.readAllBytes(new File(saved,"model.bin").toPath()),Files.readAllBytes(new File(out,"model.bin").toPath())),
+            "equivalent SRV paths should preserve material and mask bytes");
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-branches",saved.getAbsolutePath(),"CitlaliBody","$v19")
+            .inheritIO().start().waitFor()==0,"live material reference");
+        // A helper INI may own the only effect references. A second
+        // command list with the same temporary slot is not its caller.
+        File helpers=GimiPatternsTest.mod(base,"peer-effects",GimiPatternsTest.ini("","","",""));
+        GimiPatternsTest.put(helpers,"helper.ini","namespace = Overlay\n[CommandListSelect]\n"
+            +"if $pick\nps-t9 = ResourceA\nelse\nps-t9 = ResourceB\nendif\n"
+            +"ps-t9 = ref unless_null null\npre ps-t69 = ref ps-t9\n"
+            +"[CommandListUnrelated]\nps-t9 = ResourceC\n[Constants]\nglobal $pick = 0\n"
+            +"[ResourceA]\nfilename = A.dds\n[ResourceB]\nfilename = B.dds\n[ResourceC]\nfilename = C.dds\n");
+        for(String letter:new String[]{"A","B","C"})GimiPatternsTest.put(helpers,letter+".dds",new byte[128]);
+        File peers=new File(base,"peer-effects-out");
+        ModelConverter.convert(helpers,null,peers,0,options,DECODE,new StringBuilder());
+        String views=Json.obj(Fixtures.manifest(peers).get("shaderTextures"),"helper views").keySet().toString();
+        ok(views.contains("69:resource\\overlay\\a")&&views.contains("69:resource\\overlay\\b")
+            &&!views.contains("69:resource\\overlay\\c"),"section-local slot reachability "+views);
+        // The instance range belongs to the live call, not to the packed mesh.
+        String instanced=text.replace("drawindexed = auto","drawindexedinstanced = auto")
+            .replace("drawindexed = 3,0,0","drawindexedinstanced = 3, INSTANCE_COUNT + $v19, 0, 0, FIRST_INSTANCE + 2");
+        File instances=new File(base,"nested-instances");
+        GimiPatternsTest.put(src,"Citlali.ini",instanced);
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)!=null,"five-argument instanced draw lost the live geometry path");
+        ModelConverter.convert(src,null,instances,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(instances,0).get("runtimeDraws"),"instance arguments must not multiply geometry",3,3);
+        ok(Arrays.equals(Files.readAllBytes(new File(instances,"model.bin").toPath()),Files.readAllBytes(new File(out,"model.bin").toPath())),
+            "instance-only changes must preserve geometric data");
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-instances",instances.getAbsolutePath(),"CitlaliBody","$v19")
+            .inheritIO().start().waitFor()==0,"live instance range and automatic draw");
+        String formula=instanced.replace("3, INSTANCE_COUNT + $v19, 0, 0, FIRST_INSTANCE + 2",
+            "7 / 2, INSTANCE_COUNT + $v19 + 0.5, (0b11 & 0x4), -0.25, FIRST_INSTANCE + 2.75");
+        File calc=new File(base,"formula-instances");
+        GimiPatternsTest.put(src,"Citlali.ini",formula);
+        ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)!=null,"constant expressions lost the live geometry path");
+        ModelConverter.convert(src,null,calc,0,options,DECODE,new StringBuilder());
+        ok(Arrays.equals(Files.readAllBytes(new File(instances,"model.bin").toPath()),Files.readAllBytes(new File(calc,"model.bin").toPath())),
+            "expression ranges must address the same packed geometry");
+        Json.arr(Fixtures.part(calc,0).get("runtimeDraws"),"constant ranges",3,3);
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-instances",calc.getAbsolutePath(),"CitlaliBody","$v19")
+            .inheritIO().start().waitFor()==0,"real-time instance expressions with constant geometry");
+        for(String invalid:new String[]{"3,1,0,0","3,1,$v19,0,0","3,,0,0,0","3,1,0,-1,0,0",
+                "3 / 0,1,0,0,0","3,1,frame_number,0,0","random(4),1,0,0,0","-1,1,0,0,0","3,1,0,1e40,0"}){
+            GimiPatternsTest.put(src,"Citlali.ini",instanced.replace("3, INSTANCE_COUNT + $v19, 0, 0, FIRST_INSTANCE + 2",invalid));
+            ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"unsafe instanced range "+invalid);
+        }
         String inherited=text.replace("handling = skip\n\n","handling = skip\ndrawindexed = auto\n\n")
             .replace("ps-t0 = ResourceCitlaliHeadDiffuse\ndrawindexed = auto","ps-t0 = ResourceCitlaliHeadDiffuse")
             .replace("run = CommandListRender\n","");
@@ -371,6 +838,12 @@ public final class CompatibilityTest {
             Process p=new ProcessBuilder(nativeChecker,"--live-branches",auto.getAbsolutePath(),"CitlaliBody","$v19").inheritIO().start();
             ok(p.waitFor()==0,"inherited drawindexed = auto must read the current child's bindings");
         }
+        File autoInstances=new File(base,"nested-instances-auto");
+        GimiPatternsTest.put(src,"Citlali.ini",inherited.replace("drawindexed = auto","drawindexedinstanced = auto"));
+        ModelConverter.convert(src,null,autoInstances,0,options,DECODE,new StringBuilder());
+        Json.arr(Fixtures.part(autoInstances,0).get("runtimeDraws"),"inherited instance range",3,3);
+        if(nativeChecker!=null)ok(new ProcessBuilder(nativeChecker,"--live-auto-instances",autoInstances.getAbsolutePath(),"CitlaliBody","$v19")
+            .inheritIO().start().waitFor()==0,"hash-wide instanced auto must inherit both caller instance fields");
         GimiPatternsTest.put(src,"Citlali.ini",inherited.replace("drawindexed = auto","match_first_index = 6\ndrawindexed = auto"));
         ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"a scoped auto cannot supply other segments");
         GimiPatternsTest.put(src,"Citlali.ini",inherited.replace("drawindexed = auto","match_priority = -1\ndrawindexed = auto"));
@@ -405,6 +878,23 @@ public final class CompatibilityTest {
         ok(Json.obj(fields.get("CitlaliBody"),"conditional fields").containsKey("mat-nn-color"),
             "non-default material snapshots must be available to the live INI");
         ok(Fixtures.draws(out,0,new HashMap<>()).size()==1,"conditional segment is hidden at startup");
+        // The union of alternatives is not a single frame. The material
+        // call reads its inputs before a later PS write, including in a local list.
+        StringBuilder choices=new StringBuilder();
+        for(int n=0;n<72;n++)choices.append(n==0?"if ":"elif ").append("$v0 == ").append(n)
+            .append("\nrun = CommandListPalette\nps-t0 = ResourceCitlaliBodyDiffuse\ndrawindexed = 3,0,0\n");
+        choices.append("endif\nendif\n"); // orphan endif follows the same tolerance as the interpreter
+        String many=text.replace("run = CommandList\\global\\ORFix\\NNFix\nif "+condition+
+            "\ndrawindexed = 3,0,0\nelse\ndrawindexed = 0\nendif\n",choices.toString())+
+            "\n[CommandListPalette]\nif $v1\nps-t0 = ResourceCitlaliHeadDiffuse\nelse\nps-t0 = ResourceCitlaliBodyDiffuse\nendif\n"+
+            "run = CommandList\\global\\ORFix\\NNFix\n";
+        GimiPatternsTest.put(src,"Citlali.ini",many);
+        log.setLength(0);
+        File bulk=new File(base,"conditional-bulk");
+        ModelConverter.convert(src,null,bulk,0,options,DECODE,log);
+        Map<String,Object> projected=Fixtures.part(bulk,0);
+        ok(projected.containsKey("runtimeDraws")&&!log.toString().contains("只用初始值"),"lost live alternatives: "+log);
+        Json.arr(projected.get("runtimeDraws"),"two material snapshots plus head",3,3);
         GimiPatternsTest.put(src,"Citlali.ini",text+"\n[CommandList\\TexFx\\T.1]\ndrawindexed = 3,0,0\n");
         ok(ModelConverter.runtimeGeometrySections(new ModelConverter.Ini(src),src)==null,"a local list can draw and cannot be projected as a material call");
     }
@@ -435,6 +925,8 @@ public final class CompatibilityTest {
             String.valueOf(pa).equals(String.valueOf(nestedModel.get("parts")))&&
             Arrays.equals(Files.readAllBytes(new File(a,"model.bin").toPath()),Files.readAllBytes(new File(nestedOut,"model.bin").toPath())),
             "scoped non-indexed draws and dispatches must remain live without contributing packed index ranges: "+nestedLog);
+        ok(new ProcessBuilder(nativeChecker,nestedOut.getAbsolutePath()).inheritIO().start().waitFor()==0,
+            "replay must include nested CustomShader post draws from the importer");
         // An outfit model (every outfit) and a frame animation (every frame): the same model either way, and the
         // logic data the game side matches against.
         String outfit=GimiPatternsTest.ini("global $look = 0\n","if $look == 1\nvb0 = ResourceNextPosition\nendif\n","","")+"[ResourceNextPosition]\nstride = 40\nfilename = Next.buf\n[KeyLook]\nkey = 1\ntype = cycle\n$look = 0,1\n";
@@ -496,7 +988,7 @@ public final class CompatibilityTest {
             +"ResourceAlias = ref ResourcePaint\nthis = ref ResourceAlias\n[ResourceAlias]\n[ResourcePaint]\nfilename = Pigment.dds\n"
             +"[KeyPalette]\nkey = P\ntype = cycle\n$mode = 0,1\n$tint = 1,0\n";
         File rawMod=GimiPatternsTest.mod(base,"raw-texture",rawIni),rawOut=new File(base,"raw-texture-out");
-        GimiPatternsTest.put(rawMod,"Pigment.dds",new byte[]{11});
+        GimiPatternsTest.put(rawMod,"Pigment.dds",new byte[]{'D','D','S',' ',11});
         ModelConverter.TextureDecoder packedDecoder=new ModelConverter.TextureDecoder(){
             public byte[] decode(byte[] image)throws Exception{return DECODE.decode(image);}
             public byte[] decodeModel(byte[] image,boolean linear,int color){
@@ -652,7 +1144,7 @@ public final class CompatibilityTest {
         Process check=new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start();ok(check.waitFor()==0,"the native driver picks every converted outfit of a driven model");
         // The live engine knows whether all columns are safe even when a package has stale metadata.
         ModelManifest.Key cycle=read.keys.get(0);
-        ok(cycle.directChoices(-1)==2&&cycle.directChoices(0)==0&&cycle.directChoices(3)==3&&cycle.directChoices(4097)==0,
+        ok(cycle.directChoices(-1)==2&&cycle.directChoices(0)==0&&cycle.directChoices(3)==3&&cycle.directChoices(4097)==4097&&cycle.directChoices(Integer.MAX_VALUE)==0,
             "live direct selection overrides stale choices, with a bounded count");
         ok(ModelManifest.Key.selectedChoice(null,2)==null&&ModelManifest.Key.selectedChoice(-1,2)==null
                 &&ModelManifest.Key.selectedChoice(-2,2)==null&&ModelManifest.Key.selectedChoice(0,0)==null,
@@ -866,6 +1358,46 @@ public final class CompatibilityTest {
     // INI slips 3DMigoto lets through: an endif with no if is dropped, an if with no endif does nothing (the lines after
     // it always run), and drawindexed = auto under a hash with no mod IB draws the game's own geometry: not converted.
     static void tolerance(File base)throws Exception{
+        File blocks=GimiPatternsTest.mod(base,"split-constants",
+            "[Constants]\nglobal $x=2\n[Present]\n$x=4\n[Constants]\nglobal persist $lock=0\n"+
+            "[Present]\n$x=3\n[Constants]\nglobal persist $lock=1\n[TextureOverrideConditional]\nhash=adaddead\nif $lock == 0\nhandling=skip\nendif\n");
+        ModelConverter.Ini split=new ModelConverter.Ini(blocks);
+        ok(split.vars.get("$lock")==0&&split.vars.get("$x")==2&&split.sections.get("present").lines.size()==2,
+            "later constant blocks and first declarations must survive");
+        String stream="[ResourceSaved]\ntype=Buffer\nstride=40\n[TextureOverrideSkin]\nhash=12567890\nResourceSaved=copy so0\n"+
+            "[TextureOverridePart]\nhash=23456789\nib=ResourceBase\ndrawindexed=6,0,0\nvb0=ResourceSaved\nif $x == 1\ndrawindexed=3,0,0\nendif\n"+
+            "[TextureOverrideNext]\nhash=34567890\ndrawindexed=9,0,0\n";
+        File tail=GimiPatternsTest.mod(base,"stream-tail",stream);
+        String packed=ModConfig.source(ModConfig.mainIni(tail));
+        ok(packed.contains("6,0,0")&&!packed.contains("3,0,0")&&packed.contains("9,0,0"),"stream fallback leaked into neighboring draws");
+        File unsafe=GimiPatternsTest.mod(base,"stream-effects",stream.replace("vb0=ResourceSaved","vb0=ResourceSaved\nrun=CustomShaderSideEffect"));
+        ok(ModConfig.source(ModConfig.mainIni(unsafe)).contains("run=CustomShaderSideEffect"),
+            "unverified stream fallback removed an independent effect");
+        String linked="[ResourceOut]\ntype=Buffer\nstride=40\n"+
+            "[ResourcePos]\ntype=Buffer\nstride=40\nfilename=CitlaliPosition.buf\n"+
+            "[ResourceWeights]\ntype=Buffer\nstride=32\nfilename=CitlaliBlend.buf\n"+
+            "[ResourceUV]\ntype=Buffer\nstride=20\nfilename=CitlaliTexcoord.buf\n"+
+            "[TextureOverrideInput]\nhash=11111111\nvb0=ResourcePos\n"+
+            "[TextureOverrideCompute]\nhash=22222222\nhandling=skip\nvb1=ResourceWeights\ndraw=6,0\nResourceOut=copy so0\n"+
+            "[TextureOverrideAttribute]\nhash=33333333\nvb1=ResourceUV\n"+
+            "[TextureOverrideSource]\nhash=44444444\nib=ResourceIndex\nif $form == 2\ndrawindexed=3,0,0\nendif\n"+
+            "[TextureOverrideOther]\nhash=55555555\nvb0=ResourceOther\n$form=2\n"+
+            "[TextureOverrideConsumer]\nhash=66666666\nib=ResourceOtherIndex\nps-t0=ResourceColor\nrun=CommandList\\global\\ORFix\\NNFix\n"+
+            "drawindexed=6,0,0\nvb0=ResourceOut ; snapshot\nvb1=ResourceUV\nib=ResourceIndex\ndrawindexed=3,3,0\n";
+        java.util.Map<String,String[]> mappings=new java.util.HashMap<>();
+        mappings.put("44444444",new String[]{"11111111","22222222","33333333"});
+        mappings.put("66666666",new String[]{"55555555","",""});
+        File linkedIni=ModConfig.mainIni(GimiPatternsTest.mod(base,"linked-stream",linked));
+        String replay=ModConfig.source(linkedIni,null,mappings);
+        ok(replay.contains("if $form==2\nps-t0=resourcecolor")&&replay.indexOf("drawindexed=3,3,0")>0&&
+           replay.indexOf("drawindexed=3,3,0")<replay.indexOf("[TextureOverrideOther]")&&!replay.contains("copy so0"),"lost linked SO material/geometry");
+        GimiPatternsTest.put(linkedIni.getParentFile(),"CitlaliBlend.buf",new byte[32]);
+        ok(!ModConfig.source(linkedIni,null,mappings).contains("3,3,0"),"truncated SO inputs accepted");
+        File constants=GimiPatternsTest.mod(base,"no-default","[Constants]\nglobal $x=1\n[TextureOverrideImage]\nif $missing == 0\nhandling=skip\nendif\n");
+        try{new ModelConverter.Ini(constants);throw new AssertionError("invented initial value");}
+        catch(IllegalArgumentException expected){ok(expected.getMessage().contains("$missing"),"unknown variable lost its diagnostic");}
+
+
         String g="global $creditinfo = 0\nglobal $x = 0\n";
         String[][] cases={{"stray-endif",GimiPatternsTest.ini(g,"","endif\n",""),"if / endif 不成对"},
             {"missing-endif",GimiPatternsTest.ini(g,"","if $x == 1\nps-t1 = ResourceCitlaliBodyDiffuse\n",""),"缺 endif 的 if 不起作用"},
@@ -909,6 +1441,14 @@ public final class CompatibilityTest {
         ok(back.size()==1&&Json.obj(back.get(0),"key").get("back").equals(true),"a cycle with back = is listed with back: "+back);
         String guarded="[KeyPalette]\nkey = J\ntype = cycle\ncondition = $active == 1\n$a = 0,1,2\n$b = 3,4,5\n";
         ok(Boolean.TRUE.equals(Json.obj(ModelConverter.logicKeys(Arrays.asList(guarded)).get(0),"key").get("guarded")),"single independent cycle guard");
+        String controller="[KeyMode]\nkey = F6\ntype = cycle\ncondition = $active\n$gate = 0,1\n$hint = 0\n";
+        String dependent=guarded.replace("$active == 1","$active && $gate == 0");
+        List<Object> controls=ModelConverter.logicKeys(Arrays.asList(dependent+controller));
+        ok(Boolean.TRUE.equals(Json.obj(controls.get(1),"mode").get("controlsGuards"))
+            &&Boolean.TRUE.equals(Json.obj(controls.get(1),"mode").get("guarded"))
+            &&Boolean.TRUE.equals(Json.obj(controls.get(0),"dependent").get("guarded")),"condition controller and direct choices");
+        ok(!Json.obj(ModelConverter.logicKeys(Arrays.asList(controller,dependent)).get(0),"mode").containsKey("controlsGuards"),
+            "unrelated private keys are independent");
         for(String unsafe:Arrays.asList(guarded+"run = CommandListA\n",guarded.replace("$active","$a"),guarded.replace("== 1","== 1, $ready")))
             ok(!Json.obj(ModelConverter.logicKeys(Arrays.asList(unsafe)).get(0),"key").containsKey("guarded"),"complex cycles must step");
         List<Object> special=ModelConverter.logicKeys(Arrays.asList("[KeyLook]\nkey = 1\ntype = cycle\n$a = 0,1,,2\n$b = 1,x,1\ncondition = ,,$on == 1\nrun = ,CommandListB\n[KeyExpr]\nkey = 2\n$a = $b + 1\n"));
@@ -1145,14 +1685,31 @@ public final class CompatibilityTest {
                 "nested command lost its compute input");
         }
         List<String> issues=new ArrayList<>();
-        String bad="[Texturerr = command\nureOverrideBad]\nhash = 12345678\n[Present]\n[Present]\n[ResourceNext]\n";
+        String bad="[Texturerr = command\nureOverrideBad]\nhash = 12345678\n[Present]\n[Present]\n[Constants]\n[Constants]\n[ResourceNext]\n[ResourceNext]\n";
         TextureIni.diagnose(new File(root,"broken.ini"),bad,issues);
         ok(issues.size()==4&&issues.get(0).contains("broken.ini:1")&&issues.get(2).contains(":3")
-            &&issues.get(3).contains(":5"),"line diagnostics and recovery "+issues);
+            &&issues.get(3).contains(":9"),"line diagnostics and recovery "+issues);
+    }
+    static void computeOrder(){
+        ModelConverter.Group g=new ModelConverter.Group(null,"compute");
+        g.vertices.count=5;g.vertices.chunks.add(new byte[ModelConverter.PackedVertices.STRIDE*ModelConverter.PackedVertices.CHUNK]);
+        g.compact.put("a",new int[]{2,4,1});g.compact.put("b",new int[]{5,3});
+        for(int i=0;i<5;i++){
+            Arrays.fill(g.vertices.chunk(i),g.vertices.offset(i),g.vertices.offset(i)+ModelConverter.PackedVertices.STRIDE,(byte)i);
+            g.indices.add(i);
+        }
+        ModelConverter.sourceOrder(g);
+        int[] order={2,0,4,1,3};
+        for(int i=0;i<5;i++){
+            ok(g.indices.data[i]==order[i],"remapped IB");
+            for(int j=0;j<ModelConverter.PackedVertices.STRIDE;j++)
+                ok(g.vertices.chunk(order[i])[g.vertices.offset(order[i])+j]==i,"all attributes follow Compute IDs");
+        }
     }
     public static void main(String[] args)throws Exception{
+        computeOrder();
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
+        try{geometryRouting(base);slotRouting(base);localFilters(base);mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);geometryReferences(base);liveProviderSlots(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}
     }
 }

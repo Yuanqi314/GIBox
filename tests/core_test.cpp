@@ -41,13 +41,456 @@ static void vulkanUvPacking(){
  layer->channels.back().second.pop_back();rejects(pack);
  part.transparency.reset();part.channels.back().second.pop_back();rejects(pack);
 }
+static void packedSkinFallback(){
+ const std::string ini=R"ini(
+[Constants]
+global $extra = 1
+[ResourceIndices]
+[ResourceColor]
+[ResourceTemporary]
+type = RWBuffer
+[ResourceState]
+type = RWBuffer
+format = R32G32B32A32_FLOAT
+array = 6
+[TextureOverrideFilter]
+hash = abcdef01
+filter_index = 31
+[CustomShaderStep]
+cs = sim.hlsl
+cs-t3 = vb0
+cs-u2 = ResourceState
+cs-cb1 = ref vs-cb2
+dispatch = 1,1,1
+cs-cb1 = null
+[CustomShaderWarp]
+cs = warp.hlsl
+cs-t2 = ResourceState
+ResourceTemporary = vb0
+cs-t4 = vb0
+cs-u6 = copy ResourceTemporary
+dispatch = 1,1,1
+vb0 = null
+ResourceTemporary = copy cs-u6
+cs-u6 = null
+[TextureOverrideMesh]
+hash = aabbccdd
+handling = skip
+local $tag = ps-t1
+ib = ResourceIndices
+run = CustomShaderStep
+if $extra
+ run = CustomShaderWarp
+endif
+vb0 = ResourceTemporary
+if $tag == 31
+ ps-t1 = ResourceColor
+endif
+drawindexed = 3,0,0
+if $extra
+ drawindexed = 6,3,0
+endif
+)ini";
+ LogicSpec spec;
+ spec.sampledSlots=2;
+ spec.resources={{"resourceindices","file:indices"},{"resourcecolor","file:color"},{"resourceposition","file:pos"}};
+ spec.parts["Mesh"]={{"ib","Mesh","ib"},{"ps-t1","Mesh","ps-t1"},{"position","Skin","vb0"}};
+ spec.slotMaterials={{"file:color","blue"}};
+ spec.files={{"","shader.ini",ini}};
+ LogicDriver driver(spec,{},LogicDriver::Source::VulkanModel);
+ migoto::DrawInfo d;d.live=d.packedMaterials=true;d.checks={"ib"};d.bindings["ib"]=migoto::Ref::game(0xaabbccdd);
+ driver.useRelated("Skin",{{},{{"vb0",migoto::Ref::mod("resourceposition")}}});
+ auto plan=driver.drawLive("Mesh",d);
+ assert(plan.baseSkin&&plan.missingMaterial&&!plan.original&&plan.packed==2&&plan.slotMaterials.empty());
+ assert(plan.dispatches.empty()&&plan.copies.empty()&&plan.shaderCalls.empty());
+ {
+  const std::string extra=R"ini(
+[ResourceOutput]
+type = Texture2D
+width = 16
+height = 4
+format = R32G32B32A32_FLOAT
+[ResourceSample]
+type = RWBuffer
+format = R32G32B32A32_FLOAT
+array = 32
+[ResourceDepth]
+[CustomShaderProbe]
+run = BuiltInCommandListUnbindAllRenderTargets
+clear = ResourceOutput 0
+run = CustomShaderPoint
+[CustomShaderPoint]
+gs = probe.hlsl
+ps = probe.hlsl
+gs-t1 = ResourceIndices
+o0 = set_viewport ResourceOutput
+drawindexed = 1, 0, 0
+post gs-t1 = null
+[CustomShaderUpdate]
+cs = apply.hlsl
+cs-t0 = vb0
+cs-t1 = ResourceOutput
+cs-u0 = ResourceSample
+dispatch = 1,1,1
+)ini";
+  auto probe=spec;
+  auto& src=probe.files[0].text;
+  src.insert(src.find("run = CustomShaderStep"),R"ini(
+if $extra
+ ResourceDepth = ref oD
+ run = CustomShaderProbe
+ run = CustomShaderUpdate
+endif
+)ini");
+  src+=extra;
+  LogicDriver layered(probe,{},LogicDriver::Source::VulkanModel);
+  layered.useRelated("Skin",{{},{{"vb0",migoto::Ref::mod("resourceposition")}}});
+  auto fallback=layered.drawLive("Mesh",d);
+  assert(fallback.packed==2&&fallback.signature==plan.signature&&fallback.unsupported.size()==1);
+  assert(fallback.unsupported.front().find("Geometry Shader")!=std::string::npos);
+  assert(fallback.dispatches.empty()&&fallback.clears.empty()&&fallback.outputs.empty());
+  assert(!layered.core().customResources.count("resourcedepth"));
+ {
+  auto live=d;live.deformSkin=true;
+  live.worldAt=[](const auto&,const std::string& dest){
+   assert(dest=="cs-cb1");
+   auto matrix=migoto::Ref::game(0);matrix.buffer={78,3,512,704,0};matrix.worldOffset=96;
+   return matrix;
+  };
+  live.bufferAt=[](const std::string& slot){return slot=="vs-cb2"?migoto::Ref::game(77):migoto::Ref{};};
+  migoto::Ref input;input.kind=migoto::Ref::Buffer;input.buffer={123,7,400,400,40};
+  input.bufferLease=std::make_shared<int>(1);live.bindings["vb0"]=input;
+  std::map<std::string,migoto::Ref> allocated;
+  live.validBuffer=[](const auto& r){return r.managed()||(r.kind==migoto::Ref::Game&&r.buffer.handle==78&&r.buffer.generation==3);};
+  live.checkBufferCopy=[](const auto&)->const char*{return nullptr;};
+  live.allocateBuffer=[&](uint64_t,const std::string& name,const migoto::Ref& src){
+   auto& ref=allocated[name];
+   if(!ref.buffer){
+    ref=input;ref.buffer=src.buffer;ref.buffer.handle=allocated.size();ref.buffer.offset=0;
+   }
+   return migoto::ResourceAllocation{ref};
+  };
+  live.declaredBuffer=[&](uint64_t,const std::string&,const migoto::BufferDeclaration& desc){
+   auto ref=input;ref.buffer={99,1,0,desc.size,desc.stride};
+   return migoto::ResourceAllocation{ref};
+  };
+  live.attachmentClears=live.shaderParams=true;
+  live.skinShaderResources=[](const auto& stack){return stack.size()==2;};
+  live.attachmentAt=[](const std::string& slot){return slot=="od"?migoto::Ref::attached({7,1}):migoto::Ref{migoto::Ref::Null,0,{}};};
+  live.describeAttachment=[](auto)->std::optional<migoto::ImageDimensions>{return migoto::ImageDimensions{16,4,1,1};};
+  live.presentTarget=[](uint64_t,const auto&){auto ref=migoto::Ref::attached({8,1});ref.attachmentLease=std::make_shared<int>(1);return migoto::AttachmentAllocation{ref};};
+  live.checkAttachmentCopy=[](const auto&)->const char*{return nullptr;};
+  live.allocateAttachment=[](uint64_t,const auto&,auto,std::string_view,bool){auto ref=migoto::Ref::attached({9,1});ref.attachmentLease=std::make_shared<int>(1);return migoto::AttachmentAllocation{ref};};
+  auto baking=layered.drawLive("Mesh",live);
+  assert(baking.unsupported.empty());
+  assert(baking.packed==2&&baking.signature==plan.signature&&baking.dispatches.size()==3);
+  assert(baking.instances.front().probePoint&&baking.instances.front().procedural);
+  assert(baking.shaderResources.at(0).issued.bindings.at("gs-t1").resource=="resourceindices");
+  assert(!baking.copies.empty()&&baking.copies.front().destination.depthPublication);
+  assert(baking.dispatches.begin()->second.bindings.at("cs-t1").attachment==migoto::AttachmentRef({8,1}));
+  assert(baking.clears.size()==1&&baking.clears.front().privateScratch);
+ }
+  assert(layered.set("$extra",0)&&layered.drawLive("Mesh",d).unsupported.empty());
+  // The same condition also controls a visible mesh. It cannot be isolated.
+  src.insert(src.find("run = CustomShaderUpdate"),"drawindexed = 3, 0, 0\n ");
+  LogicDriver mixed(probe,{},LogicDriver::Source::VulkanModel);
+  assert(mixed.drawLive("Mesh",d).signature.empty());
+ }
+ {
+  auto live=d;live.deformSkin=true;
+  live.worldAt=[](const auto&,const std::string& dest){
+   assert(dest=="cs-cb1");
+   auto matrix=migoto::Ref::game(0);matrix.buffer={78,3,512,704,0};matrix.worldOffset=96;
+   return matrix;
+  };
+  live.bufferAt=[](const std::string& slot){return slot=="vs-cb2"?migoto::Ref::game(77):migoto::Ref{};};
+  migoto::Ref input;input.kind=migoto::Ref::Buffer;input.buffer={123,7,400,400,40};
+  input.bufferLease=std::make_shared<int>(1);live.bindings["vb0"]=input;
+  std::map<std::string,migoto::Ref> allocated;
+  live.validBuffer=[](const auto& r){return r.managed()||(r.kind==migoto::Ref::Game&&r.buffer.handle==78&&r.buffer.generation==3);};
+  live.checkBufferCopy=[](const auto&)->const char*{return nullptr;};
+  live.allocateBuffer=[&](uint64_t,const std::string& name,const migoto::Ref& src){
+   auto& ref=allocated[name];
+   if(!ref.buffer){
+    ref=input;ref.buffer=src.buffer;ref.buffer.handle=allocated.size();ref.buffer.offset=0;
+   }
+   return migoto::ResourceAllocation{ref};
+  };
+  live.declaredBuffer=[&](uint64_t,const std::string&,const migoto::BufferDeclaration& desc){
+   auto ref=input;ref.buffer={99,1,0,desc.size,desc.stride};
+   return migoto::ResourceAllocation{ref};
+  };
+  migoto::DrawUndo undo;
+  assert(driver.deformationSource("Skin")=="file:pos");
+  // Cold start: a failed vb0 -> scratch must not fall through to a
+  // stale scratch/UAV, or shift the keys of independent slot copies.
+  auto cold=live;
+  std::set<std::string> requested;
+  cold.allocateBuffer=[&](uint64_t,const std::string& key,const migoto::Ref& src){
+   assert(src.buffer==input.buffer);
+   requested.insert(key);
+   return migoto::ResourceAllocation{{},"pending",true};
+  };
+  const auto waiting=driver.drawLive("Mesh",cold);
+  assert(waiting.signature.empty()&&waiting.dispatches.empty()&&waiting.copies.empty());
+  assert(!waiting.unsupported.empty());
+  for(const auto& issue:waiting.unsupported)assert(issue.find("pending")!=std::string::npos);
+  assert(requested.size()==4);
+  auto real=driver.drawLive("Mesh",live,&undo);
+  for(const auto& err:real.unsupported)std::cerr<<err<<"\n";
+  assert(allocated.size()==requested.size());
+  for(const auto& key:requested)assert(allocated.count(key));
+  assert(real.dispatches.size()==2&&real.deformed.buffer&&real.signature==plan.signature);
+  const auto& world=real.dispatches.begin()->second.bindings.at("cs-cb1");
+  assert(world.worldOffset==96&&world.buffer.handle==78&&world.buffer.offset==512);
+  assert(real.deformed.buffer.offset==0&&real.deformed.buffer.size==400&&real.deformed.buffer.stride==40);
+  assert(real.copies.size()>=3&&real.copies.back().destination==real.deformed);
+  assert(driver.set("$extra",0));
+  assert(driver.drawLive("Mesh",live).signature.empty());
+  live.priorDeformation=real.deformed.buffer;
+  assert(driver.drawLive("Mesh",live).deformed==real.deformed);
+  ++live.priorDeformation.generation;
+  assert(driver.drawLive("Mesh",live).signature.empty());
+  assert(driver.set("$extra",1));
+ }
+ d.bindings["ps-t1"]=migoto::Ref::game(0xabcdef01);
+ auto colored=driver.drawLive("Mesh",d);
+ assert(!colored.missingMaterial&&colored.signature==plan.signature&&colored.slotMaterials.at(1)[1]=="blue");
+ assert(driver.set("$extra",0)&&driver.drawLive("Mesh",d).packed==1);
+ assert(driver.set("$extra",1));
+ migoto::Ref generated;generated.kind=migoto::Ref::Buffer;generated.buffer={1,2,0,160,40};
+ generated.bufferLease=std::make_shared<int>(0);
+ generated.fileSeed=std::make_shared<const std::string>("resourceposition");
+ driver.useRelated("Skin",{{},{{"vb0",generated}}});
+ assert(driver.drawLive("Mesh",d).signature==plan.signature);
+ generated.buffer.stride=32;
+ driver.useRelated("Skin",{{},{{"vb0",generated}}});
+ assert(driver.drawLive("Mesh",d).signature!=plan.signature);
+ d.bindings.erase("ps-t1");
+ for(const auto& bad:{std::make_pair("ps-t1 = ResourceColor","drawindexed = 3,9,0"),
+                      std::make_pair("ResourceTemporary = vb0","ResourceTemporary = vb1"),
+                      std::make_pair("cs-t4 = vb0","cs-t4 = vb0\n$extra = 0"),
+                      std::make_pair("drawindexed = 3,0,0","drawindexed = 0,0,0\n$extra = 0")}){
+  auto& text=spec.files[0].text;text=ini;text.replace(text.find(bad.first),std::strlen(bad.first),bad.second);
+  LogicDriver unsafe(spec,{},LogicDriver::Source::VulkanModel);
+  assert(unsafe.drawLive("Mesh",d).signature.empty());
+ }
+}
+static void liveDrawSignatures(){
+ LogicSpec spec;
+ spec.parts["Mesh"]={{"ib","Mesh","ib"},{"position","Skin","vb0"},{"ps-t0","Mesh","ps-t0"}};
+ spec.resources={{"resourceindices","file:indices"},{"resourcecolor","file:color"}};
+ spec.files={{"","mesh.ini",R"ini(
+[Constants]
+global $style = 0
+[ResourceIndices]
+[ResourceColor]
+[TextureOverrideMesh]
+hash = 12345678
+handling = skip
+ib = ResourceIndices
+drawindexed = 3,0,0
+if $style
+ ps-t0 = ResourceColor
+else
+ ps-t0 = null
+endif
+drawindexed = 6,3,0
+)ini"}};
+ LogicDriver driver(spec,{},LogicDriver::Source::VulkanModel);
+ migoto::DrawInfo d;d.packedMaterials=d.live=true;d.checks={"ib"};
+ d.bindings={{"ib",migoto::Ref::game(0x12345678)},{"ps-t0",migoto::Ref::game(0xaa)}};
+ const auto original=migoto::Ref::game(0xbb);
+ driver.useRelated("Skin",{{{"vb0",original}},{{"vb0",original}}});
+ const std::string first="kind=drawindexed;count=3;start=0;base=0;ib=file:indices;position=-;ps-t0=-;|";
+ for(int style:{0,1,0}){
+  assert(driver.set("$style",style));
+  const auto plan=driver.drawLive("Mesh",d);
+  const auto expected=first+"kind=drawindexed;count=6;start=3;base=0;ib=file:indices;position=-;ps-t0="+
+                      (style?"file:color":"null")+";|";
+  assert(plan.signature==expected&&plan.packed==2);
+  assert((plan.packedSignatureEnds==std::vector<size_t>{first.size(),expected.size()}));
+ }
+}
+static void reflectedSkinMaterials(){
+ LogicSpec spec;
+ spec.sampledSlots=3;
+ spec.resources={{"resourceindices","file:i"},{"resourcea","file:a"},{"resourceb","file:b"}};
+ spec.slotMaterials={{"file:a","light"},{"file:b","color"}};
+ spec.slotRoles={{"file:a",1},{"file:b",0}};
+ spec.parts["Mesh"]={{"ib","Mesh","ib"},{"ps-t0","Mesh","ps-t0"},{"ps-t1","Mesh","ps-t1"}};
+ spec.files={{"","filters.ini",R"ini(
+[ResourceIndices]
+[ResourceA]
+[ResourceB]
+[TextureOverrideA]
+hash = 000000ab
+filter_index = 17
+[TextureOverrideB]
+hash = 000000ba
+filter_index = 91
+[TextureOverridePart]
+hash = 1234abcd
+handling = skip
+ib = ResourceIndices
+local $a = ps-t0
+local $b = ps-t1
+drawindexed = 3,0,0
+if $a == 17
+ ps-t0 = ResourceA
+elif $a == 91
+ ps-t0 = ResourceB
+endif
+if $b == 17
+ ps-t1 = ResourceA
+elif $b == 91
+ ps-t1 = ResourceB
+endif
+drawindexed = 3,3,0
+)ini"}};
+ LogicDriver driver(spec,{},LogicDriver::Source::VulkanModel);
+ migoto::DrawInfo d;d.live=d.packedMaterials=true;d.checks={"ib"};d.bindings["ib"]=migoto::Ref::game(0x1234abcd);
+ {
+  auto snapshot=spec;
+  snapshot.slotMaterials.clear();snapshot.slotRoles.clear();
+  snapshot.files.front().text=R"ini(
+[ResourceIndices]
+[ResourceA]
+[TextureOverridePart]
+hash = 1234abcd
+handling = skip
+ib = ResourceIndices
+ps-t1 = ResourceA
+drawindexed = 3,0,0
+ps-t1 = null
+drawindexed = 3,3,0
+)ini";
+  LogicDriver unbound(snapshot,{},LogicDriver::Source::VulkanModel);
+  auto rows=unbound.drawLive("Mesh",d);
+  assert(rows.packed==2&&rows.signature.find("ps-t1=file:a;")<rows.packedSignatureEnds.front()&&
+         rows.signature.find("ps-t1=null;",rows.packedSignatureEnds.front())!=std::string::npos);
+ }
+ assert(driver.drawLive("Mesh",d).slotMaterials.empty());
+ d.reflectedMaterials=3;
+ const auto fallback=driver.drawLive("Mesh",d);
+ assert(fallback.reflectedMaterial&&fallback.slotMaterials.size()==1);
+ assert(fallback.slotMaterials.at(1)[0]=="color"&&fallback.slotMaterials.at(1)[1]=="light");
+ d.bindings["ps-t0"]=migoto::Ref::game(0xab);d.bindings["ps-t1"]=migoto::Ref::game(0xba);
+ const auto direct=driver.drawLive("Mesh",d);
+ assert(!direct.reflectedMaterial&&direct.slotMaterials.at(1)[0]=="light"&&direct.slotMaterials.at(1)[1]=="color");
+ spec.bindBySlot=true;
+ LogicDriver views(spec,{},LogicDriver::Source::VulkanModel);
+ d.sampledRoles={2,0,~0u};
+ const auto routed=views.drawLive("Mesh",d);
+ assert(routed.signature==direct.signature&&routed.slotMaterials==direct.slotMaterials&&routed.slotDestinations==d.sampledRoles);
+ d.bindings.erase("ps-t0");d.bindings.erase("ps-t1");
+ const auto restored=views.drawLive("Mesh",d);
+ assert(restored.reflectedMaterial&&restored.slotMaterials==fallback.slotMaterials&&restored.slotDestinations[0]==0);
+ // Nested decisions must be symmetric, including the actual guard.
+ LogicSpec nested=spec;
+ nested.resources["resourcealt"]="file:c";nested.slotMaterials["file:c"]="alternate";nested.slotRoles["file:c"]=0;
+ auto& ini=nested.files[0].text;
+ ini="[Constants]\nglobal $style = 0\n[ResourceAlt]\n"+ini;
+ for(const std::string slot:{"ps-t0","ps-t1"}){
+  const auto original=slot+" = ResourceB";
+  ini.replace(ini.find(original),original.size(),"if $style == 1\n"+slot+" = ResourceAlt\nelse\n"+original+"\nendif");
+ }
+ LogicDriver conditions(nested,{},LogicDriver::Source::VulkanModel);
+ for(int mode:{0,1,0}){
+  assert(conditions.set("$style",mode));
+  auto plan=conditions.drawLive("Mesh",d);
+  assert(plan.reflectedMaterial&&plan.slotMaterials.at(1)[0]==(mode?"alternate":"color")&&plan.slotMaterials.at(1)[1]=="light");
+ }
+ ini.replace(ini.rfind("$style == 1"),11,"$style == 0");
+ LogicDriver different(nested,{},LogicDriver::Source::VulkanModel);
+ assert(different.drawLive("Mesh",d).slotMaterials.empty());
+ auto& text=spec.files[0].text;
+ text.replace(text.find("ps-t1 = ResourceB"),17,"ps-t1 = ResourceA");
+ LogicDriver asymmetric(spec,{},LogicDriver::Source::VulkanModel);
+ assert(asymmetric.drawLive("Mesh",d).slotMaterials.empty());
+}
 int main(int argc,char**argv){
- if(argc==1)vulkanUvPacking();
+ if(argc==1){vulkanUvPacking();packedSkinFallback();liveDrawSignatures();reflectedSkinMaterials();}
  // The converter's Present rehearsal (called by the Java tests in place of NativeBridge.rehearse): request file in, reply out.
  if(argc==3&&std::string(argv[1])=="--rehearse"){std::cout<<rehearseJson(text(argv[2]))<<"\n";return 0;}
  if(argc==3&&std::string(argv[1])=="--draws"){std::cout<<drawsJson(text(argv[2]))<<"\n";return 0;}
+ if(argc==4&&std::string(argv[1])=="--live-slots"){
+  auto m=loadModelFile(argv[2],true,true,-1,{},false,true);
+  LogicDriver driver(m->logic,{},LogicDriver::Source::VulkanModel);
+  std::set<std::string> keys;
+  for(const auto& part:m->parts)for(const auto& row:part.runtimeDraws){
+   keys.insert(row.resourceKeys.begin(),row.resourceKeys.end());
+  }
+  assert(m->logic.sampledSlots==1&&m->logic.slotMaterials.size()==2);
+  std::string signature,material;
+  for(const uint32_t texture:{0xabcd1234u,0x12345678u,0xabcd1234u}){
+   bool seen=false;
+   for(const auto& pass:m->logic.passes){
+    migoto::DrawInfo d;d.checks=pass.checks;d.call=pass.call;d.live=true;
+    for(const auto& binding:pass.bindings)d.bindings[binding.first]=migoto::Ref::game(binding.second);
+    if(!m->logic.parts.count(pass.name)){driver.useRelated(pass.name,driver.observe(d));continue;}
+    if(pass.name!=argv[3])continue;
+    d.bindings["ps-t0"]=migoto::Ref::game(texture);
+    const auto draw=driver.drawLive(pass.name,d);
+    assert(draw.packed==1&&keys.count(draw.signature)&&draw.slotMaterials.size()==1);
+    const auto& image=draw.slotMaterials.at(0)[0];
+    if(signature.empty()){signature=draw.signature;material=image;}
+    assert(!image.empty()&&signature==draw.signature&&(material==image)==(texture==0xabcd1234u));
+    seen=true;
+   }
+   assert(seen);
+  }
+  std::cout<<"Live slots: PASS (filter_index switches materials, packed geometry preserved)\n";
+  return 0;
+ }
+ if(argc==3&&(std::string(argv[1])=="--live-paired"||std::string(argv[1])=="--live-tree"||
+              std::string(argv[1])=="--live-pair-uv"||std::string(argv[1])=="--live-pair-fixed")){
+  const bool tree=std::string(argv[1])=="--live-tree";
+  const bool uv=std::string(argv[1])=="--live-pair-uv";
+  const bool fixed=uv||std::string(argv[1])=="--live-pair-fixed";
+  auto m=loadModelFile(argv[2],true,true,-1,{},false,true);
+  LogicDriver driver(m->logic,{},LogicDriver::Source::VulkanModel);
+  assert(m->logic.choices.size()==1&&m->parts.size()==1);
+  std::set<std::string> signatures;
+  for(const auto& row:m->parts.front().runtimeDraws){
+   signatures.insert(row.resourceKeys.begin(),row.resourceKeys.end());
+  }
+  const auto& input=m->logic.passes.front();
+  const bool shared=input.pairedOutput=="vb5";
+  for(int value:{0,1,2,3,4,0}){
+   if(value>2&&!tree)continue;
+   assert(driver.set("$v0",value==1||value==4)&&driver.set("$v18",value==2));
+   if(fixed){assert(driver.set("$v19",value==1));}
+   if(tree){assert(driver.set("$v3",value==3)&&driver.set("$v4",value==4));}
+   unsigned inputs=0,segments=0;
+   for(const auto& pass:m->logic.passes){
+    migoto::DrawInfo d;d.checks=pass.checks;d.call=pass.call;d.live=true;
+    for(const auto& binding:pass.bindings)d.bindings[binding.first]=migoto::Ref::game(binding.second);
+    if(!m->logic.parts.count(pass.name)){
+     const auto outputs=pass.pairedOutput.empty()?2u:1u;
+     assert(pass.bindings.size()==outputs&&pass.checks.size()==outputs);
+     if(outputs==1){assert(pass.pairedOutput==(shared?"vb5":"vb1"));}
+     auto related=driver.observe(d);
+     assert(related.unsupported.empty()&&related.selected.count(shared?"vb3":"vb0")&&related.selected.count(shared?"vb5":"vb1"));
+     driver.useRelated(pass.name,related);++inputs;continue;
+    }
+    const auto draw=driver.drawLive(pass.name,d);
+    assert(draw.packed==1&&signatures.count(draw.signature));
+    const bool alternate=!fixed&&(value==1||value>2);
+    if(fixed){assert((draw.signature.find("texcoord=file:third.buf")!=std::string::npos)==(uv&&value==1));}
+    assert((draw.signature.find("position=file:first.buf")!=std::string::npos)==alternate);
+    assert((draw.signature.find("blend=file:second.buf")!=std::string::npos)==(alternate||(value==2&&(tree||shared))));
+    ++segments;
+   }
+   assert(inputs==1&&segments==2);
+  }
+  std::cout<<"Paired VB: PASS (source checks, correlated outputs, live restore)\n";
+  return 0;
+ }
  // Drive a converted model through the same live passes as the Vulkan path.
- if(argc==5&&std::string(argv[1])=="--live-branches"){
+ if(argc==5&&(std::string(argv[1])=="--live-branches"||std::string(argv[1])=="--live-instances"||
+              std::string(argv[1])=="--live-auto-instances"||std::string(argv[1])=="--live-effects")){
+  const bool instanced=std::string(argv[1])=="--live-instances"||std::string(argv[1])=="--live-auto-instances";
   auto m=loadModelFile(argv[2],true,true,-1,{},false,true);
   const std::string target=argv[3];
   LogicDriver driver(m->logic,{},LogicDriver::Source::VulkanModel);
@@ -64,9 +507,26 @@ int main(int argc,char**argv){
     migoto::DrawInfo d;d.checks=pass.checks;d.call=pass.call;d.live=true;d.shaderRegex=true;
     for(const auto& binding:pass.bindings)d.bindings[binding.first]=migoto::Ref::game(binding.second);
     if(!m->logic.parts.count(pass.name)){driver.useRelated(pass.name,driver.observe(d));continue;}
+    if(instanced){d.call["instance_count"]=4;d.call["first_instance"]=6;}
     const auto draw=driver.drawLive(pass.name,d);
     assert(draw.total==1&&draw.effects.size()==1&&keys.count(draw.signature));
     assert((draw.effects[0].textures[0].kind==migoto::Ref::Mod)==(value&&pass.name==target));
+    if(std::string(argv[1])=="--live-effects"){
+     for(unsigned slot=0;slot<2;slot++){
+      const auto& ref=draw.effects[0].textures[slot];
+      if(!value||pass.name!=target){assert(ref.kind!=migoto::Ref::Mod);continue;}
+      assert(ref.kind==migoto::Ref::Mod&&m->logic.resources.at(ref.resource)=="file:mask.dds");
+      const auto key=std::to_string(69+slot)+":"+ref.resource;
+      assert(m->shaderTextures.count(key)||m->shaderTextures.count(key+":flip"));
+     }
+    }
+    if(instanced){
+     assert(draw.instances.size()==1);
+     const auto& range=draw.instances.front();
+     const bool explicitRange=pass.name==target&&std::string(argv[1])=="--live-instances";
+     assert(range.fromCaller!=explicitRange);
+     if(explicitRange){assert(range.count==4u+value&&range.first==8);}
+    }
     if(pass.name==target){
      seen=true;
      if(original.empty())original=draw.signature;
@@ -368,6 +828,18 @@ int main(int argc,char**argv){
    assert(!back.input(k.keys[0],In::Select,3)&&!back.input(k.keys[1],In::Select,0)&&!back.input(k.keys[0],In::Back)&&!back.input(k.keys[0],In::HoldDown));
    assert(back.set("$armed",0));assert(back.press(k.keys[0]));back.tick(3,3/60.0);assert(back.frame()==0);
    assert(back.set("$armed",1));assert(back.press(k.keys[0]));assert(back.press(k.keys[0]));back.tick(4,4/60.0);assert(back.frame()==2&&back.keyStates()[0].current==2&&!back.keyStates()[1].active);}
+  {LogicSpec k;k.mainNs="Mods\\Controls\\main.ini";
+   k.files={{k.mainNs,"logic/0.ini","[Constants]\nglobal $ready = 1\nglobal $switch = 0\nglobal $hint = 0\n"
+     "[KeyGate]\nkey = F6\ntype = cycle\ncondition = $ready\n$switch = 0,1\n$hint = 0\n"
+     "[KeyNotify]\nkey = G\ncondition = $ready && $switch == 1\n$hint = 1\n"}};
+   k.keys={{0,"KeyGate","cycle"},{0,"KeyNotify","activate"}};
+   LogicDriver d(k);d.tick(0,0);using In=LogicDriver::KeyInput;
+   assert(d.input(k.keys[0],In::Select,1));d.tick(1,0.01);
+   assert(d.press(k.keys[1]));d.tick(2,0.02);
+   assert(d.keyStates()[1].matches&&d.keyStates()[0].current==1);
+   assert(d.input(k.keys[0],In::Select,0));d.tick(3,0.03);
+   assert(!d.keyStates()[1].matches&&d.keyStates()[0].current==0);
+  }
   {LogicSpec k;k.mainNs="Mods\\Guard\\main.ini";
    k.files={{k.mainNs,"logic/0.ini","[Constants]\nglobal $enabled = 0\nglobal $a = 0\nglobal $b = 3\n"
      "[KeyColors]\nkey = J\ntype = cycle\ncondition = $enabled == 1\n$a = 0,1,2\n$b = 3,4,5\n"}};
@@ -489,6 +961,11 @@ int main(int argc,char**argv){
    assert(abi::at(abi::tick)==(global?0x939cc10:0x8c6bb04));
    assert(abi::at(abi::manager)==(global?0x15d04f28:0x15cce5e8));
    assert(abi::managerSlot==(global?0x93e0:0x9200)&&abi::entityVisual==(global?0x30:0x2f0));
+   assert(abi::streamingProfileSlot==(global?0xaae0:0xa9d0));
+   assert(abi::at(abi::sectorUpdate)==(global?0xb2bc944:0xadf2620));
+   assert(abi::at(abi::sectorDecision)==(global?0xb2bc12c:0xadf49d0));
+   assert(abi::sector.limit==(global?0x158:0x140)&&abi::sector.state==(global?0x164:0x174));
+   assert(abi::sector.distance==(global?0x180:0x178));
    assert(abi::meshData==0x70&&abi::visualRenderers==0x68);
    assert(abi::managerLists.size()==12&&abi::managerIds.size()==5&&abi::entityIds.size()==12);
    assert(abi::at(abi::lodShiftGroup)==(global?0x10f87eec:0x10f325b0));
@@ -509,6 +986,7 @@ int main(int argc,char**argv){
    rejects([]{Engine(0).call<void>(abi::loadingStart);});
   }
   assert(abi::select("6d85e3141bcd6b508f3e853bab508cc407278eac"));
+  assert(!abi::streamingProfileSlot&&!abi::sector.limit&&!abi::found(abi::at(abi::sectorUpdate))&&!abi::found(abi::at(abi::sectorDecision)));
   assert(abi::meshData==0x48&&std::string(abi::synthesisChecks[2].hex)=="ff4305d1fd7b0fa9fc6f10a9fa6711a9");
   assert(!abi::found(abi::at(abi::avatarLodShift))&&!abi::found(abi::at(abi::lodSet)));
   assert(abi::table().empty()&&abi::synthesisHud==0x4f0&&abi::entityVisual==0x320&&abi::managerSlot==0x9070);

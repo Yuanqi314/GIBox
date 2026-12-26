@@ -108,6 +108,35 @@ public final class Control {
     public static synchronized void setCameraFade(String pkg,String value)throws Exception{if(!"original".equals(value)&&!"disabled".equals(value))throw new IllegalArgumentException("角色渐隐模式无效");JSONObject j=load(pkg);j.put("cameraFade",value);save(pkg,j);}
     public static boolean hideUid(String pkg) { return load(pkg).optBoolean("hideUid", false); }
     public static synchronized void setHideUid(String pkg, boolean on) throws Exception { JSONObject j = load(pkg); j.put("hideUid", on); save(pkg, j); }
+    static final int DISTANCE_DEFAULT = 100, DISTANCE_MAX = 2000;
+    private static boolean validDistance(int percent) {
+        return percent >= DISTANCE_DEFAULT && percent <= DISTANCE_MAX;
+    }
+    // Use integer hundredths in control.json, including manually typed values.
+    static int parseSceneDistance(String input) {
+        String value = input.trim().replace(',', '.');
+        if (!value.matches("[0-9]{1,2}([.][0-9]{1,2})?")) return 0;
+        int percent = new java.math.BigDecimal(value).movePointRight(2).intValueExact();
+        return validDistance(percent) ? percent : 0;
+    }
+    // A logarithmic slider gives 1x to 2x as much travel as 10x to 20x.
+    private static final double DISTANCE_LOG_RANGE = Math.log((double) DISTANCE_MAX / DISTANCE_DEFAULT);
+    static float distancePosition(int percent) {
+        return (float) (Math.log((double) percent / DISTANCE_DEFAULT) / DISTANCE_LOG_RANGE);
+    }
+    static int distanceAt(float position) {
+        return (int) Math.round(DISTANCE_DEFAULT * Math.exp(DISTANCE_LOG_RANGE * Math.max(0f, Math.min(position, 1f))));
+    }
+    static int sceneDistance(JSONObject control) {
+        int value = control.optInt("sceneDistancePercent", DISTANCE_DEFAULT);
+        return validDistance(value) ? value : DISTANCE_DEFAULT;
+    }
+    static synchronized void setSceneDistance(String pkg, int percent) throws Exception {
+        if (!validDistance(percent)) throw new IllegalArgumentException("场景渲染距离无效");
+        JSONObject control = load(pkg);
+        control.put("sceneDistancePercent", percent);
+        save(pkg, control);
+    }
     public static final String[] LOADING_FITS={"original","cover","stretch"};
     public static final String[] LOADING_FIT_LABELS={"保持原图","铺满全屏","强制拉伸"};
     public static String loadingFit(String pkg){return loadingFit(load(pkg));}
