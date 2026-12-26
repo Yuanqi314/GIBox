@@ -4792,10 +4792,30 @@ endif
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
  assert((call==std::vector<uintptr_t>{204,204,2000,14,101,200,201,26226,204,204,2000,23,101,200,201}));
  assert(session.driver.value("$inputs")==1);
+ // Identical sibling draws share the committed input, but a provisional
+ // selection must invalidate it even when the provisional draw rolls back.
+ const auto inputKey=session.skinPasses.begin()->first;
+ assert(session.appliedInput==inputKey);
+ const auto expectedCalls=call;
+ T().perf.enabled=true;
+ const auto reused=T().perf.counts[RenderPerf::SkinInputReuse].load();
+ const auto waiting=T().perf.counts[RenderPerf::MissingUpload].load();
+ dev.upload.queued=false;
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert(call==std::vector<uintptr_t>{26226}&&T().perf.counts[RenderPerf::MissingUpload]==waiting+1);
+ dev.upload.queued=true;
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert(call==expectedCalls&&session.driver.value("$inputs")==1);
+ assert(T().perf.counts[RenderPerf::SkinInputReuse]==reused+1);
+ T().perf.enabled=false;
+ session.useInput(*std::get<2>(inputKey),{});
+ assert(!session.appliedInput);
+ call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);
+ assert(session.appliedInput==inputKey&&call==expectedCalls&&session.driver.value("$inputs")==1);
  // The key's next result was never converted. Retain the complete original draw.
  T().queueSkinKeys({{"Beta","KeyMode",0}});
  logicOnQueuePresent(queue,nullptr);
- assert(session.driver.value("$inputs")==0&&session.skinPasses.empty());
+ assert(!session.appliedInput&&session.driver.value("$inputs")==0&&session.skinPasses.empty());
  call.clear();onCmdDrawIndexed(c,26226,1,0,0,0);assert((call==std::vector<uintptr_t>{26226}));
  auto saves=T().logicSaves("fixture/logic-persist/");
  assert(saves.size()==1&&saves.at(profile.persistFile)->values.at("$mode")==1&&saves.at(profile.persistFile)->appEdits.at("$mode")==1);

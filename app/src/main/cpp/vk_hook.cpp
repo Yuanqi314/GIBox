@@ -2270,8 +2270,31 @@ struct SkinLogic {
  bool editsChanged=false;
  using InputKey=std::tuple<uint64_t,size_t,const ms::LogicSpec::Pass*>;
  std::map<InputKey,ms::LogicDriver::RelatedDraw> skinPasses;
+ // Sibling draws often use the same recorded input. The driver owns copies
+ // of both binding tables, so only reapply them when the selection changes.
+ // Only committed inputs are eligible, never a speculative or missing pose.
+ std::optional<InputKey> appliedInput;
+ void useInput(const ms::LogicSpec::Pass& pass,const ms::LogicDriver::RelatedDraw& input){
+  appliedInput.reset();
+  driver.useRelated(pass.name,input);
+ }
+ bool useCachedInput(const InputKey& key){
+  if(appliedInput==key){T().perf.count(RenderPerf::SkinInputReuse);return true;}
+  const auto cached=skinPasses.find(key);
+  if(cached==skinPasses.end())return false;
+  useInput(*std::get<2>(key),cached->second);
+  appliedInput=key;
+  return true;
+ }
+ void clearInputs(){
+  appliedInput.reset();
+  skinPasses.clear();
+ }
  void rememberInput(InputKey key,ms::LogicDriver::RelatedDraw input){
-  if(skinPasses.size()>=64)skinPasses.erase(skinPasses.begin());
+  if(skinPasses.size()>=64){
+   if(appliedInput==skinPasses.begin()->first)appliedInput.reset();
+   skinPasses.erase(skinPasses.begin());
+  }
   skinPasses.emplace(key,std::move(input));
  }
  unsigned reportedFallbacks=0;
@@ -9314,7 +9337,7 @@ void auditPublicFrame(TintDevice& dev,migoto::Engine* shared){
    }
    if(skin.animated&&!skin.frameState){logic.driver.reselect(false);}
    logic.save();
-   logic.skinPasses.clear();
+   logic.clearInputs();
    if(report){
     auto& model=status[name];
     if(advance)reportAppKey(logic.driver.core(),model);
@@ -16075,20 +16098,19 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
  const auto in=gpuHandle(command);
  using ms::vkcap::ResourceKind;
  if(const auto& selector=profile.logic->geometrySelector;selector&&driver.value(selector->variable)!=float(selector->value))return {};
- if(match.inputPass&&!source)driver.useRelated(match.inputPass->name,{});
+ if(match.inputPass&&!source)logic.useInput(*match.inputPass,{});
  if(match.inputPass&&source){
   const auto& pass=*match.inputPass;
   const auto key=std::make_tuple(source->revision,profile.animationFrame,match.inputPass);
-  auto cached=logic.skinPasses.find(key);
-  if(cached==logic.skinPasses.end()){
+  if(!logic.useCachedInput(key)){
    auto d=skinInputDraw(profile,match,*source,driver.core());
    pendingRelated.emplace(key,driver.observe(std::move(d),&undo));
    if(!pendingRelated->second.unsupported.empty()){
     report(pendingRelated->second.unsupported);
     return {};
    }
-   driver.useRelated(pass.name,pendingRelated->second);
-  }else{driver.useRelated(pass.name,cached->second);}
+   logic.useInput(pass,pendingRelated->second);
+  }
  }
  migoto::DrawInfo draw;draw.live=true;draw.shaderRegex=bool(profile.effectLibraries);draw.offsetRegex=profile.offsetRegex;draw.packedMaterials=true;
  draw.checks=match.pass->checks;draw.vulkanMatch=match.gpu;
@@ -16296,8 +16318,11 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
  TintDraw result;tintObserve([&](auto& s){auto i=s.commands.find(c);if(i==s.commands.end())return;auto& state=i->second.second;
   auto j=s.devices.find(i->second.first);if(j==s.devices.end())return;auto& d=j->second;
   if(T().hotReload&&d.upload.queued){synchronizeCatalog(d);}
-  auto miss=[&](SkinMiss why){
-   if(shared&&T().skinActive(shared.profile)){T().noteSkinMiss(why);T().notePartMiss(shared.profile,why);}
+  auto miss=[&](SkinMiss why,RenderPerf::Count detail=RenderPerf::CountCount){
+   if(shared&&T().skinActive(shared.profile)){
+    T().noteSkinMiss(why);T().notePartMiss(shared.profile,why);
+    if(detail!=RenderPerf::CountCount)T().perf.count(detail);
+   }
   };
   auto* materials=boundTintSet(d,state);
   if(!shared&&!materials)return;
@@ -16421,7 +16446,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    if(shared.emptySegmentOnly&&(!live||!T().skinActive(shared.profile)||overlay||!allowDeferred))return;
    if(profile.logic&&profile.logic->driven&&!live)return;
    if(!T().skinActive(shared.profile)&&profile.rigid)return;
-   if(shared.slot>=profile.mesh->slots.size()||!state.index||(!state.vertex[0]&&!(live&&profile.rigid))){miss(SkinMiss::Resources);return;}
+   if(shared.slot>=profile.mesh->slots.size()||!state.index||(!state.vertex[0]&&!(live&&profile.rigid))){miss(SkinMiss::Resources,RenderPerf::MissingBinding);return;}
    auto layout=s.drawLayouts.find(state.pipeline);
    if(layout==s.drawLayouts.end()){
     miss(SkinMiss::Graphics);
@@ -16435,7 +16460,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     }
     return;
    }
-   auto& u=d.upload;auto family=d.families.find(state.pool);if(!u.queued||family==d.families.end()||family->second!=u.usedFamily){miss(SkinMiss::Resources);return;}
+   auto& u=d.upload;auto family=d.families.find(state.pool);if(!u.queued||family==d.families.end()||family->second!=u.usedFamily){miss(SkinMiss::Resources,RenderPerf::MissingUpload);return;}
    plan.bindings=layout->second.bindings;
    const auto packedBindingsAvailable=[&]{
     if(state.vertexOffset[0])return false;
@@ -16707,7 +16732,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
    }
    const bool needsPacked=!live||selection.packed||packedLayers;
    if(needsPacked&&!packedBindingsAvailable()){miss(SkinMiss::VertexBindings);return;}
-   if(needsPacked&&!ensureSkinInputs(i->second.first,d,shared.profile)){miss(SkinMiss::Resources);return;}
+   if(needsPacked&&!ensureSkinInputs(i->second.first,d,shared.profile)){miss(SkinMiss::Resources,RenderPerf::MissingGeometry);return;}
    const auto at=d.textureSlots.find(state.pipeline);
    SkinTextureSlots bindings{~0u,~0u,~0u};
    if(at!=d.textureSlots.end())for(size_t role=0;role<bindings.size();role++){
@@ -16754,10 +16779,10 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
       }
       miss(SkinMiss::Graphics);return;
      }
-     if(!geometryRoom(d,uint64_t(profile.mesh->vertices)*attributes.stride+65536)){miss(SkinMiss::Resources);return;}
+     if(!geometryRoom(d,uint64_t(profile.mesh->vertices)*attributes.stride+65536)){miss(SkinMiss::Resources,RenderPerf::MissingGeometry);return;}
     }
     plan.newVertex[1]=skinAttributes(i->second.first,u,buffers,*profile.mesh,attributes);
-    if(!plan.newVertex[1]){miss(SkinMiss::Resources);return;}
+    if(!plan.newVertex[1]){miss(SkinMiss::Resources,RenderPerf::MissingAttributes);return;}
    }
    if(needsPacked){
     if(profile.rigid){plan.newVertex[0]=plan.newVertex[2]=buffers.input[Rest].buffer;}
@@ -16982,7 +17007,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      plan.draws.back().vertices=std::move(autoBindings);
      plan.draws.back().writesStorage=resources.writesStorage;
     }
-    if(waitingImages){miss(SkinMiss::Resources);return;}
+    if(waitingImages){miss(SkinMiss::Resources,RenderPerf::MissingImage);return;}
     if(usesTextures){T().noteSkinTime(shared.profile,SkinPhase::Textures);}
     layers.erase(std::remove_if(layers.begin(),layers.end(),[&](const auto& layer){
      const auto& candidate=texFxPlans[layer.request];return candidate.expected!=candidate.recorded;
@@ -17017,7 +17042,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     if(!materials||binding>=tintBindings||!(imageMask(*materials)&(1u<<binding)))miss(SkinMiss::Material);
     else{
      const auto replacement=skinImage(u,tex);
-     if(!replacement){miss(SkinMiss::Resources);return;}
+     if(!replacement){miss(SkinMiss::Resources,RenderPerf::MissingImage);return;}
      TintViews views{};views[binding]=replacement;
      T().noteSkinTime(shared.profile,SkinPhase::Textures);plan.replacement=material(views);
      if(!plan.replacement)miss(SkinMiss::Material);

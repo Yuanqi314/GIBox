@@ -675,7 +675,8 @@ struct RenderPerf {
  using Clock=std::chrono::steady_clock;
  enum Time { Resources,Ini,Plan,LockWait,LockHeld,Unity,Submit,MappedCompare,DrawMatch,BufferTrack,SkinDispatch,SkinInput,Descriptor,Upload,GpuSkin,GpuDraw,TimeCount };
  enum Count { CrcCalls,CrcBytes,CrcNs,MappedEqual,MappedResourceEqual,MappedCompareBytes,SkinHit,SkinMiss,SkinUnmatched,
-              DrawHit,DrawMiss,DrawBinding,DrawContent,DrawOverflow,Uploads,UploadBytes,SkinJobs,SkinVertices,DrawCalls,DrawIndices,PositionSkipped,CountCount };
+              DrawHit,DrawMiss,DrawBinding,DrawContent,DrawOverflow,Uploads,UploadBytes,SkinJobs,SkinVertices,DrawCalls,DrawIndices,PositionSkipped,
+              VertexRangeReuse,SkinInputReuse,MissingBinding,MissingUpload,MissingGeometry,MissingAttributes,MissingImage,CountCount };
  std::atomic<bool> enabled{false};
  std::array<std::atomic<uint64_t>,CountCount> counts{};
  std::array<std::atomic<uint64_t>,TimeCount> samples{},times{};
@@ -723,7 +724,8 @@ struct RenderPerf {
  }
  std::string report(){
   constexpr const char* names[]={"mapped_crc_calls","mapped_crc_bytes","mapped_crc_ns","mapped_unchanged","mapped_resource_unchanged","mapped_compare_range_bytes",
-   "skin_cache_hit","skin_cache_miss","skin_unmatched","draw_cache_hit","draw_cache_miss","draw_binding_changed","draw_resource_changed","draw_overflow","upload_images","upload_bytes","skin_jobs","skin_vertices","packed_draws","packed_indices","skin_position_skipped"};
+   "skin_cache_hit","skin_cache_miss","skin_unmatched","draw_cache_hit","draw_cache_miss","draw_binding_changed","draw_resource_changed","draw_overflow","upload_images","upload_bytes","skin_jobs","skin_vertices","packed_draws","packed_indices","skin_position_skipped",
+   "vertex_range_reuse","skin_input_reuse","skin_missing_binding","skin_missing_upload","skin_missing_geometry","skin_missing_attributes","skin_missing_image"};
   static_assert(std::size(names)==CountCount);
   constexpr const char* timing[]={"collect","ini","plan","lock_wait","lock_held","unity_scan","submit","mapped_compare",
                                   "draw_match","buffer_track","skin_dispatch","skin_input","descriptor_clone","upload","gpu_skin","gpu_draw"};
@@ -1525,10 +1527,25 @@ public:
   const auto cmd=commands.find(command);
   if(cmd==commands.end()||pendingOverflow.count(command))return result;
   const auto& vertices=cmd->second.vertices;
-  for(size_t i=0;i<N&&i<vertices.size();++i){
+  const auto limit=std::min<size_t>(N,cmd->second.vertexLimit);
+  uint64_t firstBytes=0;
+  for(size_t i=0;i<limit;++i){
    // Skinning overwrites VB0 and VB2, invalidating their upload hashes.
-   if(!vertices[i].generation||(skinned&&(i==0||i==2)))continue;
-   result[i]=bufferResource(command,vertices[i],false,true,i==1?&attributeBytes:nullptr);
+   const auto& v=vertices[i];
+   if(!v.generation||(skinned&&(i==0||i==2)))continue;
+   // Only share a read within this draw. Even an unchanged binding can
+   // contain new host writes by the next draw, without a Vulkan call.
+   size_t j=0;
+   for(;j<i;++j){
+    const auto& prior=vertices[j];
+    if(result[j]&&prior.handle==v.handle&&prior.generation==v.generation&&
+       prior.offset==v.offset&&prior.size==v.size)break;
+   }
+   if(j<i){
+    perf.count(RenderPerf::VertexRangeReuse);
+    result[i]=result[j];
+    if(i==1)attributeBytes=firstBytes;
+   }else result[i]=bufferResource(command,v,false,true,i==1?&attributeBytes:i==0?&firstBytes:nullptr);
   }
   return result;
  }

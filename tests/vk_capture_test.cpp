@@ -1011,11 +1011,25 @@ int main(){
   assert(tracker.perf.counts[RenderPerf::CrcCalls].load()==4);
   tracker.bindVertex(12,2,100,0,bytes);
   uint64_t span=0;
+  const auto compared=tracker.perf.counts[RenderPerf::MappedCompareBytes].load();
   const auto rigid=tracker.skinVertexHashes<8>(12,false,span);
+  // VB0 and VB2 share a range. VB1 has the same handle but a different offset.
+  assert(tracker.perf.counts[RenderPerf::MappedCompareBytes].load()==compared+bytes);
   assert(rigid[0]==expected&&rigid[1]==changed&&rigid[2]==expected&&!rigid[3]);
   input[bytes+123]^=1;
   const auto skinned=tracker.skinVertexHashes<8>(12,true,span);
   assert(!skinned[0]&&skinned[1]==crc32c(0,input.data()+bytes,bytes)&&!skinned[2]);
+  tracker.bindVertex(12,1,100,0,bytes);
+  tracker.bindVertex(12,3,100,0,bytes-1);
+  const auto before=tracker.perf.counts[RenderPerf::MappedCompareBytes].load();
+  const auto aliases=tracker.skinVertexHashes<8>(12,false,span);
+  assert(aliases[0]==expected&&aliases[1]==expected&&aliases[2]==expected);
+  assert(tracker.perf.counts[RenderPerf::VertexRangeReuse].load()==3);
+  assert(aliases[3]==crc32c(0,input.data(),bytes-1));
+  assert(tracker.perf.counts[RenderPerf::MappedCompareBytes].load()==before+bytes);
+  input[0]^=1;
+  const auto rewritten=tracker.skinVertexHashes<8>(12,true,span);
+  assert(!rewritten[0]&&!rewritten[2]&&rewritten[1]==crc32c(0,input.data(),bytes)&&rewritten[1]!=expected);
   tracker.destroyed(100);tracker.freedMemory(101);
   std::cout<<"Vulkan mapped resource CRC: PASS (6480 identical reads, two CRCs, byte change and remap revalidated)\n";
  }
