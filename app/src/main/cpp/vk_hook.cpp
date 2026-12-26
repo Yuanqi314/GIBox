@@ -1271,32 +1271,59 @@ struct MaterialNormalInput final:migoto::Command {
   (at!=state.bindings->end()&&at->second.kind==migoto::Ref::Mod?read:clear)->run(state);
  }
 };
-// Reference already took its snapshots.
-struct RestoreMaterialSlots final:migoto::Command {
- bool normal;
- std::vector<std::string> restore{"ps-t0","ps-t1","ps-t2"};
- RestoreMaterialSlots(bool withNormal,uint32_t order):normal(withNormal){
-  for(unsigned i=3;i<16;++i)if(order&(3u<<(2*i)))restore.push_back("ps-t"+std::to_string(i));
- }
+// Use the stock VB filter and branch assignments, without manufacturing a
+// D3D shader ID from a reflected Android material layout.
+struct MaterialReference final:migoto::Command {
+ using Commands=std::vector<migoto::CommandPtr>;
+ Commands probe,standard,traveler,gaming;
+ migoto::Var *travelerFlag=nullptr,*gamingFlag=nullptr;
+ bool normal=false;
  void run(migoto::RunState& state)override{
   if(!state.bindings||!state.draw)return;
   const auto mod=[&](const char* slot){
    const auto at=state.bindings->find(slot);
    return at!=state.bindings->end()&&at->second.kind==migoto::Ref::Mod;
   };
-  if(!mod("ps-t1")||(normal?(!mod("ps-t2")||mod("ps-t3")):!mod("ps-t0"))){
-   migoto::resourceUnsupported(state,normal?"ORFix":"NNFix","无法确认标准材质输入，保留原版绘制");
+  const auto vb=state.bindings->find("vb0");
+  if(vb!=state.bindings->end()&&vb->second.kind==migoto::Ref::Game&&vb->second.hashKnown){
+   for(const auto& op:probe)op->run(state);
+  }
+  const bool travel=normal&&travelerFlag&&travelerFlag->value==1;
+  const bool game=normal&&!travel&&gamingFlag&&gamingFlag->value==1;
+  // The traveler exception depends on the PC VS. A full normal-map
+  // triple is ambiguous without that ID, so never shift it by guessing.
+  const auto& selected=travel?traveler:game?gaming:standard;
+  bool ready;
+  if(game)ready=mod("ps-t2")&&mod("ps-t3");
+  else if(travel)ready=mod("ps-t0")&&mod("ps-t1")&&!mod("ps-t2")&&!mod("ps-t3");
+  else if(normal)ready=mod("ps-t1")&&mod("ps-t2")&&!mod("ps-t3");
+  else ready=mod("ps-t0")&&mod("ps-t1");
+  if(!ready||selected.empty()){
+   migoto::resourceUnsupported(state,normal?"ORFix":"NNFix","无法确认材质输入，保留原版绘制");
    return;
   }
-  // Spare destinations, e.g. a shadow ramp in the third slot, keep the
-  // caller's descriptor. Never reuse the previous draw's normal on NNFix.
-  for(const auto& slot:restore){
-   auto at=state.bindings->find(slot);
-   if(at==state.bindings->end()||at->second.kind!=migoto::Ref::Mod)continue;
-   const auto original=state.draw->bindings.find(slot);
-   if(original==state.draw->bindings.end())state.bindings->erase(at);
-   else at->second=original->second;
-  }
+  for(const auto& op:selected)op->run(state);
+  if(game)restore(state,"ps-t3");
+ }
+ static void restore(migoto::RunState& state,const std::string& slot){
+  const auto at=state.bindings->find(slot);
+  if(at==state.bindings->end()||at->second.kind!=migoto::Ref::Mod)return;
+  const auto original=state.draw->bindings.find(slot);
+  auto& bindings=state.writableBindings();
+  if(original==state.draw->bindings.end())bindings.erase(slot);
+  else bindings.insert_or_assign(slot,original->second);
+ }
+};
+// Reference already took its snapshots. Keep the caller's descriptors in
+// spare destinations, including an omitted normal after an earlier draw.
+struct RestoreMaterialSlots final:migoto::Command {
+ std::vector<std::string> restore{"ps-t0","ps-t1","ps-t2"};
+ explicit RestoreMaterialSlots(uint32_t order){
+  for(unsigned i=3;i<16;++i)if(order&(3u<<(2*i)))restore.push_back("ps-t"+std::to_string(i));
+ }
+ void run(migoto::RunState& state)override{
+  if(!state.bindings||!state.draw)return;
+  for(const auto& slot:restore)MaterialReference::restore(state,slot);
  }
 };
 struct BoundMaterialReorders {
@@ -1310,12 +1337,13 @@ struct BoundMaterialReorders {
  }
  std::deque<migoto::ListSection> views;
  // Reuse the actual compiled reference, permutation and cleanup commands.
- // Do not run PC-only VS/VB probes or expose the PS scratch register x70.
+ // Do not run PC-only VS probes or expose the PS scratch register x70.
  static void collect(const migoto::CommandList& list,std::map<std::string,migoto::CommandPtr>& writes){
   for(const auto& op:list.commands){
    if(op->kind()==migoto::Kind::If){
     const auto& branch=static_cast<const migoto::If&>(*op);
     collect(branch.falsePre,writes);
+    collect(branch.truePre,writes);
    }else if(op->kind()==migoto::Kind::Bind){writes.emplace(migoto::lower(op->line),op);}
   }
  }
@@ -1361,6 +1389,26 @@ struct BoundMaterialReorders {
     if(clearNormal==fallback.end())continue;
     input=std::make_shared<MaterialNormalInput>(input,clearNormal->second);
    }
+   auto read=std::make_shared<MaterialReference>();
+   read->normal=normal;
+   read->standard={input,diffuse->second,light->second};
+   if(normal){
+    read->travelerFlag=engine.global("$\\global\\orfix\\traveleractive","");
+    read->gamingFlag=engine.global("$\\global\\orfix\\gamingactive","");
+    const auto& ops=reference->pre.commands;
+    for(size_t i=1;i<ops.size();++i){
+     if(migoto::lower(ops[i-1]->line)=="local $buffer = vb0"&&ops[i]->kind()==migoto::Kind::If){
+      read->probe={ops[i-1],ops[i]};
+      break;
+     }
+    }
+    const auto alt=[&](auto& out,const char* color,const char* mask,const migoto::CommandPtr& bumpInput){
+     const auto d=writes.find(color),l=writes.find(mask);
+     if(d!=writes.end()&&l!=writes.end()&&bumpInput)out={bumpInput,d->second,l->second};
+    };
+    alt(read->traveler,"resourcediffuse = ref ps-t0 unless_null","resourcelightmap = ref ps-t1 unless_null",writes["resourcenormalmap = null"]);
+    alt(read->gaming,"resourcediffuse = ref ps-t2 unless_null","resourcelightmap = ref ps-t3 unless_null",input);
+   }
    for(const auto& [key,name]:routes){
     const auto* list=engine.listSection(name,"");
     if(!list)continue;
@@ -1386,7 +1434,7 @@ struct BoundMaterialReorders {
     auto& view=views.emplace_back();
     view.name=entry->name;view.pre.section=entry->pre.section;view.post.post=true;
     auto& pre=view.pre.commands;
-    pre={input,diffuse->second,light->second,std::make_shared<RestoreMaterialSlots>(normal,key)};
+    pre={read,std::make_shared<RestoreMaterialSlots>(key)};
     pre.insert(pre.end(),refs.begin(),refs.end());
     pre.insert(pre.end(),cleanup.begin(),cleanup.end());
     targets[key].emplace(entry,&view);
@@ -2594,7 +2642,7 @@ struct TintDevice {
  int warmedFit=-1;
  bool warmDirty=true;
  struct TextureLogic {
-  std::shared_ptr<const BoundMaterialReorders> reorders;
+  std::shared_ptr<BoundMaterialReorders> reorders;
   std::map<const migoto::ListSection*,migoto::ListSection*> nativeLists;
   std::shared_ptr<migoto::Engine> instance;
   migoto::Engine& engine(){return *instance;}
@@ -10310,7 +10358,18 @@ void syncTextureLogic(TintDevice& device,TintDevice::TextureLogic& logic,const T
    if(program.original->nativeApi)for(const auto* name:{"SetTexture","SetTextures"}){
     auto* source=logic.engine().listSection(std::string("commandlist\\gimi\\")+migoto::lower(name),"");
     auto* target=logic.engine().listSection(std::string("commandlist\\gimi\\giboxnative")+migoto::lower(name),"");
-    if(source&&target)logic.nativeLists.emplace(source,target);
+    if(source&&target){
+     // A bundle may share the same compiled engine across clients. Append
+     // cleanup to a private view, never to the shared command list itself.
+     const auto& resets=logic.engine().materialResets;
+     if(logic.reorders&&!resets.empty()){
+      auto& view=logic.reorders->views.emplace_back();
+      view.name=target->name;view.pre=target->pre;view.post=target->post;
+      view.pre.commands.insert(view.pre.commands.end(),resets.begin(),resets.end());
+      target=&view;
+     }
+     logic.nativeLists.emplace(source,target);
+    }
    }
    logic.engine().publicOverrides.insert(program.original->publicOverrides.begin(),program.original->publicOverrides.end());
    logic.engine().preparedCopies.insert(program.original->copies.begin(),program.original->copies.end());

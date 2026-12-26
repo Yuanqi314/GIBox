@@ -3092,6 +3092,87 @@ drawindexed = 6,3,0
  assert(!active.lookup(6u|(3u<<20)));
  assert(routes.at(6u|(3u<<14))=="commandlist\\global\\orfix\\fixheightmap7");
  for(const auto& route:routes)test(route.first);
+ // Use the installed VB filter values through the linked public scope.
+ // No fabricated PC shader filter or extra material guess is needed.
+ auto shared=std::make_shared<migoto::Engine>();
+ shared->load({{"","[Constants]\nglobal $costume_mods = 1\n"},files[1],files[2]},true);
+ shared->start();
+ auto* traveler=shared->global("$traveleractive","global\\orfix");
+ auto* gaming=shared->global("$gamingactive","global\\orfix");
+ auto* legacy=shared->global("$active","global\\orfix");
+ assert(traveler&&gaming&&legacy&&shared->materialResets.size()==2);
+ legacy->value=1;
+ {
+  migoto::Engine client;client.linkPublic(shared);
+  client.load({{"",R"ini(
+[Constants]
+global $hits = 0
+global $active = 5
+[TextureOverrideCheck]
+hash = 1234abcd
+if $\global\orfix\active
+ run = CommandList\global\ORFix\Check
+endif
+[TextureOverrideEffect]
+hash = 1234bcde
+$hits = $hits + 1
+)ini"}},true);
+  client.start();
+  auto* costume=shared->global("$costume_mods","");
+  auto* hits=client.global("$hits","");
+  migoto::DrawInfo draw;draw.live=true;draw.checks={"ib"};
+  draw.bindings["ib"]=migoto::Ref::game(0x1234abcd);
+  for(unsigned i=3;i<=11;i++)draw.bindings["ps-t"+std::to_string(i)]=migoto::Ref::game(0x1234bcde);
+  assert(costume&&hits&&!client.draw(draw).unsupported&&hits->value==7);
+  costume->value=0;
+  assert(!client.draw(draw).unsupported&&hits->value==7);
+  costume->value=1;legacy->value=0;
+  assert(!client.draw(draw).unsupported&&hits->value==7&&client.global("$active","")->value==5);
+  legacy->value=1;
+ }
+ for(bool extended:{false,true}){
+  std::string body="[ResourceN]\n[ResourceD]\n[ResourceL]\n[TextureOverrideBody]\nhash = 1234abcd\n";
+  body+=extended?"ps-t0 = ResourceN\nps-t2 = ResourceD\nps-t3 = ResourceL\n":"ps-t0 = ResourceD\nps-t1 = ResourceL\n";
+  body+="run = CommandList\\global\\ORFix\\ORFix\ndrawindexed = 3,0,0\n";
+  migoto::Engine client;client.linkPublic(shared);client.load({{"",body}},true);client.start();
+  for(const auto& [hash,items]:shared->overrides)for(const auto& rule:items)client.publicOverrides.insert(rule.name);
+  BoundMaterialReorders views(client,routes);
+  migoto::DrawInfo draw;draw.live=true;draw.materialLists=views.lookup(extended?57:9);
+  draw.hasModAsset=[](const auto&){return true;};
+  draw.checks={"ib"};draw.bindings["ib"]=migoto::Ref::game(0x1234abcd);
+  draw.bindings["ps-t3"]=migoto::Ref::game(303);
+  draw.bindings["vb0"]=migoto::Ref::game(extended?0x8b5fc47d:0xe9786a5f);
+  const auto result=client.draw(draw);
+  for(const auto& why:result.unsupportedCommands)std::cerr<<why<<std::endl;
+  assert(!result.unsupported&&result.draws.size()==1);
+  const auto& refs=result.draws.front().bindings;
+  auto owned=[&](const char* name){
+   auto ref=migoto::Ref::mod(name);ref.owner=client.resourceOwner;return ref;
+  };
+  assert(refs.at("ps-t0")==owned("resourced")&&refs.at("ps-t1")==owned("resourcel"));
+  assert(refs.at("ps-t3")==migoto::Ref::game(303));
+  if(extended)assert(refs.at("ps-t2")==owned("resourcen"));
+  assert(!gaming->value&&!traveler->value&&legacy->value==1);
+  draw.bindings.erase("vb0");
+  assert(client.draw(draw).unsupported);
+  (extended?gaming:traveler)->value=1;
+  assert(!client.draw(draw).unsupported&&!gaming->value&&!traveler->value);
+ }
+ for(const auto* entry:{"global\\orfix\\orfix","global\\orfix\\nnfix","gimi\\settexture","gimi\\settextures"}){
+  const auto name=std::string("commandlist\\")+entry;
+  migoto::Engine client;client.linkPublic(shared);
+  client.materialCalls[name]={{"mat-test","ps-t0"}};
+  client.load({{"","[TextureOverridePacked]\nhash=1234abcd\nrun = "+name+"\n"}},true);client.start();
+  migoto::DrawInfo draw;draw.live=draw.packedMaterials=true;draw.checks={"ib"};
+  draw.bindings["ib"]=migoto::Ref::game(0x1234abcd);
+  gaming->value=traveler->value=1;
+  {
+   migoto::DrawUndo rollback;
+   assert(!client.draw(draw,&rollback).unsupported&&!gaming->value&&!traveler->value);
+  }
+  assert(gaming->value&&traveler->value);
+  assert(!client.draw(draw).unsupported&&!gaming->value&&!traveler->value&&legacy->value==1);
+ }
  // An omitted optional normal must preserve the destination, not copy the game's ps-t0 into it.
  {
   auto optional=files;
@@ -3183,6 +3264,7 @@ hash = 1234abcd
 Resource\GIMI\Diffuse = ref ResourceD
 Resource\GIMI\NatlanGlow = ref ResourceN
 Resource\GIMI\NatlanTattoo = ref ResourceD2
+$\global\orfix\traveleractive = 1
 run = CommandList\GIMI\SetTextures
 drawindexed = 3,0,0
 Resource\GIMI\Diffuse = ref ResourceD2
@@ -3199,6 +3281,7 @@ drawindexed = 6,3,0
    TextureTargets targets;DescriptorSources descriptors;VertexSources vertices;migoto::DrawUndo undo;
    auto out=runOriginalTextureIni(fake<VkCommandBuffer>(0x123456),call,*dev,bind,0,sets,targets,descriptors,vertices,undo,{},&slots);
    assert(out&&!out->unsupported&&out->draws.size()==2);
+   assert(dev->textureLogic.begin()->second.engine().global("$traveleractive","global\\orfix")->value==0);
    assert(targets.at(gimiTextureSlot(glow?3:4)).second==2&&!targets.count(gimiTextureSlot(glow?4:3)));
    assert(out->draws[0].bindings.at("ps-t515")==migoto::Ref::mod("resourcen"));
    assert(out->draws[0].bindings.at("ps-t516")==migoto::Ref::mod("resourced2"));

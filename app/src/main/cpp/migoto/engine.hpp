@@ -653,6 +653,7 @@ public:
  static constexpr int maxRecursion=256;   // MAX_COMMAND_LIST_RECURSION
  std::map<std::string,std::map<std::string,std::string>> materialCalls;
  std::set<std::string> materialResources;
+ std::vector<CommandPtr> materialResets;
  Diagnostics diag;IniSet ini;std::vector<Event>* trace=nullptr;
  std::map<std::string,Var> globals;std::map<std::string,float> initial;
  std::map<std::string,std::unique_ptr<ListSection>> lists;   // lowercase section name -> lists
@@ -1366,6 +1367,7 @@ inline bool resourceVisible(RunState& s,const Ref& ref,const std::string& line){
 // Packed-model clients declare which references a public material application consumes.
 struct MaterialCall:Command {
  std::map<std::string,std::string> fields;
+ bool clearFlags=false;
  void run(RunState& s)override{
   if(!s.draw||!s.bindings)return;
   s.material.clear();
@@ -1379,6 +1381,9 @@ struct MaterialCall:Command {
    }
    s.material[name]=at!=refs.end()&&at->second.kind==Ref::Mod?at->second:Ref{Ref::Null,0,{}};
   }
+  // Reuse the public assignments so a failed GPU plan also rolls back the
+  // flags. The PC-only x70 shader filter is not a material flag.
+  if(clearFlags)for(const auto& reset:s.e.materialResets)reset->run(s);
   // ORFix Clear also clears the GIMI named inputs, for all three entry paths.
   for(const auto& source:s.e.materialResources){
    auto& refs=s.e.resourceBindings(source);
@@ -2589,6 +2594,8 @@ inline bool Engine::parseLine(ListSection& ls,Scope& scope,const Line& line,cons
     auto material=materialCalls.find(val);
     if(material!=materialCalls.end()){
      auto c=std::make_shared<MaterialCall>();c->fields=material->second;c->line=line.raw;
+     c->clearFlags=val=="commandlist\\global\\orfix\\orfix"||val=="commandlist\\global\\orfix\\nnfix"||
+                   val=="commandlist\\gimi\\settexture"||val=="commandlist\\gimi\\settextures";
      add(c,explicitList,&ls.pre,ls.pre,ls.post);return true;
     }
    }
@@ -3193,6 +3200,17 @@ inline void Engine::load(const std::vector<IniFile>& files,LoadMode mode){
    if(regexNamespaces.count(lower(s->ns))){
     ls.pre.unavailable=ls.post.unavailable="["+s->name+"]：公共组件需要 D3D ShaderRegex";
    }
+  }
+ }
+ // Packed material calls and the reflected GIMI API bypass the D3D shader
+ // switch. Keep only the installed Clear list's two global zero assignments.
+ materialResets.clear();
+ if(const auto* clear=listSection("commandlist\\global\\orfix\\clear","")){
+  for(const auto& op:clear->pre.commands){
+   if(op->kind()!=Kind::Assign)continue;
+   const auto& a=static_cast<const Assign&>(*op);
+   if(!a.param&&a.var&&a.value.root&&a.value.root->kind==Node::Value&&a.value.root->value==0&&
+      (a.var->name=="$\\global\\orfix\\gamingactive"||a.var->name=="$\\global\\orfix\\traveleractive"))materialResets.push_back(op);
   }
  }
  for(auto* rules:{&overrides,&sampledOverrides,&heightOverrides,&formatOverrides,&bufferOverrides,&strideOverrides,&bufferBindOverrides})for(auto& kv:*rules){
