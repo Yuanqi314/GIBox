@@ -19,10 +19,12 @@ final class GameInput implements InvocationHandler {
     // A single snapshot per game process. Loader can finish on either side
     // of Activity.onResume. Never resolve the optional UI while disabled.
     private static Boolean menuEnabled;
+    private static String menuApk;
     private static java.lang.ref.WeakReference<Activity> waiting;
-    static synchronized void configureMenu(String pkg) {
+    static synchronized void configureMenu(String pkg, String apk) {
         if (menuEnabled != null) return;
         menuEnabled = Control.load(pkg).optBoolean("gameMenu", false);
+        if (menuEnabled) menuApk = apk;
         Activity activity = waiting == null ? null : waiting.get();
         waiting = null;
         if (menuEnabled && activity != null) activity.runOnUiThread(() -> attachMenu(activity));
@@ -34,7 +36,7 @@ final class GameInput implements InvocationHandler {
     private static void attachMenu(Activity activity) {
         try {
             if (!activity.isFinishing()) Class.forName("com.gibox.tool.GameMenu")
-                    .getMethod("install", Activity.class).invoke(null, activity);
+                    .getMethod("install", Activity.class, String.class).invoke(null, activity, menuApk);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
             Log.e("GIBox", "游戏内模组管理加载失败", error);
         }

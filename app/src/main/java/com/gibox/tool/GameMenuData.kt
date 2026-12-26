@@ -5,12 +5,9 @@ import android.graphics.BitmapFactory
 import android.util.JsonReader
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.URL
 import java.nio.file.Files
-import java.nio.file.StandardCopyOption
-import javax.net.ssl.HttpsURLConnection
+import java.util.zip.ZipFile
 
 /** Reads only the headers of deployed packages. Never scan the user's source library in the game. */
 internal class GameMenuData(val pkg: String) {
@@ -122,70 +119,25 @@ internal class GameMenuData(val pkg: String) {
     }
 }
 
-/** Match Enka API-docs/store/characters.json SideIconName without the Side component.
- * The existing character table supplies the same stems, so opening the menu needs no
- * catalog download. Only built-in names may go into a request, never manifest strings. */
-internal class MenuPortraits(private val cache: File) {
-    private fun portraitName(id: Int): String? {
-        val stem = Characters.byId(id)?.model?.firstOrNull() ?: return null
-        return when (stem) {
-            "playerboy" -> "PlayerBoy"
-            "playergirl" -> "PlayerGirl"
-            "skirknew" -> "SkirkNew"
-            "marionettenew" -> "MarionetteNew"
-            "littleidolboy" -> "LittleIdolBoy"
-            "littleidolgirl" -> "LittleIdolGirl"
-            "aethershadow" -> "AetherShadow"
-            "lumineshadow" -> "LumineShadow"
-            else -> stem.replaceFirstChar { it.uppercaseChar() }
-        }
-    }
-
-    private fun get(url: String, limit: Int): ByteArray {
-        check(!Thread.currentThread().isInterrupted)
-        val connection = URL(url).openConnection() as HttpsURLConnection
-        return try {
-            connection.connectTimeout = 4000
-            connection.readTimeout = 5000
-            connection.instanceFollowRedirects = false
-            connection.setRequestProperty("User-Agent", "GIBox/1.5 (Android; https://github.com/Yuanqi314/GIBox)")
-            check(connection.responseCode == 200 && connection.contentLength <= limit)
-            val out = ByteArrayOutputStream()
-            connection.inputStream.use { input ->
-                val bytes = ByteArray(8192)
-                while (true) {
-                    check(!Thread.currentThread().isInterrupted)
-                    val n = input.read(bytes)
-                    if (n < 0) break
-                    check(out.size() + n <= limit)
-                    out.write(bytes, 0, n)
-                }
-            }
-            out.toByteArray()
-        } finally { connection.disconnect() }
-    }
-
-    private fun store(file: File, bytes: ByteArray) {
-        cache.mkdirs()
-        val temp = File.createTempFile("icon", ".tmp", cache)
-        try {
-            temp.writeBytes(bytes)
-            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } finally { temp.delete() }
-    }
+/** The Activity belongs to the game. Read the module's APK on the portrait worker
+ * instead of resolving its assets from the host or depending on a network cache. */
+internal class MenuPortraits(private val apk: String) : java.io.Closeable {
+    private var archive: ZipFile? = null
 
     fun load(id: Int): Bitmap? {
-        if (id !in 10000000..10001999) return null
-        val icon = File(cache, "$id.png")
-        val options = BitmapFactory.Options().apply { inSampleSize = 2 }
-        if (icon.length() in 1..524288) BitmapFactory.decodeFile(icon.path, options)?.let { return it }
-        val name = portraitName(id) ?: return null
-        val bytes = get("https://enka.network/ui/UI_AvatarIcon_$name.png", 524288)
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        check(bounds.outWidth in 1..512 && bounds.outHeight in 1..512)
-        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
-        runCatching { store(icon, bytes) }
-        return bitmap
+        // TPS variants share the two Traveler portraits from Enka.
+        val face = when (id) {
+            10000134 -> 10000005
+            10000135 -> 10000007
+            else -> id
+        }
+        val zip = archive ?: ZipFile(apk).also { archive = it }
+        val entry = zip.getEntry("assets/menu-portraits/$face.webp") ?: return null
+        return zip.getInputStream(entry).use { BitmapFactory.decodeStream(it) }
+    }
+
+    override fun close() {
+        archive?.close()
+        archive = null
     }
 }

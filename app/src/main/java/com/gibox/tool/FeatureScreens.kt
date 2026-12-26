@@ -148,7 +148,7 @@ internal fun AccessibilityScreen(state: AppState, target: String?) {
         Group {
             ToggleRow("隐藏用户UID", values[0], modifier = focusRow("隐藏用户UID", target), change = state::setHideUid)
             Divider()
-            ToggleRow("游戏内模组管理", state.gameMenu(), "重启游戏后生效。点悬浮按钮管理模组，打开面板时按需获取 Enka 头像。",
+            ToggleRow("游戏内模组管理", state.gameMenu(), "重启游戏后生效。点悬浮按钮管理模组，角色头像已内置，离线可用。",
                 modifier = focusRow("游戏内模组管理", target), change = state::setGameMenu)
             Divider()
             ToggleRow("随身合成台", values[1], "在游戏右上角显示合成台图标", modifier = focusRow("随身合成台", target), change = state::setSynthesisButton)

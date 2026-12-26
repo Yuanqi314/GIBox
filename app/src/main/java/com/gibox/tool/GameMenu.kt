@@ -26,25 +26,25 @@ import kotlin.math.roundToInt
 
 /** A non-focusable child of the game window. Android routes only touches inside
  * this window to us, leaving the game's input callback and INI menus intact. */
-internal class GameMenu private constructor(private val activity: Activity) {
+internal class GameMenu private constructor(private val activity: Activity, private val apk: String) {
     companion object {
         private val windows = WeakHashMap<Activity, WeakReference<GameMenu>>()
         private const val MATCH = -1
         private const val WRAP = -2
         private const val WHITE = -0x70803
-        private val muted = 0xffadbdca.toInt()
-        private val accent = 0xff6be3f9.toInt()
-        private val line = 0x3d9fb7ca
-        private val subtle = 0x16ffffff
-        private val selected = 0x3838c9f6
+        private val muted = 0xffb0b2b6.toInt()
+        private val accent = 0xff72b8ff.toInt()
+        private val line = 0x806e6e80.toInt()
+        private val subtle = 0x302f4055
+        private val selected = 0xa04296fa.toInt()
         private fun worker() = ThreadPoolExecutor(0, 1, 6, TimeUnit.SECONDS, LinkedBlockingQueue()) {
             Thread(it, "GIBox-menu").apply { isDaemon = true }
         }
         private val controls by lazy { worker() }
 
-        @JvmStatic fun install(activity: Activity) {
+        @JvmStatic fun install(activity: Activity, apk: String) {
             if (activity.isDestroyed || windows[activity]?.get() != null) return
-            val menu = GameMenu(activity)
+            val menu = GameMenu(activity, apk)
             windows[activity] = WeakReference(menu)
             menu.attach()
         }
@@ -123,16 +123,18 @@ internal class GameMenu private constructor(private val activity: Activity) {
         dismiss()
         open = expanded
         if (!decor.isAttachedToWindow || activity.isDestroyed || activity.isFinishing) return
-        val margin = px(8)
-        val side = px(42)
+        // Center a compact window in the safe area. Preserve usable columns on short screens.
+        val panelWidth = (width * 0.78f).roundToInt().coerceIn(px(530), px(720)).coerceAtMost((width * 0.90f).roundToInt())
+        val panelHeight = (height * 0.80f).roundToInt().coerceAtMost(px(470))
+        val side = px(34)
         try {
-            val view = if (expanded) Panel().also { panel = it }.build() else launcher()
+            val view = if (expanded) Panel(panelWidth).also { panel = it }.build() else launcher()
             popup.contentView = view
-            popup.width = if (expanded) width - 2 * margin else side
-            popup.height = if (expanded) height - 2 * margin else side
+            popup.width = if (expanded) panelWidth else side
+            popup.height = if (expanded) panelHeight else side
             popup.showAtLocation(decor, Gravity.TOP or Gravity.LEFT,
-                left + if (expanded) margin else (xRatio * (width - side)).roundToInt(),
-                top + if (expanded) margin else (yRatio * (height - side)).roundToInt())
+                left + if (expanded) (width - panelWidth) / 2 else (xRatio * (width - side)).roundToInt(),
+                top + if (expanded) (height - panelHeight) / 2 else (yRatio * (height - side)).roundToInt())
             panel?.load()
         } catch (e: RuntimeException) {
             android.util.Log.w("GIBox", "游戏窗口暂时不可用", e)
@@ -141,11 +143,11 @@ internal class GameMenu private constructor(private val activity: Activity) {
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun launcher() = label("GI", 18, accent, true).apply {
+    private fun launcher() = label("GI", 15, WHITE, true).apply {
         contentDescription = "打开模组管理，拖动可移动"
         gravity = Gravity.CENTER
         typeface = Typeface.DEFAULT_BOLD
-        background = tile(0xd6101c2a.toInt(), accent, 15)
+        background = tile(0xeb294a7a.toInt(), line)
         setOnClickListener { show(true) }
         var dx = 0f; var dy = 0f
         var startX = 0f; var startY = 0f
@@ -171,9 +173,8 @@ internal class GameMenu private constructor(private val activity: Activity) {
         }
     }
 
-    private fun tile(fill: Int, border: Int = line, radius: Int = 9) = GradientDrawable().apply {
+    private fun tile(fill: Int, border: Int = line) = GradientDrawable().apply {
         setColor(fill)
-        cornerRadius = px(radius).toFloat()
         setStroke(px(1), border)
     }
     private fun box(horizontal: Boolean = false) = LinearLayout(activity).apply {
@@ -189,20 +190,14 @@ internal class GameMenu private constructor(private val activity: Activity) {
             includeFontPadding = false
             gravity = Gravity.CENTER_VERTICAL
         }
-    private fun brand() = label("GIBox", 23, accent, true).apply {
-        setTypeface(Typeface.DEFAULT, Typeface.BOLD_ITALIC)
-        setPadding(0, 0, px(4), 0)
-        paint.shader = android.graphics.LinearGradient(0f, 0f, paint.measureText("GIBox"), 0f,
-            intArrayOf(accent, 0xff6295ff.toInt(), 0xffc297ff.toInt()), null, android.graphics.Shader.TileMode.CLAMP)
-    }
     private fun action(title: String, active: Boolean = false, click: () -> Unit) =
-        label(title, 13, if (active) accent else WHITE, true).apply {
+        label(title, 12).apply {
             gravity = Gravity.CENTER
-            setPadding(px(10), 0, px(10), 0)
-            minHeight = px(35)
+            setPadding(px(7), 0, px(7), 0)
+            minHeight = px(28)
             background = android.graphics.drawable.StateListDrawable().apply {
-                addState(intArrayOf(android.R.attr.state_pressed), tile(0x666be3f9, accent))
-                addState(intArrayOf(), if (active) tile(selected, accent) else tile(subtle))
+                addState(intArrayOf(android.R.attr.state_pressed), ColorDrawable(0xff0f87fa.toInt()))
+                addState(intArrayOf(), ColorDrawable(if (active) selected else 0x664296fa))
             }
             setOnClickListener { click() }
         }
@@ -214,10 +209,10 @@ internal class GameMenu private constructor(private val activity: Activity) {
         addView(v, spec)
     }
 
-    private inner class Panel {
+    private inner class Panel(panelWidth: Int) {
         private val token = revision
         private val pictures = worker()
-        private val icons = MenuPortraits(activity.cacheDir.resolve("gibox-portraits"))
+        private val icons = MenuPortraits(apk)
         private val loaded = mutableMapOf<Int, Bitmap?>()
         private val pending = mutableSetOf<Int>()
         private var mods = emptyList<GameMenuData.Mod>()
@@ -229,56 +224,65 @@ internal class GameMenu private constructor(private val activity: Activity) {
         @Volatile private var detailsId = 0
         private var release: (() -> Unit)? = null
         private val master = action("模组总开关") { edit { data.save(null) { it.put("enabled", !it.optBoolean("enabled")) } } }
-        private val title = label("模组管理", 15, muted)
+        private val title = label("模组管理", 12).apply { setSingleLine(); ellipsize = TextUtils.TruncateAt.END }
         private val avatars = GridView(activity)
         private val list = box()
         private val info = box()
         private val listScroll = ScrollView(activity).apply { addView(list) }
         private val infoScroll = ScrollView(activity).apply { addView(info) }
         private val filter = action("全部") { filtered = !filtered; render() }
-        private val narrow = width < px(610)
+        private val narrow = panelWidth < px(490)
 
         fun releaseHold() { release?.invoke() }
         fun close() {
             releaseHold()
-            pictures.shutdownNow()
+            // Close the APK after the in-flight decode, without blocking the game UI.
+            pictures.queue.clear()
+            if (loaded.isNotEmpty() || pending.isNotEmpty()) pictures.execute { runCatching { icons.close() } }
+            pictures.shutdown()
             loaded.clear()
             pending.clear()
         }
         private fun column(heading: String, child: View, tool: View? = null) = box().apply {
-            background = tile(0x45132230)
-            setPadding(px(9), px(7), px(9), px(9))
+            background = tile(0x40000000)
+            setPadding(px(4), px(4), px(4), px(4))
             item(box(true).apply {
-                item(label(heading, 14, WHITE, true), 0, MATCH, 1f)
+                setBackgroundColor(0x504296fa)
+                item(label("  $heading", 12), 0, MATCH, 1f)
                 if (tool != null) item(tool, WRAP, MATCH)
-            }, MATCH, px(33))
-            item(child, MATCH, 0, 1f, 8)
+            }, MATCH, px(25))
+            item(child, MATCH, 0, 1f, 4)
         }
         fun build(): View = box().apply {
-            background = tile(0xda0c141f.toInt(), 0x669fb7ca, 15)
-            setPadding(px(10), px(7), px(10), px(10))
+            background = tile(0xf0101010.toInt())
+            setPadding(px(1), px(1), px(1), px(1))
             item(box(true).apply {
-                item(brand(), WRAP, MATCH)
-                if (!narrow) item(title, 0, MATCH, 1f, 18) else item(View(activity), 0, 1, 1f)
-                item(master, WRAP, px(36), gap = 6)
-                item(action("刷新") { load() }, WRAP, px(36), gap = 6)
+                setBackgroundColor(0xff294a7a.toInt())
+                setPadding(px(7), 0, 0, 0)
+                item(label("GIBox", 14, WHITE, true), WRAP, MATCH)
+                if (!narrow) item(title, 0, MATCH, 1f, 10) else item(View(activity), 0, 1, 1f)
+                item(master, WRAP, MATCH, gap = 3)
+                item(action("刷新") { load() }, WRAP, MATCH, gap = 3)
                 item(action("×") { show(false) }.apply {
-                    contentDescription = "收起管理页"; setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, px(23).toFloat())
-                }, px(39), px(36), gap = 6)
-            }, MATCH, px(42))
+                    contentDescription = "收起管理页"
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, px(19).toFloat())
+                }, px(31), MATCH, gap = 3)
+            }, MATCH, px(30))
             avatars.apply {
                 numColumns = if (narrow) 1 else 2
-                verticalSpacing = px(7); horizontalSpacing = px(7)
+                verticalSpacing = px(4)
+                horizontalSpacing = px(4)
                 stretchMode = GridView.STRETCH_COLUMN_WIDTH
                 selector = ColorDrawable(Color.TRANSPARENT)
             }
             item(box(true).apply {
-                item(column(if (narrow) "角色" else "角色头像", avatars), px(if (narrow) 85 else 170), MATCH)
+                setPadding(px(5), px(5), px(5), px(5))
+                item(column(if (narrow) "角色" else "角色头像", avatars), px(if (narrow) 64 else 124), MATCH)
                 val right = box(!narrow)
                 right.item(column("模组", listScroll, filter), if (narrow) MATCH else 0, if (narrow) 0 else MATCH, 1f)
-                right.item(column("模组属性", infoScroll), if (narrow) MATCH else 0, if (narrow) 0 else MATCH, 1.55f, 8)
-                item(right, 0, MATCH, 1f, 8)
-            }, MATCH, 0, 1f, 6)
+                right.item(column("模组属性", infoScroll), if (narrow) MATCH else 0, if (narrow) 0 else MATCH, 1.55f, 4)
+                item(right, 0, MATCH, 1f, 4)
+            }, MATCH, 0, 1f)
         }
 
         private inner class Portrait : FrameLayout(activity) {
@@ -291,11 +295,11 @@ internal class GameMenu private constructor(private val activity: Activity) {
                 setBackgroundColor(0xaf0b1320.toInt())
             }
             init {
-                layoutParams = AbsListView.LayoutParams(MATCH, px(if (narrow) 66 else 72))
+                layoutParams = AbsListView.LayoutParams(MATCH, px(56))
                 clipToOutline = true
                 addView(initial)
                 addView(image)
-                addView(caption, LayoutParams(MATCH, px(19), Gravity.BOTTOM))
+                addView(caption, LayoutParams(MATCH, px(15), Gravity.BOTTOM))
             }
             fun bind(id: Int) {
                 tag = id
@@ -397,12 +401,12 @@ internal class GameMenu private constructor(private val activity: Activity) {
                 val active = current == mod
                 list.item(box().apply {
                     background = tile(if (active) selected else subtle, if (active) accent else line)
-                    setPadding(px(10), px(10), px(10), px(10))
-                    item(label(mod.name, 14, WHITE, true).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
+                    setPadding(px(6), px(5), px(6), px(5))
+                    item(label(mod.name, 12, WHITE, true).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END })
                     item(label(if (on && enabled) "●  已启用" else if (on) "○  已选中" else "○  未启用",
-                        11, if (on) accent else muted), gap = 6)
+                        11, if (on) WHITE else muted), gap = 3)
                     setOnClickListener { focus = mod.name; render() }
-                }, gap = if (list.childCount == 0) 0 else 7)
+                }, gap = if (list.childCount == 0) 0 else 3)
             }
             detailsId++
             info.removeAllViews()
@@ -413,7 +417,7 @@ internal class GameMenu private constructor(private val activity: Activity) {
             }
             val on = current.name in names
             fun heading() {
-                info.item(label(current.name, 16, WHITE, true))
+                info.item(label(current.name, 14, WHITE, true))
                 info.item(label(current.ids.joinToString("  ·  ") { Characters.nameOf(it) }, 12, muted), gap = 5)
             }
             heading()
@@ -426,11 +430,11 @@ internal class GameMenu private constructor(private val activity: Activity) {
                     info.removeAllViews()
                     heading()
                     info.item(label("同一角色已选中 " + others.joinToString("、") + "。同时启用可能产生冲突。", 13, muted), gap = 12)
-                    info.item(action("只开这个", true) { edit { data.switch(current, true, others) } }, gap = 10)
+                    info.item(action("只开这个", true) { edit { data.switch(current, true, others) } }, gap = 6)
                     info.item(action("全部开启") { edit { data.switch(current, true, emptySet()) } }, gap = 7)
                     info.item(action("取消") { render() }, gap = 7)
                 }
-            }, gap = 10)
+            }, gap = 6)
             val request = detailsId
             task({
                 val manifest = ModelManifest.readForControls(current.dir)
@@ -441,12 +445,13 @@ internal class GameMenu private constructor(private val activity: Activity) {
                 val date = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT).format(Date(current.dir.lastModified()))
                 Triple(manifest, android.text.format.Formatter.formatShortFileSize(activity, size), date)
             }, request) { (manifest, size, date) ->
-                info.item(label("本地大小  " + size + "      更新  " + date, 12, muted), gap = 10)
-                info.item(label("切换按键", 14, WHITE, true), gap = 14)
+                info.item(label("本地大小  " + size + "      更新  " + date, 12, muted), gap = 6)
+                info.item(label("切换按键", 12, WHITE, true), gap = 8)
                 val commands = box()
                 info.item(commands, gap = 6)
                 if (manifest.keys.isEmpty()) commands.item(label("该模组没有可用的切换按键", 12, muted))
                 else {
+                    val expanded = mutableSetOf<ModelManifest.Key>()
                     var limit = 12
                     fun refresh() {
                         if (request != detailsId || token != revision || release != null) return
@@ -455,7 +460,7 @@ internal class GameMenu private constructor(private val activity: Activity) {
                             commands.removeAllViews()
                             for (key in manifest.keys.take(limit)) {
                                 val state = states.find { it.file == key.file && it.section.equals(key.section, true) }
-                                commands.item(keyRow(current, key, state, enabled && on) {
+                                commands.item(keyRow(current, key, state, enabled && on, expanded) {
                                     main.postDelayed({ refresh() }, 480)
                                 }, gap = 5)
                             }
@@ -472,7 +477,7 @@ internal class GameMenu private constructor(private val activity: Activity) {
 
         @SuppressLint("ClickableViewAccessibility")
         private fun keyRow(mod: GameMenuData.Mod, key: ModelManifest.Key, state: Control.KeyState?,
-                           live: Boolean, after: () -> Unit): View {
+                           live: Boolean, expanded: MutableSet<ModelManifest.Key>, after: () -> Unit): View {
             val ready = live && state?.available != 0
             val count = key.directChoices(state?.choices ?: -1)
             val current = ModelManifest.Key.selectedChoice(state?.current, count)
@@ -481,7 +486,7 @@ internal class GameMenu private constructor(private val activity: Activity) {
             }
             return box().apply {
                 background = tile(subtle)
-                setPadding(px(9), px(8), px(9), px(8))
+                setPadding(px(4), px(4), px(4), px(4))
                 val suffix = when {
                     !live -> "  ·  未启用"
                     !ready -> "  ·  条件未满足"
@@ -489,7 +494,35 @@ internal class GameMenu private constructor(private val activity: Activity) {
                     state?.active == true -> "  ·  开"
                     else -> ""
                 }
-                item(label(key.section.removePrefix("Key").ifBlank { key.section } + suffix, 13, WHITE, true))
+                val name = key.section.removePrefix("Key").ifBlank { key.section } + suffix
+                if (ready && count > 1) {
+                    // A status refresh replaces rows. Keep expansion local to this manifest and
+                    // allocate number buttons only when the user opens this cycle.
+                    val body = box()
+                    val header = action("") {}
+                    header.gravity = Gravity.CENTER_VERTICAL
+                    fun updateFold() {
+                        val open = key in expanded
+                        header.text = (if (open) "▼  " else "▶  ") + name + "   ($count)"
+                        body.removeAllViews()
+                        if (!open) return
+                        body.item(presets(count, current) { send(select = it) }, gap = 4)
+                        body.item(box(true).apply {
+                            if (key.back) item(action("上一个") { send(back = true) }, 0, WRAP, 1f)
+                            item(action("下一个") { send() }, 0, WRAP, 1f, if (key.back) 4 else 0)
+                        }, gap = 4)
+                    }
+                    header.setOnClickListener {
+                        if (!expanded.add(key)) expanded.remove(key)
+                        updateFold()
+                    }
+                    item(header)
+                    if (key.binds.isNotEmpty()) item(label(key.binds.joinToString(" / "), 11, muted), gap = 3)
+                    item(body)
+                    updateFold()
+                    return@apply
+                }
+                item(label(name, 12, WHITE, true))
                 if (key.binds.isNotEmpty()) item(label(key.binds.joinToString(" / "), 11, muted), gap = 4)
                 if (!ready) return@apply
                 val row = box(true)
@@ -518,25 +551,34 @@ internal class GameMenu private constructor(private val activity: Activity) {
                     if (key.back) row.item(action("上一个") { send(back = true) }, 0, WRAP, 1f)
                     row.item(action(if (key.type == "cycle") "下一个" else "切换") { send() }, 0, WRAP, 1f, if (key.back) 6 else 0)
                 }
-                item(row, gap = 7)
-                if (count > 1) {
-                    // Horizontal ListView equivalent, without constructing thousands of preset buttons.
-                    val choices = box(true)
-                    val scroll = HorizontalScrollView(activity).apply { addView(choices) }
-                    var start = (current ?: 0) / 12 * 12
-                    fun page() {
-                        choices.removeAllViews()
-                        if (start > 0) choices.item(action("‹") { start -= 12; page() }, WRAP)
-                        for (n in start until start + minOf(12, count - start)) {
-                            choices.item(action(n.toString(), current == n) { send(select = n) }, WRAP, gap = 4)
-                        }
-                        if (count - start > 12) choices.item(action("›") { start += 12; page() }, WRAP, gap = 4)
-                        scroll.post { scroll.scrollTo(0, 0) }
-                    }
-                    page()
-                    item(scroll, gap = 6)
-                }
+                item(row, gap = 4)
             }
+        }
+
+        // Limit each page to twelve choices even when a cycle exposes thousands of presets.
+        private fun presets(count: Int, current: Int?, select: (Int) -> Unit): View {
+            val choices = box()
+            var start = (current ?: 0) / 12 * 12
+            fun page() {
+                choices.removeAllViews()
+                val end = start + minOf(12, count - start)
+                for (first in start until end step 4) {
+                    choices.item(box(true).apply {
+                        repeat(4) { column ->
+                            val n = first + column
+                            val button = if (n < end) action(n.toString(), current == n) { select(n) } else View(activity)
+                            item(button, 0, WRAP, 1f, if (column == 0) 0 else 3)
+                        }
+                    }, gap = if (first == start) 0 else 3)
+                }
+                if (count > 12) choices.item(box(true).apply {
+                    if (start > 0) item(action("‹") { start -= 12; page() }, px(34))
+                    item(label("${start + 1}–$end / $count", 11, muted).apply { gravity = Gravity.CENTER }, 0, WRAP, 1f)
+                    if (end < count) item(action("›") { start = end; page() }, px(34))
+                }, gap = 3)
+            }
+            page()
+            return choices
         }
     }
 }

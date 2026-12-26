@@ -96,7 +96,7 @@ final class Loader {
                     log.log("GIBox library-loaded libgibox.so 已加载，启动运行时", null);
                     // Mods are imported and converted in the app; the game only loads finished models (no scanning here).
                     NativeBridge.start(context.getPackageName(), privateDir.getAbsolutePath(), icon, duringCreation);
-                    GameInput.configureMenu(context.getPackageName());
+                    GameInput.configureMenu(context.getPackageName(), apk);
                     log.log("GIBox runtime-loaded 游戏 " + context.getPackageName(), null);
                 } catch (Throwable e) {
                     loading.set(false);
