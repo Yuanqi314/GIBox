@@ -823,6 +823,48 @@ int main(){
   assert(lodHeld[loader]==1&&shiftedGroups==5&&paint.beforeAvatarLodShift(helper,1)==1);
   paint.shutdown();assert(f->handles==handles);
   capture.renderTextures=false;capture.renderMods.clear();
+  // The story actor is already at LOD1 when the player enables a resource-only
+  // MOD. Its loader and source group are independent of the controlled character.
+  const auto storyDir=root+"/lod-story",storyShared=storyDir+"/"+pkg+"/GIBox";
+  writeModel(storyShared+"/models/Pre",model);
+  ms::write(storyShared+"/skeleton-policy.json",R"({"models":{"sample":10000107,"other":10000108},"outfits":{},"builtin":[],
+   "npcs":{"npc_avatar_test_bow_sample":"avatar_test_bow_sample","npc_avatar_test_bow_sample_edit":"avatar_test_bow_sample",
+           "npc_avatar_test_bow_other":"avatar_test_bow_other"}})");
+  auto selectStory=[&](bool on){ms::write(storyShared+"/control.json",on?R"({"enabled":true,"selected":["Pre"]})":R"({"enabled":true,"selected":[]})");};
+  selectStory(false);
+  capture.allSkins=true;capture.skinMods={"Pre"};
+  Ptr storyRoot=f->object("transform","NPC_Avatar_Test_Bow_Sample_Edit(Clone)");
+  Ptr actor=f->renderer(low,"BoneA","Body",storyRoot),player=f->renderer(high);
+  Ptr stranger=f->renderer(low,"BoneA","Body",f->object("transform","NPC_Avatar_Test_Bow_Other"));
+  Ptr unrelated=f->object("lodloader","Unrelated");
+  lodOnGo[goOf(stranger,0)]=unrelated;lodHeld[unrelated]=2;lodNow[unrelated]=2;
+  Ptr container=f->object("transform","Story"),sibling=f->object("transform","NPC_Avatar_Test_Bow_Sample");
+  f->obj[sibling].parent=container;lodOnGo[goOf(container,0)]=unrelated;
+  Ptr ent=load<Ptr>(load<Ptr>(load<Ptr>(f->manager+kList)+0x10)+0x20);
+  const auto playerId=load<uint32_t>(ent+kConfig);store<uint32_t>(ent+kConfig,10000200);
+  f->world(player);f->scene={actor,stranger,player,f->renderer(low,"BoneA","Body",sibling)};
+  f->transformByGo[helper]=storyRoot;f->goOfRenderer[actor]=go;f->goOfRenderer[storyRoot]=go;
+  lodLevels[group]=original;lodHeld[loader]=1;lodNow[loader]=1;
+  Runtime story(e,pkg,root+"/lod-story-private",storyDir,false);
+  auto storyTick=[&]{story.tick(now);now+=1100;};
+  for(int i=0;i<4;i++)storyTick();
+  assert(story.beforeAvatarLodShift(helper,1)==1);
+  const std::vector<Ptr> downgraded{low,tiny,tiny};
+  lodLevels[group]=downgraded;
+  f->world(0);selectStory(true);storyTick();storyTick();
+  assert(lodHeld[loader]==0&&meshOf(actor)==high&&lodLevels[group][0]==high);
+  assert(lodHeld[unrelated]==2&&meshOf(stranger)==low);
+  selectStory(false);storyTick();
+  assert(lodHeld[loader]==1&&meshOf(actor)==low&&lodLevels[group]==downgraded);
+  f->scene.clear();storyTick();storyTick();
+  selectStory(true);storyTick();lodLevels[group]=original;
+  f->transformByGo[helper]=f->object("transform","NPC_Avatar_Test_Bow_Sample_Unknown");
+  assert(story.beforeAvatarLodShift(helper,1)==1);
+  f->transformByGo[helper]=f->object("transform","NPC_Avatar_Test_Bow_Sample");
+  f->goOfRenderer[f->transformByGo[helper]]=go;
+  assert(story.beforeAvatarLodShift(helper,1)==0&&lodHeld[loader]==0);
+  story.shutdown();assert(lodHeld[loader]==1&&lodLevels[group]==downgraded&&f->handles==handles);
+  store<uint32_t>(ent+kConfig,playerId);lodOnGo.erase(goOf(container,0));lodOnGo.erase(goOf(stranger,0));
   lodOnGo.erase(go);groupOnGo.clear();groupsOf.clear();lodLevels.clear();
   capture.installed(false,"");capture.allSkins=false;capture.skinMods.clear();
  }

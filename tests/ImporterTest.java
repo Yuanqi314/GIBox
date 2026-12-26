@@ -166,6 +166,17 @@ public class ImporterTest {
    Map<String,Object> policy=Json.obj(Json.parse(new String(OfflineSkeletons.capturePolicy(sh),StandardCharsets.UTF_8)),"policy");
    ok(((Number)Json.obj(policy.get("models"),"models").get("vodyanitsa")).intValue()==10000140&&((List<?>)policy.get("builtin")).contains("avatar_girl_catalyst_citlali"),"capture policy: missing characters remain identifiable");
    ok("avatar_girl_catalyst_citlali".equals(Json.obj(policy.get("npcs"),"npcs").get("npc_avatar_girl_catalyst_citlali")),"NPC identity comes from the prefab catalog");
+   // A story-only prefab is eligible for LOD selection, never for playable bone capture.
+   File story=new File(base,"GIBox-story");story.mkdirs();
+   String owner="npc_avatar_girl_catalyst_vodyanitsa",source=owner.substring(4);
+   String storyTable=offTable;
+   for(String alias:Arrays.asList(owner,owner+"_edit",owner+"_other","npc_avatar_girl_catalyst_unknown"))
+    storyTable=storyTable.replace("\n]}\n",",\n{\"owner\":\""+alias+"\",\"kind\":\"npc\",\"renderers\":[[\"Body\",0]]}\n]}\n");
+   Files.write(new File(story,OfflineSkeletons.FILE).toPath(),storyTable.getBytes(StandardCharsets.UTF_8));
+   Map<String,Object> storyPolicy=Json.obj(Json.parse(new String(OfflineSkeletons.capturePolicy(story),StandardCharsets.UTF_8)),"policy");
+   Map<String,Object> aliases=Json.obj(storyPolicy.get("npcs"),"npcs");
+   ok(source.equals(aliases.get(owner))&&source.equals(aliases.get(owner+"_edit"))&&aliases.size()==3
+     &&!((List<?>)storyPolicy.get("builtin")).contains(source),"only registered story identities and their edit variants receive LOD aliases");
    File exported=SkeletonExport.write(sh,10000107);
    File round=new File(base,"GIBox-export-roundtrip");round.mkdirs();Files.copy(exported.toPath(),new File(round,OfflineSkeletons.FILE).toPath());
    OfflineSkeletons exportedTable=OfflineSkeletons.load(round);ok(exportedTable!=null&&exportedTable.prefabFor(10000107,null)!=null,"export uses bundled line layout");

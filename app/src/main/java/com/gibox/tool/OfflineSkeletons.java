@@ -205,7 +205,11 @@ final class OfflineSkeletons {
             String[] parts=owner.substring(4).split("_");
             if (parts.length < 4) continue;
             String source=String.join("_", Arrays.copyOf(parts,4));
-            if (table.has(source)) npcs.put(owner, source);
+            // Story prefabs can ship before the playable skeleton. Only catalogued
+            // base/edit variants may request its LOD. Never add them to builtin.
+            if (!owner.equals("npc_" + source) && !owner.equals("npc_" + source + "_edit")) continue;
+            if (table.has(source) || models.containsKey(parts[3]) || outfits.containsKey(source))
+                npcs.put(owner, source);
         }
         return Json.write(Json.of("models", models, "outfits", outfits, "builtin", builtin, "npcs", npcs)).getBytes(StandardCharsets.UTF_8);
     }

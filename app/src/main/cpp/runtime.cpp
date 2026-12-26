@@ -1484,11 +1484,10 @@ struct Runtime::Impl {
   }catch(...){freeOwned(tmp);throw;}freeOwned(tmp);return root;}
  // The avatar of the character controlled in the world, from its renderers ("" while it has none).
  std::string controlledAvatar(){try{for(Ptr r:worldRenderers())if(alive(r)){auto a=avatarIdentity(r);if(!a.empty())return a;}}catch(const std::exception&){}return {};}
- std::string avatarPrefab(Ptr component){
-  auto key=meshName(name(component));
+ static std::string playablePrefab(const std::string& key){
   return key.compare(0,7,"avatar_")==0?key.substr(0,key.find("_manekin")):std::string{};
  }
- std::string avatarIdentity(Ptr renderer){Ptr root=avatarRoot(renderer);return root?avatarPrefab(root):std::string{};}
+ std::string avatarIdentity(Ptr renderer){Ptr root=avatarRoot(renderer);return root?playablePrefab(meshName(name(root))):std::string{};}
  std::string rendererName(Ptr r){auto key=std::make_pair(r,load<Ptr>(r+0x10));if(auto* hit=rendererNames.find(key))return *hit;return rendererNames.put(key,name(r));}
  // Models imported without a bone library: the first renderer whose skeleton chain carries the model's
  // character name and whose renderer name is the part's group defines the part's target (world character first).
@@ -1523,9 +1522,18 @@ struct Runtime::Impl {
  // The outfit a model is for: model.json's; for a model made before outfits, the one its library was recorded from.
  std::string modelOutfit(const ModelInfo& m){if(m.id==1){return {};}if(!m.outfit.empty())return m.outfit;return m.id?libraryAvatar(m.id):"";}
  Recent<std::pair<Ptr,Ptr>,std::string> avatarIds{512};
- std::string avatarOf(Ptr r){auto key=std::make_pair(r,load<Ptr>(r+0x10));if(auto* hit=avatarIds.find(key))return *hit;std::string a;try{a=avatarIdentity(r);}catch(const std::exception&){return "";}return avatarIds.put(key,a);}
+ // Keep the actual root in the scene cache. NPC aliases are for LOD only:
+ // a story actor must never supply the playable character's bone library.
+ std::string scenePrefabOf(Ptr r){
+  auto key=std::make_pair(r,load<Ptr>(r+0x10));
+  if(auto* hit=avatarIds.find(key))return *hit;
+  std::string prefab;
+  try{if(auto root=avatarRoot(r))prefab=meshName(name(root));}
+  catch(const std::exception&){return {};}
+  return avatarIds.put(key,std::move(prefab));
+ }
  // The outfit the controlled character shows in the world ("" before its renderers are there).
- std::string worldOutfit(){try{for(Ptr r:worldRenderers())if(alive(r)){auto a=avatarOf(r);if(!a.empty())return a;}}catch(const std::exception&){}return "";}
+ std::string worldOutfit(){try{for(Ptr r:worldRenderers())if(alive(r)){auto a=playablePrefab(scenePrefabOf(r));if(!a.empty())return a;}}catch(const std::exception&){}return "";}
  // ---------------------------------------------------------------- bone library
  // A phone may keep the world model at LOD1 indefinitely. Look for an ACTIVE full-model instance of that same
  // avatar (e.g. its detail/party preview), rather than exporting the LOD palette or waiting on the world forever.
@@ -1639,12 +1647,19 @@ struct Runtime::Impl {
   if(now<previewScanAt){return;}previewScanAt=now+2000;
   try{capturePreviews(now);}catch(const std::exception& ex){log("bone-library-preview-error",ex.what());}
  }
+ std::map<Ptr,std::pair<Ptr,std::string>> storyRoots;
  void capturePreviews(uint64_t now){
+  storyRoots.clear();
   auto world=worldOutfit();
   if(world.empty()&&!bonePolicy&&!boneRefreshPending()){return;}
   const auto& pool=sceneRenderers(now);
   std::map<Ptr,std::vector<Ptr>> byRoot;std::map<Ptr,std::string> rootOutfit;std::map<Ptr,unsigned> ids;std::set<Ptr> once;
-  for(Ptr r:pool){if(!once.insert(r).second||!alive(r))continue;auto a=avatarOf(r);if(a.empty()||a==world)continue;
+  for(Ptr r:pool){if(!once.insert(r).second||!alive(r))continue;
+   auto prefab=scenePrefabOf(r);
+   if(prefab.compare(0,11,"npc_avatar_")==0){
+    storyRoots.emplace(r,std::make_pair(load<Ptr>(r+0x10),std::move(prefab)));continue;
+   }
+   auto a=playablePrefab(prefab);if(a.empty()||a==world)continue;
    unsigned id=previewId(a);
    if(!id){if(world.empty()||!outfitName(a)||outfitBase(a)!=outfitBase(world))continue;id=ch.config;}
    bool forced=boneRefreshPending()&&id==ctl.refreshBonesCharacter;
@@ -1693,7 +1708,16 @@ struct Runtime::Impl {
  std::vector<std::pair<Ptr,std::string>> lodLoadersOf(Ptr r){std::vector<std::pair<Ptr,std::string>> out;Owned tmp;Ptr lodName=managedName("MiHoYoLodLoader");pin(tmp,lodName);
   auto look=[&](Ptr component,const std::string& where){if(!alive(component))return;Ptr go=e.get(abi::gameObject,component);if(!alive(go))return;
    Ptr l=e.call<Ptr>(abi::componentByName,go,lodName,Ptr(0));if(alive(l)&&std::none_of(out.begin(),out.end(),[&](auto& x){return x.first==l;}))out.push_back({l,where});};
-  try{look(r,rendererName(r));if(out.empty()){Ptr root=avatarRoot(r);if(root){look(root,name(root));if(out.empty()){Ptr up=e.get(abi::getParent,root);look(up,up?name(up):"");}}}}
+  try{
+   look(r,rendererName(r));
+   if(out.empty())if(Ptr root=avatarRoot(r)){
+    auto label=name(root);look(root,label);
+    // A story root can be parented to a container shared by several actors.
+    if(out.empty()&&meshName(label).compare(0,11,"npc_avatar_")!=0){
+     Ptr up=e.get(abi::getParent,root);look(up,up?name(up):"");
+    }
+   }
+  }
   catch(...){freeOwned(tmp);throw;}freeOwned(tmp);return out;}
  int lodHeldLevel(Ptr loader){if(!(e.call<uint32_t>(abi::lodSelfPaused,loader,Ptr(0))&1))return -1;
   // The native component stores the requested level separately from the level currently displayed.
@@ -1718,14 +1742,22 @@ struct Runtime::Impl {
    }else ++it;
   }
  }
+ std::string lodPrefab(Ptr component){
+  auto key=meshName(name(component));
+  if(bonePolicy&&key.compare(0,11,"npc_avatar_")==0){
+   auto found=bonePolicy->npcs.find(key);
+   if(found!=bonePolicy->npcs.end())return found->second;
+  }
+  return playablePrefab(key);
+ }
  // The helper runs before the world entity is published. Resolve its own
  // prefab through the same outfit policy as previews, never the previous player.
  std::string lodAvatarName(Ptr component,Ptr& root){
-  auto own=avatarPrefab(component);
+  auto own=lodPrefab(component);
   if(outfitName(own)&&previewId(own)){root=component;return own;}
   auto t=e.get(abi::uiComponentTransform,component);
   for(unsigned i=0;i<12&&alive(t);i++,t=e.get(abi::getParent,t)){
-   auto key=avatarPrefab(t);if(outfitName(key)&&previewId(key)){root=t;return key;}
+   auto key=lodPrefab(t);if(outfitName(key)&&previewId(key)){root=t;return key;}
   }
   return {};
  }
@@ -2187,6 +2219,23 @@ struct Runtime::Impl {
   for(const auto& line:next.meshes)log("lod-mesh",next.context+" "+line);
   prior=std::move(next);
  }
+ // A MOD can be enabled after the story actor's Awake. Reuse the pinned
+ // scene list and the preview scan's identities, without another scene search
+ // or bone walk. Resolve each distinct prefab once per tick for live switches.
+ void storyLodRenderers(std::set<Ptr>& renderers){
+  if(storyRoots.empty()||!bonePolicy||bonePolicy->npcs.empty()||ctl.selected.empty())return;
+  std::map<std::string,bool> targets;
+  for(Ptr r:sceneList){
+   auto actor=storyRoots.find(r);
+   if(actor==storyRoots.end()||!lodSame(r,actor->second.first))continue;
+   auto found=bonePolicy->npcs.find(actor->second.second);
+   if(found==bonePolicy->npcs.end())continue;
+   const auto& prefab=found->second;
+   auto [it,fresh]=targets.emplace(prefab,false);
+   if(fresh&&outfitName(prefab))it->second=lodTarget(previewId(prefab),&prefab);
+   if(it->second)renderers.insert(r);
+  }
+ }
  void lodPinTick(uint64_t now){
   if(now<lodPinAt){return;}
   lodPinAt=now+1000;pruneLodSources();
@@ -2200,6 +2249,7 @@ struct Runtime::Impl {
    try{lodTraceTick(now,renderers);}catch(const std::exception& ex){stopLodTrace();log("lod-trace-error",ex.what());}
   }else stopLodTrace();
   if(!mine)renderers.clear();
+  storyLodRenderers(renderers);
   std::vector<Ptr> drop;
   for(auto& [loader,pin]:lodPins){
    for(auto it=pin.renderers.begin();it!=pin.renderers.end();){
