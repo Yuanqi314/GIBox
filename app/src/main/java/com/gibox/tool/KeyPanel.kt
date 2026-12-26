@@ -133,17 +133,13 @@ private fun CycleRow(state: AppState, mod: Importer.Mod, entry: ModelManifest.Ke
             }
         })
     } else {
-        val items = remember(count, steps, entry.back) {
-            buildList {
-                addAll(0 until count)
-                if (steps && entry.back) add(-2)
-                if (steps) add(-1)
-            }
-        }
+        val stepCount = if (!steps) 0 else if (entry.back) 2 else 1
+        val total = count + stepCount
         ActionRow(title, summary, trailing = {
-            NumberedChipStrip(
-                items, ModelManifest.Key.selectedChoice(snapshot?.current, count),
+            IndexedChipStrip(
+                total, ModelManifest.Key.selectedChoice(snapshot?.current, count) ?: -1,
                 Modifier.widthIn(max = 184.dp), 0.dp,
+                optionAt = { if (it < count) it else it - total },
                 label = { when (it) { -2 -> "上一个"; -1 -> "下一个"; else -> it.toString() } },
             ) { index ->
                 if (index < 0) state.pressKey(mod, entry, index == -2)

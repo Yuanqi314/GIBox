@@ -124,10 +124,10 @@ class AppState private constructor(private val context: Context) {
     val appVersion: String = packageInfo(context.packageName)?.versionName ?: "?"
     var busy by mutableStateOf<String?>(null)
         private set
-    internal class BonePrompt(val name: String, val links: Long) {
+    internal class ConversionPrompt(val title: String, val message: String, val confirm: String) {
         val answer = CompletableDeferred<Boolean>()
     }
-    internal var bonePrompt by mutableStateOf<BonePrompt?>(null)
+    internal var conversionPrompt by mutableStateOf<ConversionPrompt?>(null)
         private set
     var prompt by mutableStateOf<Prompt?>(null)
     var notice by mutableStateOf<String?>(null)
@@ -297,27 +297,44 @@ class AppState private constructor(private val context: Context) {
                 .onFailure { AppLog.warning(pkg, LOGGER, "library-dependency-check ${it.message}") }
             return result to notes
         }
-        return ModelConverter.BoneReview().use { review ->
-            // Normal conversions publish under the same lock. Only a staged repair needs a UI round trip.
-            val (result, published) = shared.convert {
-                val built = job(review)
-                built to if (review.needsConfirmation()) null else publish(built)
-            }
-            if (published != null) return@use published
-            val confirmed = withContext(Dispatchers.Main) {
-                val question = BonePrompt(label(result.model.name), review.ignoredLinks())
-                bonePrompt = question
-                try { question.answer.await() } finally { bonePrompt = null }
-            }
-            if (!confirmed) return@use null
-            shared.convert {
-                review.accept()
-                AppLog.info(pkg, "converter", "bone-fallback ${result.model.name} 忽略 ${review.ignoredLinks()} 条越界关联")
-                publish(result)
+        suspend fun ask(question: ConversionPrompt) = withContext(Dispatchers.Main) {
+            conversionPrompt = question
+            try { question.answer.await() } finally { conversionPrompt = null }
+        }
+        // Never wait for a dialog while holding the shared model lock. A new review
+        // also discards any temporary bundle and bone counts from the previous attempt.
+        var approved = ModelConverter.STYLE_WARNING.toLong()
+        while (true) {
+            try {
+                return ModelConverter.BoneReview().use { review ->
+                    review.approvedStyles = approved
+                    val (result, published) = shared.convert {
+                        val built = job(review)
+                        built to if (review.needsConfirmation()) null else publish(built)
+                    }
+                    if (published != null) return@use published
+                    val confirmed = ask(ConversionPrompt(
+                        "是否忽略骨骼越界",
+                        "${label(result.model.name)} 已转换完成，共检测到 ${review.ignoredLinks()} 条越界关联，忽略可能导致模组显示异常 (请忽略由模组创建的额外模型) ",
+                        "忽略",
+                    ))
+                    if (!confirmed) return@use null
+                    shared.convert {
+                        review.accept()
+                        AppLog.info(pkg, "converter", "bone-fallback ${result.model.name} 忽略 ${review.ignoredLinks()} 条越界关联")
+                        publish(result)
+                    }
+                }
+            } catch (warning: ModelConverter.StyleWarning) {
+                if (!ask(ConversionPrompt(
+                    "款式组合较多",
+                    "${warning.iniName} 需要处理 ${warning.count} 种款式组合，可能耗时较长并占用大量内存。是否继续转换？",
+                    "继续转换",
+                ))) return null
+                approved = warning.count
             }
         }
     }
-
 
     // ---------------------------------------------------------------- navigation
     fun open(screen: Screen) { host.get()?.openPage(screen) }
@@ -895,7 +912,10 @@ class AppState private constructor(private val context: Context) {
         if (busy != null) return
         if (!storage) { needStorage(); return }
         val source = SafSource(context.contentResolver, uri, context.cacheDir)
+        // A style confirmation can replay conversion. Install the source archive only once.
+        var imported: File? = null
         convertJob(activate = true) { log, use3dm, review ->
+            imported?.let { return@convertJob Importer.convertAuto(it, modelsRoot, boneRoot, decoder, log, use3dm, review) }
             ConversionProgress.at("正在解压 MOD", 3)
             val pending = Importer.prepare(source, modsRoot, log)
             try {
@@ -913,6 +933,7 @@ class AppState private constructor(private val context: Context) {
                     ModLibrary.setOverride(pending, "name", name)
                     ModLibrary.setOverride(pending, "id", null)
                     val installed = Importer.commit(pending, modsRoot, name)
+                    imported = installed
                     Importer.convertAuto(installed, modelsRoot, boneRoot, decoder, log, use3dm, review)
                 }
             } finally { Importer.discard(pending) }

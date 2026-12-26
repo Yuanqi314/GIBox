@@ -48,7 +48,7 @@ public final class ModelManifest {
         /** Direct selection is safe when each position assigns the same complete set of variables. */
         public int directChoices(int runtimeCount) {
             if (!type.equals("cycle")) return 0;
-            if (runtimeCount >= 0) return runtimeCount <= 4096 ? runtimeCount : 0;
+            if (runtimeCount >= 0) return runtimeCount <= Integer.MAX_VALUE - 2 ? runtimeCount : 0; // room for both step actions
             return selectable() ? presets.size() : 0;
         }
         public boolean selectable() {
@@ -121,7 +121,7 @@ public final class ModelManifest {
             Map<String, Object> vo = Json.obj(v, "variants");
             for (Object x : Json.arr(vo.get("vars"), "variants.vars", 0, 16)) {
                 Map<String, Object> e = Json.obj(x, "variants.vars"); String n = Json.str(e.get("name"), "variants.vars.name", 64); Json.check(n.length() > 1 && n.startsWith("$") && !r.vars.containsKey(n), "款式变量：" + n);
-                List<Integer> values = new ArrayList<>(); for (Object k : Json.arr(e.get("values"), n, 1, 64)) values.add((int) Json.integer(k, n, -1000000, 1000000)); r.vars.put(n, values);
+                List<Integer> values = new ArrayList<>(); for (Object k : Json.arr(e.get("values"), n, 1, version == 1 ? 64 : Integer.MAX_VALUE)) values.add((int) Json.integer(k, n, -1000000, 1000000)); r.vars.put(n, values);
             }
             if (version >= 2) {
                 Map<String, Object> d = Json.obj(vo.get("default"), "variants.default");
@@ -142,7 +142,7 @@ public final class ModelManifest {
             Json.check(version >= 3, "replaceWhen 需要模型格式版本 3");
             Map<String, Object> g = Json.obj(gate, "replaceWhen");
             for (Object x : Json.arr(g.get("vars"), "replaceWhen.vars", 1, 16)) { String n = Json.str(x, "replaceWhen.vars", 64); Json.check(r.vars.containsKey(n) && !r.replaceVars.contains(n), "replaceWhen 变量：" + n); r.replaceVars.add(n); }
-            for (Object x : Json.arr(g.get("allow"), "replaceWhen.allow", 1, 4096)) {
+            for (Object x : Json.arr(g.get("allow"), "replaceWhen.allow", 1, Integer.MAX_VALUE)) {
                 List<Integer> row = new ArrayList<>(); List<?> a = Json.arr(x, "replaceWhen.allow", r.replaceVars.size(), r.replaceVars.size());
                 for (int i = 0; i < a.size(); i++) { int value = (int) Json.integer(a.get(i), "replaceWhen.allow", -1000000, 1000000); Json.check(r.vars.get(r.replaceVars.get(i)).contains(value), "replaceWhen 取值不在可选值里：" + r.replaceVars.get(i)); row.add(value); }
                 r.replaceAllow.add(row);

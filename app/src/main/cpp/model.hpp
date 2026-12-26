@@ -17,7 +17,7 @@
 #include <memory>
 namespace ms {
 namespace model {
-inline constexpr unsigned maxParts=64,maxBones=512,maxVertices=500000,maxIndices=15000000,maxDraws=64,maxSlot=64,maxMaterials=256,maxTexture=4096,maxCombos=32,maxVars=16,maxPartDraws=1024,maxAllow=4096;
+inline constexpr unsigned maxParts=64,maxBones=512,maxVertices=500000,maxIndices=15000000,maxDraws=64,maxSlot=64,maxMaterials=256,maxTexture=4096,maxCombos=32,maxVars=16,maxPartDraws=1024;
 inline constexpr uint64_t maxBlob=768ull*1024*1024;
 }
 
@@ -51,7 +51,12 @@ inline Variants variantsOf(const Json& o,unsigned version){Variants v;
  if(o.type==Json::Null){if(version==1)v.combos.push_back({});return v;}
  require(o.type==Json::Object,"variants 不是对象");
  for(auto& x:jarr(o,"vars",0,model::maxVars)){auto n=jstr(x,"name",64);require(n.size()>1&&n[0]=='$',"款式变量名无效："+n);for(auto& y:v.vars)require(y.first!=n,"款式变量重复："+n);
-  std::vector<int> values;for(auto& k:jarr(x,"values",1,64)){int value=jint(k,"款式变量取值");require(std::find(values.begin(),values.end(),value)==values.end(),"款式变量取值重复："+n);values.push_back(value);}v.vars.push_back({n,values});}
+  std::vector<int> values;std::set<int> unique;
+  for(auto& k:jarr(x,"values",1,version==1?64:SIZE_MAX)){
+   int value=jint(k,"款式变量取值");require(unique.insert(value).second,"款式变量取值重复："+n);values.push_back(value);
+  }
+  v.vars.emplace_back(n,std::move(values));
+ }
  auto assignment=[&](const Json& c,const char* what){require(c.type==Json::Object,std::string(what)+"不是对象");Assignment m;
   for(auto& kv:c.object){auto* values=valuesOf(v,kv.first);require(values!=nullptr,"款式变量未声明："+kv.first);int x=jint(kv.second,"款式变量取值");require(std::find(values->begin(),values->end(),x)!=values->end(),"款式变量取值未列出："+kv.first);m[kv.first]=x;}
   require(m.size()==v.vars.size(),std::string(what)+"须为每个变量赋值");return m;};
@@ -62,7 +67,8 @@ inline Variants variantsOf(const Json& o,unsigned version){Variants v;
 // Version 2 "when": declared variables, each once; tuples of their listed values.
 inline When whenOf(const Json& w,const Variants& v,const std::string& what){When out;if(w.type==Json::Null)return out;require(w.type==Json::Object,what+"：when 不是对象");
  for(auto& n:jarr(w,"vars",1,model::maxVars)){require(n.type==Json::String&&valuesOf(v,n.string)!=nullptr,what+"：when 引用了未声明的变量");require(std::find(out.vars.begin(),out.vars.end(),n.string)==out.vars.end(),what+"：when 中变量重复");out.vars.push_back(n.string);}
- for(auto& t:jarr(w,"allow",1,model::maxAllow)){require(t.type==Json::Array&&t.array.size()==out.vars.size(),what+"：when 的取值个数与变量数不符");std::vector<int> tuple;
+ // The manifest byte budget bounds the table. Validate every tuple against its declared domains.
+ for(auto& t:jarr(w,"allow",1,SIZE_MAX)){require(t.type==Json::Array&&t.array.size()==out.vars.size(),what+"：when 的取值个数与变量数不符");std::vector<int> tuple;
   for(size_t i=0;i<t.array.size();i++){int x=jint(t.array[i],what+" 的 when 取值");auto* values=valuesOf(v,out.vars[i]);require(std::find(values->begin(),values->end(),x)!=values->end(),what+"：when 中的取值未在变量中列出："+out.vars[i]);tuple.push_back(x);}
   out.allow.insert(tuple);}
  return out;}
@@ -436,7 +442,7 @@ inline LogicSpec logicOf(const Json& m,const std::string& dir,const AnimationSpe
   for(size_t i=0;i<frames.size();i++){require(jint(jfield(frames[i],"value"),"logic 帧值")==animation.frames[i].value,"logic：帧值与动画不符");l.choices.push_back(partsOf(jfield(frames[i],"draws"),"frame "+std::to_string(i)));}}
  else{
   require(!variants.vars.empty()||jbool(j,"static",false),"logic：仅用于动画或款式模型");
-  for(auto& v:jarr(j,"variants",1,variants.vars.empty()?1:model::maxAllow*variants.vars.size())){const auto& a=jfield(v,"assignment");require(a.type==Json::Object&&a.object.size()==variants.vars.size(),"logic：款式赋值无效");Assignment x;
+  for(auto& v:jarr(j,"variants",1,variants.vars.empty()?1:SIZE_MAX)){const auto& a=jfield(v,"assignment");require(a.type==Json::Object&&a.object.size()==variants.vars.size(),"logic：款式赋值无效");Assignment x;
    for(auto& var:variants.vars){const auto& n=a.at(var.first);int value=jint(n,"logic："+var.first);require(std::find(var.second.begin(),var.second.end(),value)!=var.second.end(),"logic："+var.first+" = "+std::to_string(value)+" 不是已转换的取值");x[var.first]=value;}
    l.assignments.push_back(x);l.choices.push_back(partsOf(jfield(v,"draws"),"outfit "+std::to_string(l.choices.size())));}}
  l.driven=jbool(j,"driven",false);require(!l.driven||(!animation.present()&&!variants.vars.empty()),"logic：driven 仅用于款式模型");

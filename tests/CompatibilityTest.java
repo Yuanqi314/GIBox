@@ -1144,7 +1144,7 @@ public final class CompatibilityTest {
         Process check=new ProcessBuilder(nativeChecker,out.getAbsolutePath()).inheritIO().start();ok(check.waitFor()==0,"the native driver picks every converted outfit of a driven model");
         // The live engine knows whether all columns are safe even when a package has stale metadata.
         ModelManifest.Key cycle=read.keys.get(0);
-        ok(cycle.directChoices(-1)==2&&cycle.directChoices(0)==0&&cycle.directChoices(3)==3&&cycle.directChoices(4097)==0,
+        ok(cycle.directChoices(-1)==2&&cycle.directChoices(0)==0&&cycle.directChoices(3)==3&&cycle.directChoices(4097)==4097&&cycle.directChoices(Integer.MAX_VALUE)==0,
             "live direct selection overrides stale choices, with a bounded count");
         ok(ModelManifest.Key.selectedChoice(null,2)==null&&ModelManifest.Key.selectedChoice(-1,2)==null
                 &&ModelManifest.Key.selectedChoice(-2,2)==null&&ModelManifest.Key.selectedChoice(0,0)==null,

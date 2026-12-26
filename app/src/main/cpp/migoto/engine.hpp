@@ -1096,7 +1096,7 @@ public:
  std::vector<KeyState> keyStates(){std::vector<KeyState> out;
   for(auto& k:keys){KeyState st;st.name=k.name;st.type=k.type;
    st.available=k.available;
-   if(directCycle(k)&&k.presets.size()<=4096)st.choices=int(k.presets.size());
+   if(directCycle(k)&&k.presets.size()<=size_t(INT32_MAX-2))st.choices=int(k.presets.size());
    if(k.type=="cycle"){if(k.current>=0&&size_t(k.current)<k.presets.size()&&matchesCurrent(k.presets[size_t(k.current)]))st.current=k.current;
     else for(size_t i=0;i<k.presets.size();i++)if(matchesCurrent(k.presets[i])){st.current=int(i);break;}
     if(st.current<0&&st.choices>1)st.current=varyingChoice(k);}

@@ -69,7 +69,7 @@ ControlState parseControl(const std::string& raw){
  for(auto& model:keys.object){require(model.second.type==Json::Array&&model.second.array.size()<=32,"按键列表无效");
   for(auto& k:model.second.array){require(k.type==Json::Object,"按键项无效");KeyPress x;x.seq=integerOf(k.at("seq"));auto file=integerOf(k.at("file"));require(x.seq>0&&file>=0&&file<64,"按键序号或文件无效");x.file=size_t(file);
    require(k.at("section").type==Json::String&&!k.at("section").string.empty()&&k.at("section").string.size()<=256,"按键段名无效");x.section=k.at("section").string;x.back=k.at("back").type==Json::Bool&&k.at("back").boolean;
-   if(k.at("select").type==Json::Number){auto i=integerOf(k.at("select"));require(i>=0&&i<4096,"按键 select 无效");x.select=int(i);}
+   if(k.at("select").type==Json::Number){auto i=integerOf(k.at("select"));require(i>=0&&i<INT32_MAX,"按键 select 无效");x.select=int(i);}
    if(k.at("hold").type==Json::String){require(k.at("hold").string=="down"||k.at("hold").string=="up","按键 hold 无效");x.hold=k.at("hold").string=="down"?1:2;}
    if(k.at("expires").type==Json::Number){auto until=integerOf(k.at("expires"));if(until>0)x.expires=uint64_t(until);}
    s.keys[model.first].push_back(x);}}

@@ -1685,6 +1685,15 @@ endif
  probe.frame(0.01);
  auto snapshot=probe.keyStates();
  CHECK(snapshot[0].available==1&&snapshot[1].available==0&&snapshot[1].choices==3);
+ {
+  std::string cycle="[Constants]\nglobal $style=0\n[KeyLarge]\ntype=cycle\nkey=5\n$style=0";
+  for(int i=1;i<=4096;++i)cycle+=","+std::to_string(i);
+  auto large=loaded({{"",cycle+"\n"}});
+  CHECK(large.keyStates().front().choices==4097);
+  CHECK(large.appKey(large.keys.front(),Engine::KeyInput::Select,4096,1));
+  large.frame(0);
+  CHECK(large.keyStates().front().current==4096);
+ }
  CHECK(probe.appSeq==41&&probe.appResult==Outcome::Blocked);
  CHECK(probe.appKey(probe.keys.front(),Engine::KeyInput::Press,-1,42));
  probe.frame(0.02);

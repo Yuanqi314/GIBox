@@ -20,6 +20,51 @@ public final class ConverterTest {
   byte[] rgba=b(24).putInt(2).putInt(2).putInt(0x01020304).putInt(0x05060708).putInt(0x090a0b0c).putInt(0x0d0e0f10).array();
   Fixtures.skeleton(bones,10000107,"Scene/Avatar_Girl_Catalyst_Citlali",new String[]{"Body"},new String[]{"BoneA"},Collections.singletonMap("Body",Fixtures.target("Body",23521,3,1)));
   List<File> outputs=new ArrayList<>(ModelConverter.convert(src,bones,dest,10000107,"",true,dds->rgba,new StringBuilder()));ok(outputs.size()==1,"variants stay in one folder");
+  // One linked group, two meshes and more than 4096 allowed rows for the first mesh.
+  {
+   File large=new File(root,"large");
+   String styles=ini.replace("[Constants]","[Constants]\nglobal persist $b = 0\nglobal persist $c = 0")
+       .replace("if $variant == 0","if $variant != 16 || $b != 16 || $c != 16")
+       .replace("else if $variant == 1","else");
+   for(String key:Arrays.asList("variant","b","c"))
+    styles+="[Key"+key+"]\ntype=cycle\nkey=5\n$"+key+" = 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16\n";
+   put(src,"mod.ini",styles);
+   ModelConverter.Options options=new ModelConverter.Options().variants(true);
+   try(ModelConverter.BoneReview review=new ModelConverter.BoneReview()){
+    options.review=review;
+    try{
+     ModelConverter.convert(src,bones,large,10000107,options,dds->rgba,new StringBuilder());
+     throw new AssertionError("large group did not prompt");
+    }catch(ModelConverter.StyleWarning warning){
+     ok(warning.count==4913&&!large.exists(),"prompt precedes installation");
+     review.approvedStyles=warning.count;
+    }
+    ModelConverter.convert(src,bones,large,10000107,options,dds->rgba,new StringBuilder());
+   }
+   Map<String,Integer> last=new HashMap<>(Fixtures.set("$variant",16));last.put("$b",16);last.put("$c",16);
+   ok(Fixtures.number(Json.obj(Fixtures.draws(large,0,last).get(0),"draw"),"start")==3,"last outfit survives confirmation");
+   outputs.add(large);
+   // The same threshold applies when a single cycle supplies every choice.
+   StringBuilder cycle=new StringBuilder(ini.replace("if $variant == 0","if $variant != 4096").replace("else if $variant == 1","else"))
+       .append("[KeyLong]\ntype=cycle\nkey=5\n$variant=0");
+   for(int i=1;i<=4096;i++)cycle.append(',').append(i);
+   File single=new File(root,"single");
+   put(src,"mod.ini",cycle+"\n");
+   try(ModelConverter.BoneReview review=new ModelConverter.BoneReview()){
+    options.review=review;
+    try{
+     ModelConverter.convert(src,bones,single,10000107,options,dds->rgba,new StringBuilder());
+     throw new AssertionError("long cycle did not prompt");
+    }catch(ModelConverter.StyleWarning warning){
+     ok(warning.count==4097&&!single.exists(),"long cycle count");
+     review.approvedStyles=warning.count;
+    }
+    ModelConverter.convert(src,bones,single,10000107,options,dds->rgba,new StringBuilder());
+   }
+   ok(ModelManifest.read(single).vars.get("$variant").size()==4097,"single cycle was truncated");
+   outputs.add(single);
+   put(src,"mod.ini",ini);
+  }
   ModelManifest mf=ModelManifest.read(dest);ok(mf.version==2&&mf.vars.get("$variant").equals(Arrays.asList(0,1))&&mf.combos.isEmpty()&&mf.defaults.get("$variant")==0&&Variants.read(dest).defaults.get("$variant")==0,"variants in model.json: "+mf.vars+" "+mf.combos);
   Map<String,Object> d1=Json.obj(Fixtures.draws(dest,0,Fixtures.set("$variant",1)).get(0),"draw");ok(Fixtures.number(d1,"start")==3&&Fixtures.number(d1,"count")==3&&"Material0".equals(d1.get("material")),"combo 1 uses the second index range");
   Map<String,Object> p0=Fixtures.part(dest,0);ok(Fixtures.number(Json.obj(p0.get("target"),"target"),"vertices")==23521&&mf.id==10000107&&mf.names.isEmpty()&&!mf.generation.isEmpty(),"target copied, generation written");

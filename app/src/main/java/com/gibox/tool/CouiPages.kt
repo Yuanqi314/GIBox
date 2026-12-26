@@ -31,7 +31,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
@@ -405,10 +404,18 @@ internal fun NumberedChipStrip(
     if (options.isEmpty()) return
 
     val choices = remember(options) { options.distinct() }
+    IndexedChipStrip(choices.size, choices.indexOfFirst { it == selected }, modifier, horizontalPadding, choices::get, label, select)
+}
+
+// Long INI cycles generate only the visible labels, without boxing every preset into a list.
+@Composable
+internal fun IndexedChipStrip(
+    count: Int, selectedIndex: Int, modifier: Modifier, horizontalPadding: Dp,
+    optionAt: (Int) -> Int, label: (Int) -> String, select: (Int) -> Unit,
+) {
     val colors = CouiTheme.colorScheme
-    val selectedIndex = choices.indexOfFirst { it == selected }
     val list = rememberLazyListState(initialFirstVisibleItemIndex = selectedIndex.coerceAtLeast(0))
-    LaunchedEffect(choices, selectedIndex) {
+    LaunchedEffect(count, selectedIndex) {
         if (selectedIndex < 0) return@LaunchedEffect
         val viewport = list.layoutInfo
         val item = viewport.visibleItemsInfo.firstOrNull { it.index == selectedIndex }
@@ -432,8 +439,9 @@ internal fun NumberedChipStrip(
             contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(choices, key = { it }) { option ->
-                val checked = option == selected
+            items(count, key = { optionAt(it) }) { index ->
+                val option = optionAt(index)
+                val checked = index == selectedIndex
                 if (Build.VERSION.SDK_INT >= 34 && backdrop != null) {
                     ChipTab(selected = checked, onClick = { select(option) }, label = label(option), backdrop = backdrop)
                 } else {
@@ -565,17 +573,17 @@ internal fun AppDialogs(state: AppState) {
         title = "重命名", placeholder = "名称", clearContentDescription = "清除名称", onDismissRequest = closeRename,
         confirmAction = primaryDialogAction("保存") { if (name != null) { closeRename(); state.rename(name, renameDraft.text) } },
         dismissAction = CouiDialogAction("取消", closeRename))
-    val question = state.bonePrompt
-    var lastQuestion by remember { mutableStateOf<AppState.BonePrompt?>(null) }
+    val question = state.conversionPrompt
+    var lastQuestion by remember { mutableStateOf<AppState.ConversionPrompt?>(null) }
     SideEffect { if (question != null) lastQuestion = question }
     (question ?: lastQuestion)?.let { review ->
         val cancel: () -> Unit = { review.answer.complete(false) }
         Dialog(
             visible = question != null, placement = CouiDialogPlacement.Center, material = dialogMaterial(),
-            title = "是否忽略骨骼越界",
-            message = "${review.name} 已转换完成，共检测到 ${review.links} 条越界关联，忽略可能导致模组显示异常 (请忽略由模组创建的额外模型) ",
+            title = review.title,
+            message = review.message,
             onDismissRequest = cancel,
-            confirmAction = primaryDialogAction("忽略") { review.answer.complete(true) },
+            confirmAction = primaryDialogAction(review.confirm) { review.answer.complete(true) },
             dismissAction = CouiDialogAction("取消", cancel),
         )
     }

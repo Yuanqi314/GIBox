@@ -228,9 +228,16 @@ public final class ModelConverter {
             // be old, disabled states or bounds; they must not add variants (Ayaka's key cycles $dress = 0,1,2, while old
             // ifs still test 3..7). A variable no key sets keeps the values its comparisons name.
             Map<String,TreeSet<Integer>> cycles=new LinkedHashMap<>();
+            // Validate each column iteratively. A repeated regex group can overflow the
+            // Java stack before a long cycle even reaches the style confirmation.
             for(Section s:sections.values())if(lower(s.name).startsWith("key"))
-                for(String l:s.lines){String[] a=kv(l);if(a==null||!vars.containsKey(a[0])||!a[1].matches("-?\\d+(?:\\s*,\\s*-?\\d+)*"))continue;
-                    TreeSet<Integer> values=cycles.computeIfAbsent(a[0],k->new TreeSet<>());for(String n:a[1].split(","))values.add(Integer.parseInt(n.trim()));}
+                for(String l:s.lines){
+                    String[] a=kv(l);if(a==null||!vars.containsKey(a[0]))continue;
+                    String[] cells=a[1].split(",",-1);
+                    if(!Arrays.stream(cells).allMatch(cell->cell.trim().matches("-?\\d+")))continue;
+                    TreeSet<Integer> values=cycles.computeIfAbsent(a[0],k->new TreeSet<>());
+                    for(String cell:cells)values.add(Integer.parseInt(cell.trim()));
+                }
             for(Section s:sections.values()){String n=lower(s.name);if(n.startsWith("key")||n.equals("constants"))continue;
                 for(String l:s.lines){String[] a=kv(l);if(a!=null&&cycles.containsKey(a[0])&&a[1].matches("-?\\d+"))cycles.get(a[0]).add(Integer.parseInt(a[1]));}}
             for(Map.Entry<String,TreeSet<Integer>> e:cycles.entrySet()){
@@ -834,10 +841,8 @@ public final class ModelConverter {
         }
         Resource face=null;boolean varies=false;
         Set<String> own=new TreeSet<>();for(Section s:ini.sections.values())if(lower(s.name).startsWith("textureoverride")&&faceSection(ini,s,new HashSet<>()))own.addAll(sectionVars(ini,s,new HashSet<>()));
-        List<Map<String,Integer>> assignments=new ArrayList<>(converted);
-        for(String k:own){TreeSet<Integer> values=ini.choices.get(k);if(values==null)continue;List<Map<String,Integer>> more=new ArrayList<>();
-            for(Map<String,Integer> a:assignments)for(int v:values){Map<String,Integer> b=new LinkedHashMap<>(a);b.put(k,v);more.add(b);}
-            check(more.size()<=MAX_ASSIGNMENTS,"脸部贴图条件的取值组合过多");assignments=more;}
+        own.retainAll(ini.choices.keySet());
+        List<Map<String,Integer>> assignments=expandedStyles(ini,converted,new ArrayList<>(own));
         for(int i=0;i<assignments.size();i++){Map<String,Integer> a=assignments.get(i);Resource f=faceTexture(ini,a,resources(ini,src,a));
             if(i==0)face=f;else varies|=!textureIdentity(face).equals(textureIdentity(f));}
         if(varies){log.append("脸部贴图随款式或动画帧变化，暂不导入，脸部保持游戏原版\n");return null;}
@@ -936,7 +941,52 @@ public final class ModelConverter {
         }
         return shader;
     }
-    static final int MAX_ASSIGNMENTS=4096;
+    // Warn before allocating the Cartesian product. A warning leaves the model lock
+    // before the app asks for consent, and never drops a variable from the package.
+    static final int STYLE_WARNING=4096;
+    public static final class StyleWarning extends RuntimeException {
+        public final String iniName;
+        public final long count;
+        StyleWarning(Ini ini,long count){
+            super("款式组合较多（"+count+" 种）");
+            this.iniName=ini.file.getParentFile().getName()+"/"+ini.file.getName();
+            this.count=count;
+        }
+    }
+    private static int styleCount(Ini ini,long count){
+        check(count>0&&count<Integer.MAX_VALUE,"款式组合数量超出索引范围");
+        if(ini.review!=null&&count>ini.review.approvedStyles)throw new StyleWarning(ini,count);
+        return (int)count;
+    }
+    private static long multiplyChoices(long count,int values){
+        check(values>0&&count<=(Integer.MAX_VALUE-1L)/values,"款式组合数量超出索引范围");
+        return count*values;
+    }
+    // Face and TexFx scans only need the current row. Avoid retaining a second
+    // full set of assignments while evaluating the material conditions.
+    private static List<Map<String,Integer>> expandedStyles(Ini ini,List<Map<String,Integer>> base,List<String> names){
+        if(names.isEmpty()||base.isEmpty())return base;
+        List<List<Integer>> choices=new ArrayList<>();
+        long total=base.size();
+        for(String name:names){
+            TreeSet<Integer> values=ini.choices.get(name);
+            total=multiplyChoices(total,values.size());
+            choices.add(new ArrayList<>(values));
+        }
+        int count=styleCount(ini,total),stride=count/base.size();
+        return new AbstractList<Map<String,Integer>>(){
+            public int size(){return count;}
+            public Map<String,Integer> get(int index){
+                Map<String,Integer> row=new LinkedHashMap<>(base.get(index/stride));
+                for(int i=names.size()-1;i>=0;i--){
+                    List<Integer> values=choices.get(i);
+                    row.put(names.get(i),values.get(index%values.size()));
+                    index/=values.size();
+                }
+                return row;
+            }
+        };
+    }
     private static final Pattern CONDITION_VAR=Pattern.compile("\\$[a-z_][a-z0-9_]*");
     private static boolean controlSection(String name){String n=lower(name);return n.startsWith("key")||n.equals("present")||n.equals("constants");}
     /** Only commands reached by model overrides/resources affect imported geometry. PC mouse/menu helpers do not. */
@@ -1049,7 +1099,7 @@ public final class ModelConverter {
         Variation(Ini ini,List<String> names,List<List<Integer>> groups){this.ini=ini;this.names=names;this.groups=groups;for(String k:names)values.add(new ArrayList<>(ini.choices.get(k)));
             runs.add(new LinkedHashMap<>(ini.vars));runOf.add(new int[]{-1,0});runAt=new int[groups.size()][];
             for(int g=0;g<groups.size();g++){int n=size(g),d=local(g,ini.vars);runAt[g]=new int[n];for(int i=0;i<n;i++){if(i==d)continue;runAt[g][i]=runs.size();runs.add(assignment(g,i));runOf.add(new int[]{g,i});}}}
-        int size(int g){long t=1;for(int v:groups.get(g)){t*=values.get(v).size();if(t>Integer.MAX_VALUE/2)return Integer.MAX_VALUE/2;}return (int)t;}
+        int size(int g){long t=1;for(int v:groups.get(g))t=multiplyChoices(t,values.get(v).size());return (int)t;}
         /** Value index of the k-th variable of group g in local assignment i (the group's first variable changes slowest). */
         int digit(int g,int i,int k){List<Integer> vs=groups.get(g);int stride=1;for(int j=vs.size()-1;j>k;j--)stride*=values.get(vs.get(j)).size();return i/stride%values.get(vs.get(k)).size();}
         int local(int g,Map<String,Integer> a){List<Integer> vs=groups.get(g);int i=0;for(int k=0;k<vs.size();k++){int v=vs.get(k);i=i*values.get(v).size()+values.get(v).indexOf(a.get(names.get(v)));}return i;}
@@ -1190,6 +1240,7 @@ public final class ModelConverter {
     /** Per import, including all members of a bundle. A lossy result stays outside the live model
      * until confirmed. Do not hold the shared library lock while the user is deciding. */
     public static final class BoneReview implements AutoCloseable {
+        long approvedStyles=STYLE_WARNING;
         private long links;
         private File pending, destination;
         private boolean replace;
@@ -2610,28 +2661,9 @@ public final class ModelConverter {
         return Collections.emptyList();
     }
 
-    private static List<Map<String,Integer>> transparencyAssignments(Variation variation,StringBuilder log){
-        int count=1;
-        for(List<Integer> values:variation.values){
-            if(count>MAX_ASSIGNMENTS/values.size()){
-                log.append("TexFx 透明资源只采集款式分组中的组合：全部变量组合超过 ").append(MAX_ASSIGNMENTS).append('\n');
-                return variation.runs;
-            }
-            count*=values.size();
-        }
-        if(count==variation.runs.size())return variation.runs;
-        List<Map<String,Integer>> assignments=new ArrayList<>(count);
-        for(int i=0;i<count;i++){
-            Map<String,Integer> assignment=new LinkedHashMap<>(variation.ini.vars);
-            int number=i;
-            for(int v=variation.names.size()-1;v>=0;--v){
-                List<Integer> values=variation.values.get(v);
-                assignment.put(variation.names.get(v),values.get(number%values.size()));
-                number/=values.size();
-            }
-            assignments.add(assignment);
-        }
-        return assignments;
+    private static List<Map<String,Integer>> transparencyAssignments(Variation variation){
+        if(variation.groups.size()<=1)return variation.runs;
+        return expandedStyles(variation.ini,Collections.singletonList(variation.ini.vars),variation.names);
     }
 
     private static void packTransparency(Ini ini,File src,Build b,List<Map<String,Integer>> kept,Variation variation,
@@ -2676,9 +2708,10 @@ public final class ModelConverter {
             replay.resources=resources(ini,src,variation==null?kept.get(0):variation.runs.get(0));
             probeTransparency(ini,replay.layout,replay.resources,mapping,diagnostics);
             if(replay.layout.firstDraw.isEmpty()&&replay.layout.probes.isEmpty())return null;
-            replay.frames=coreDrawsOf(replay.layout,variation==null?kept:transparencyAssignments(variation,log),core,files,
+            replay.frames=coreDrawsOf(replay.layout,variation==null?kept:transparencyAssignments(variation),core,files,
                                      diagnostics,variation==null?replay.textures:null);
-        }catch(Exception ex){
+        }catch(StyleWarning warning){throw warning;}
+        catch(Exception ex){
             log.append("TexFx 独立透明资源未打包：").append(ex.getMessage()).append('\n');return null;
         }
         Map<String,Map<String,Object>> streams=new HashMap<>();
@@ -4098,12 +4131,18 @@ public final class ModelConverter {
         };
         Variation var;String[] sig;Random rnd=new Random(1);
         // Groups that turn out to affect each other (two of them changed together draw something else than each changed
-        // alone predicts) are merged and checked again; a group too large to enumerate keeps its initial values.
+        // alone predicts) are merged and checked again, including the size of the merged group.
         while(true){
             List<String> names=new ArrayList<>();List<List<Integer>> groups=new ArrayList<>();
-            for(Iterator<List<String>> it=named.iterator();it.hasNext();){List<String> gr=it.next();long t=1;for(String v:gr){t*=ini.choices.get(v).size();if(t>MAX_ASSIGNMENTS)break;}
-                if(t>MAX_ASSIGNMENTS){log.append(gr.size()).append(" 个关联变量至少有 ").append(t).append(" 种组合，超过 ").append(MAX_ASSIGNMENTS).append("，转换只用初始值").append('\n');it.remove();continue;}
+            long runs=1;
+            for(List<String> gr:named){
+                long count=1;
+                for(String v:gr)count=multiplyChoices(count,ini.choices.get(v).size());
+                runs+=count-1;
                 List<Integer> idx=new ArrayList<>();for(String v:gr){idx.add(names.size());names.add(v);}groups.add(idx);}
+            styleCount(ini,runs);
+            // Every retained run needs a variable map, signature and lookup entries.
+            check(runs<=Runtime.getRuntime().maxMemory()/(128L+32L*ini.vars.size()),"当前可用内存不足以展开 "+runs+" 种款式组合");
             var=new Variation(ini,names,groups);sig=new String[var.runs.size()];for(int i=0;i<sig.length;i++)sig[i]=sigOf0.of(var.runs.get(i));
             if(groups.size()<2)break;
             int[] bad=null;int pairs=0;
