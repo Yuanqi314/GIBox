@@ -60,6 +60,27 @@ public final class SharedModsTest {
   menu=doc(global);menu.put("selected",Collections.emptyList());menu.put("gameMenuKeySeq",99);menu.put("keySeq",99);
   put(global,"control.json",Json.write(menu));reopened.initialize("cn");
   ok(doc(cn).get("selected").equals(Collections.singletonList("B"))&&!doc(cn).containsKey("gameMenuKeySeq"),"key-only input overwrote shared selection");
+  // Confirm against a stale list. Another client or a conversion finishing while the
+  // dialog was visible must protect the shared source, including broken manifests.
+  File library=new File(files,"library");
+  String ini="[TextureOverrideTest]\nhash = 12345678\n";
+  for(String name:Arrays.asList("Pending","Cached","OtherClient","Late","Broken","DISABLED Example"))
+      put(library,name+"/main.ini",ini);
+  put(library,"Library/main.ini","namespace = Lib\n[CommandListFix]\nx = 1\n");
+  put(library,"Notes/readme.txt","not a mod");
+  put(cn,"models/Broken/model.json","invalid");
+  put(base,"external/untouched.txt","keep");
+  Files.createSymbolicLink(new File(library,"Pending/link").toPath(),new File(base,"external").toPath());
+  List<Importer.Mod> candidates=Importer.list(library,new File(cn,"models"));
+  put(files,"converted/Cached/model.json","{}");
+  put(global,"models/otherclient/texture.json","{}");
+  put(cn,"models/Late/model.json","{}");
+  put(library,"AfterPrompt/main.ini",ini);
+  List<String> removed=reopened.deleteUnconverted("cn",library,candidates);
+  ok(removed.equals(Collections.singletonList("Pending")),"wrong cleanup set: "+removed);
+  ok(!new File(library,"Pending").exists()&&new File(library,"AfterPrompt/main.ini").isFile()
+      &&text(base,"external/untouched.txt").equals("keep")&&!new File(files,"converted-deleted/Pending").exists(),"unsafe source cleanup");
+  ok(reopened.deleteUnconverted("cn",library,candidates).isEmpty(),"cleanup was not idempotent");
   ModelConverter.remove(base);System.out.println("Shared mods: PASS (one payload, migration and backups, global switches/variants/key events, local diagnostics and mappings, late-installed client, deletion)");
  }
 }

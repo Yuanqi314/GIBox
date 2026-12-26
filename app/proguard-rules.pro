@@ -25,5 +25,5 @@
 
 # The game loads this view only after the startup preference was enabled.
 -keep class com.gibox.tool.GameMenu {
-    public static void install(android.app.Activity, java.lang.String);
+    public static java.util.function.Consumer install(android.app.Activity, java.lang.String);
 }

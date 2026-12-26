@@ -1109,6 +1109,37 @@ class AppState private constructor(private val context: Context) {
     /** "冷花幽露" for a skin's prefab, "原皮" for the original, "" for none. */
     fun outfitLabel(prefab: String): String = Outfits.current().label(prefab)
 
+    fun confirmDeleteUnconverted() {
+        if (busy != null) return
+        val pkg = game
+        // Snapshot the displayed library, not the asynchronous pending count. Recheck
+        // every candidate under the conversion lock after the destructive confirmation.
+        val candidates = mods.filter { it.source != null && !it.converted }
+        prompt = Prompt(
+            title = "是否要进行此操作", text = "此操作不可撤销",
+            confirm = "删除", dismiss = "取消", destructive = true,
+            onConfirm = {
+                if (pkg != game) return@Prompt
+                if (!hasStorage()) { needStorage(); return@Prompt }
+                work("删除未转换模组", "正在检查并删除未转换的模组…", { _ ->
+                    val removed = configureShared(pkg).deleteUnconverted(pkg, modsRoot, candidates)
+                    val savedLabels = Labels.read(labelsFile)
+                    for (name in removed) {
+                        if (name in savedLabels) Labels.set(labelsFile, name, null)
+                        if (Control.selected(pkg, name)) Control.disable(pkg, name)
+                    }
+                    AppLog.info(pkg, LOGGER, "mod-delete-unconverted count=${removed.size}")
+                    removed.size
+                }) { count ->
+                    folderScan?.cancel()
+                    unconverted = emptyList()
+                    refreshInBackground()
+                    prompt = Prompt("清理完成", if (count == 0) "没有待删除的未转换模组。" else "已删除 $count 个未转换模组。")
+                }
+            },
+        )
+    }
+
     fun delete(mod: Importer.Mod) {
         prompt = Prompt(
             title = "删除 ${label(mod.name)}", text = "删除这份 MOD 和它的所有转换结果？导入时选择的原文件会保留。",

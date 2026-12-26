@@ -4,9 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.LinearGradient
 import android.graphics.Paint
-import android.graphics.Shader
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -20,7 +18,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.*
-import java.lang.ref.WeakReference
+import java.util.function.Consumer
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.LinkedBlockingQueue
@@ -32,7 +30,6 @@ import kotlin.math.roundToInt
  * this window to us, leaving the game's input callback and INI menus intact. */
 internal class GameMenu private constructor(private val activity: Activity, private val apk: String) {
     companion object {
-        private val windows = WeakHashMap<Activity, WeakReference<GameMenu>>()
         private const val MATCH = -1
         private const val WRAP = -2
         private const val DEFAULT_SCALE = 0.90f
@@ -48,11 +45,10 @@ internal class GameMenu private constructor(private val activity: Activity, priv
         }
         private val controls by lazy { worker() }
 
-        @JvmStatic fun install(activity: Activity, apk: String) {
-            if (activity.isDestroyed || windows[activity]?.get() != null) return
+        @JvmStatic fun install(activity: Activity, apk: String): Consumer<Boolean> {
             val menu = GameMenu(activity, apk)
-            windows[activity] = WeakReference(menu)
             menu.attach()
+            return Consumer { visible -> menu.setVisible(visible) }
         }
     }
 
@@ -73,8 +69,6 @@ internal class GameMenu private constructor(private val activity: Activity, priv
     private var top = 0
     private var width = 0
     private var height = 0
-    private var xRatio = 0.03f
-    private var yRatio = 0.31f
     private var open = false
     @Volatile private var revision = 0
     private var group: Int? = null
@@ -96,15 +90,20 @@ internal class GameMenu private constructor(private val activity: Activity, priv
                 decor.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
                 decor.removeOnLayoutChangeListener(listener)
                 decor.removeOnAttachStateChangeListener(this)
-                windows.remove(activity)
-                dismiss()
+                setVisible(false)
             }
         })
-        decor.post { resize() }
+    }
+
+    private fun setVisible(visible: Boolean) {
+        open = visible
+        if (visible) {
+            if (!popup.isShowing) resize()
+        } else if (panel != null || popup.isShowing) dismiss()
     }
 
     private fun resize() {
-        if (!decor.isAttachedToWindow || activity.isDestroyed || activity.isFinishing) return
+        if (!open || !decor.isAttachedToWindow || activity.isDestroyed || activity.isFinishing) return
         val safe = decor.rootWindowInsets?.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
         val pos = IntArray(2)
         decor.getLocationOnScreen(pos)
@@ -115,7 +114,7 @@ internal class GameMenu private constructor(private val activity: Activity, priv
         if (w <= 0 || h <= 0 || (popup.isShowing && w == width && h == height && x == left && y == top)) return
         left = x; top = y; width = w; height = h
         unit = minOf(decor.resources.displayMetrics.density, minOf(w, h) / 330f)
-        show(open)
+        show()
     }
 
     private fun dismiss() {
@@ -126,24 +125,18 @@ internal class GameMenu private constructor(private val activity: Activity, priv
         popup.contentView = null
     }
 
-    private fun show(expanded: Boolean) {
+    private fun show() {
         dismiss()
-        open = expanded
-        if (!decor.isAttachedToWindow || activity.isDestroyed || activity.isFinishing) return
-        val side = px(34)
         try {
-            val window = if (expanded) {
-                val w = (width * 0.78f).roundToInt().coerceIn(px(530), px(720)).coerceAtMost((width * 0.90f).roundToInt())
-                val h = (height * 0.80f).roundToInt().coerceAtMost(px(470))
-                val content = Panel(w).also { panel = it }.build()
-                ScaledPanel(content, w, h)
-            } else null
-            popup.contentView = window ?: launcher()
-            popup.width = window?.scaledWidth ?: side
-            popup.height = window?.scaledHeight ?: side
+            val w = (width * 0.78f).roundToInt().coerceIn(px(530), px(720)).coerceAtMost((width * 0.90f).roundToInt())
+            val h = (height * 0.80f).roundToInt().coerceAtMost(px(470))
+            val content = Panel(w).also { panel = it }.build()
+            val window = ScaledPanel(content, w, h)
+            popup.contentView = window
+            popup.width = window.scaledWidth
+            popup.height = window.scaledHeight
             popup.showAtLocation(decor, Gravity.TOP or Gravity.LEFT,
-                left + if (expanded) (width - popup.width) / 2 else (xRatio * (width - side)).roundToInt(),
-                top + if (expanded) (height - popup.height) / 2 else (yRatio * (height - side)).roundToInt())
+                left + (width - popup.width) / 2, top + (height - popup.height) / 2)
             panel?.load()
         } catch (e: RuntimeException) {
             android.util.Log.w("GIBox", "游戏窗口暂时不可用", e)
@@ -230,37 +223,6 @@ internal class GameMenu private constructor(private val activity: Activity, priv
         }
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun launcher() = label("GI", 15, WHITE, true).apply {
-        contentDescription = "打开模组管理，拖动可移动"
-        gravity = Gravity.CENTER
-        typeface = Typeface.DEFAULT_BOLD
-        background = tile(0xeb294a7a.toInt(), line)
-        setOnClickListener { show(true) }
-        var dx = 0f; var dy = 0f
-        var startX = 0f; var startY = 0f
-        var dragging = false
-        setOnTouchListener { button, e ->
-            when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    startX = e.rawX; startY = e.rawY; dx = e.x; dy = e.y; dragging = false
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (kotlin.math.abs(e.rawX - startX) + kotlin.math.abs(e.rawY - startY) > px(6)) dragging = true
-                    if (dragging) {
-                        val w = (this@GameMenu.width - button.width).coerceAtLeast(1)
-                        val h = (this@GameMenu.height - button.height).coerceAtLeast(1)
-                        xRatio = ((e.rawX - dx - this@GameMenu.left) / w).coerceIn(0f, 1f)
-                        yRatio = ((e.rawY - dy - this@GameMenu.top) / h).coerceIn(0f, 1f)
-                        popup.update(this@GameMenu.left + (xRatio*w).roundToInt(), this@GameMenu.top + (yRatio*h).roundToInt(), -1, -1)
-                    }
-                }
-                MotionEvent.ACTION_UP -> if (!dragging) button.performClick()
-            }
-            true
-        }
-    }
-
     private fun tile(fill: Int, border: Int = line) = GradientDrawable().apply {
         setColor(fill)
         setStroke(px(1), border)
@@ -312,7 +274,7 @@ internal class GameMenu private constructor(private val activity: Activity, priv
         @Volatile private var detailsId = 0
         private var release: (() -> Unit)? = null
         private val master = action("模组总开关") { edit { data.save(null) { it.put("enabled", !it.optBoolean("enabled")) } } }
-        private val title = label("模组管理", 12).apply { setSingleLine(); ellipsize = TextUtils.TruncateAt.END }
+        private val title = label("", 11, muted).apply { setSingleLine(); ellipsize = TextUtils.TruncateAt.END }
         private val avatars = GridView(activity)
         private val list = box()
         private val info = box()
@@ -351,16 +313,10 @@ internal class GameMenu private constructor(private val activity: Activity, priv
             item(box(true).apply {
                 setBackgroundColor(0x50000000)
                 setPadding(px(7), 0, 0, 0)
-                item(label("GIBox", 17, WHITE, true).apply {
-                    setTypeface(Typeface.DEFAULT, Typeface.BOLD_ITALIC)
-                    setPadding(0, 0, px(3), 0)
-                    paint.shader = LinearGradient(0f, 0f, paint.measureText("GIBox"), 0f,
-                        intArrayOf(0xff48eaff.toInt(), accent, 0xffeb709f.toInt()), null, Shader.TileMode.CLAMP)
-                }, WRAP, MATCH)
-                if (!narrow) item(title, 0, MATCH, 1f, 10) else item(View(activity), 0, 1, 1f)
+                item(title, 0, MATCH, 1f)
                 item(master, WRAP, MATCH, gap = 3)
                 item(action("刷新") { load() }, WRAP, MATCH, gap = 3)
-                item(action("×") { show(false) }.apply {
+                item(action("×") { setVisible(false) }.apply {
                     contentDescription = "收起管理页"
                     setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, px(16).toFloat())
                 }, px(26), MATCH, gap = 3)
@@ -488,7 +444,7 @@ internal class GameMenu private constructor(private val activity: Activity, priv
             val rows = visible.filter { group in it.ids }
             val current = rows.find { it.name == focus } ?: rows.firstOrNull { it.name in names } ?: rows.firstOrNull()
             focus = current?.name
-            title.text = "模组管理    /    " + groups.size + " 角色    ·    " + visible.size + " 模组"
+            title.text = "${groups.size} 角色  ·  ${visible.size} 模组"
             master.text = if (enabled) "总开关  ·  开" else "总开关  ·  关"
             master.setTextColor(if (enabled) accent else muted)
             filter.text = if (filtered) "仅已选" else "全部"

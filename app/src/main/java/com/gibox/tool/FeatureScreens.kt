@@ -148,7 +148,7 @@ internal fun AccessibilityScreen(state: AppState, target: String?) {
         Group {
             ToggleRow("隐藏用户UID", values[0], modifier = focusRow("隐藏用户UID", target), change = state::setHideUid)
             Divider()
-            ToggleRow("游戏内模组管理", state.gameMenu(), "重启游戏后生效。点悬浮按钮管理模组，角色头像已内置，离线可用。",
+            ToggleRow("游戏内模组管理", state.gameMenu(), "重启游戏后生效。游戏内按音量加打开，音量减隐藏。开启后音量键不再调节音量。",
                 modifier = focusRow("游戏内模组管理", target), change = state::setGameMenu)
             Divider()
             ToggleRow("随身合成台", values[1], "在游戏右上角显示合成台图标", modifier = focusRow("随身合成台", target), change = state::setSynthesisButton)
@@ -176,6 +176,9 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             Divider()
             ActionRow("打开骨骼库文件夹", showNext = true,
                 modifier = focusRow("打开骨骼库文件夹", target)) { state.openFolder(state.boneRoot) }
+            Divider()
+            ActionRow("删除所有未转换的模组", "清理共享 Mods 文件夹中待转换的模组，保留已转换的模组和公共库",
+                modifier = focusRow("删除所有未转换的模组", target), click = state::confirmDeleteUnconverted)
             Divider()
             SceneDistanceRow(state, target)
             Divider()

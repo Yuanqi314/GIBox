@@ -13,34 +13,39 @@ import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.function.Consumer;
 
 /** Observes input in the game window and owns gestures that begin within a drawn INI menu. */
 final class GameInput implements InvocationHandler {
-    // A single snapshot per game process. Loader can finish on either side
-    // of Activity.onResume. Never resolve the optional UI while disabled.
-    private static Boolean menuEnabled;
-    private static String menuApk;
-    private static java.lang.ref.WeakReference<Activity> waiting;
-    static synchronized void configureMenu(String pkg, String apk) {
-        if (menuEnabled != null) return;
-        menuEnabled = Control.load(pkg).optBoolean("gameMenu", false);
-        if (menuEnabled) menuApk = apk;
-        Activity activity = waiting == null ? null : waiting.get();
-        waiting = null;
-        if (menuEnabled && activity != null) activity.runOnUiThread(() -> attachMenu(activity));
+    // Publish the startup setting to the window thread. Resolve the optional UI only
+    // on the first volume-up press, even when the game resumes before Loader finishes.
+    private static volatile String menuApk;
+    static void configureMenu(String pkg, String apk) {
+        menuApk = Control.load(pkg).optBoolean("gameMenu", false) ? apk : null;
     }
-    private static synchronized void menuWindow(Activity activity) {
-        if (menuEnabled == null) waiting = new java.lang.ref.WeakReference<>(activity);
-        else if (menuEnabled) attachMenu(activity);
-    }
-    private static void attachMenu(Activity activity) {
+
+    private final Activity activity;
+    private Consumer<Boolean> menu;
+
+    @SuppressWarnings("unchecked")
+    private boolean menuKey(KeyEvent key) {
+        int code = key.getKeyCode();
+        if (code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN) return false;
+        // Own both edges so a release cannot change the system volume or trigger an INI key.
+        if (key.getAction() != KeyEvent.ACTION_DOWN || key.getRepeatCount() != 0) return true;
+        boolean show = code == KeyEvent.KEYCODE_VOLUME_UP;
         try {
-            if (!activity.isFinishing()) Class.forName("com.gibox.tool.GameMenu")
-                    .getMethod("install", Activity.class, String.class).invoke(null, activity, menuApk);
+            if (show && menu == null && !activity.isFinishing()) {
+                menu = (Consumer<Boolean>) Class.forName("com.gibox.tool.GameMenu")
+                        .getMethod("install", Activity.class, String.class).invoke(null, activity, menuApk);
+            }
+            if (menu != null) menu.accept(show);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
             Log.e("GIBox", "游戏内模组管理加载失败", error);
         }
+        return true;
     }
+
     private final Window.Callback delegate;
     private final View decor;
     private final int[] origin = new int[2];
@@ -50,7 +55,8 @@ final class GameInput implements InvocationHandler {
     private boolean touchOwned;
     private boolean mouseOwned;
 
-    private GameInput(Window.Callback delegate, View decor) {
+    private GameInput(Activity activity, Window.Callback delegate, View decor) {
+        this.activity = activity;
         this.delegate = delegate;
         this.decor = decor;
     }
@@ -58,7 +64,6 @@ final class GameInput implements InvocationHandler {
     static void install(Activity activity) {
         try {
             attach(activity);
-            menuWindow(activity);
         } catch (RuntimeException | LinkageError error) {
             Log.e("GIBox", "无法连接游戏窗口输入", error);
         }
@@ -71,7 +76,7 @@ final class GameInput implements InvocationHandler {
         if (original == null || (Proxy.isProxyClass(original.getClass())
                 && Proxy.getInvocationHandler(original) instanceof GameInput)) return;
         View decor = window.getDecorView();
-        GameInput input = new GameInput(original, decor);
+        GameInput input = new GameInput(activity, original, decor);
         window.setCallback((Window.Callback) Proxy.newProxyInstance(Window.Callback.class.getClassLoader(),
                 new Class<?>[]{Window.Callback.class}, input));
         if (NativeBridge.inputReady()) NativeBridge.inputReset();
@@ -90,6 +95,7 @@ final class GameInput implements InvocationHandler {
     }
 
     @Override public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+        if (menuApk != null && method.getName().equals("dispatchKeyEvent") && menuKey((KeyEvent) args[0])) return true;
         if (NativeBridge.inputReady()) {
             switch (method.getName()) {
                 case "dispatchKeyEvent":

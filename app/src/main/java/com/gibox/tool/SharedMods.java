@@ -172,5 +172,44 @@ public final class SharedMods {
         }
         return changed;
     }}
+    // An absent deployment on this client does not imply that the shared source is
+    // unconverted. Protect other clients, cached conversions and unreadable manifests.
+    private static void collectConversions(File dir, Set<String> names) throws IOException {
+        if (Files.notExists(dir.toPath())) return;
+        File[] entries = dir.listFiles();
+        if (entries == null) throw new IOException("无法检查转换目录：" + dir);
+        for (File entry : entries) if (payload(entry)) names.add(entry.getName());
+    }
+
+    public List<String> deleteUnconverted(String pkg, File library, List<Importer.Mod> candidates) throws Exception {
+        synchronized (modelLock) {
+            Set<String> converted = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            collectConversions(cache, converted);
+            for (File game : games.values()) collectConversions(new File(game, "models"), converted);
+            File local = new File(root(pkg), "models");
+            List<String> removed = new ArrayList<>();
+            for (Importer.Mod mod : candidates) {
+                File source = mod.source;
+                if (source == null || !library.equals(source.getParentFile()) || converted.contains(mod.name)
+                        || !Importer.pendingConversion(mod, local)) continue;
+                // Delete only the source tree. Never follow links or create a shared deletion
+                // marker that could erase a later conversion during synchronization.
+                Files.walkFileTree(source.toPath(), new SimpleFileVisitor<Path>() {
+                    @Override public FileVisitResult visitFile(Path file, java.nio.file.attribute.BasicFileAttributes attrs) throws IOException {
+                        Files.delete(file);
+                        return FileVisitResult.CONTINUE;
+                    }
+                    @Override public FileVisitResult postVisitDirectory(Path dir, IOException failure) throws IOException {
+                        if (failure != null) throw failure;
+                        Files.delete(dir);
+                        return FileVisitResult.CONTINUE;
+                    }
+                });
+                removed.add(mod.name);
+            }
+            return removed;
+        }
+    }
+
     public void delete(String n)throws Exception{synchronized(modelLock){name(n);write(new File(deleted,n),"deleted");ModelConverter.remove(new File(cache,n));for(String pkg:games.keySet())Importer.deleteModel(n,new File(root(pkg),"models"));}}
 }
