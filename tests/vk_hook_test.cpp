@@ -403,6 +403,62 @@ OpFunctionEnd
  const Module rebuilt(patched,"main",SpvExecutionModelVertex);
  assert(rebuilt.instructions[rebuilt.builtinStores(SpvBuiltInPosition).front()][2]!=from&&tools.Validate(patched));
 }
+static void pointProbeVertexTrial(){
+ spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+ const std::string vertex=R"spv(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %out
+OpDecorate %block Block
+OpMemberDecorate %block 0 BuiltIn Position
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%float = OpTypeFloat 32
+%vec = OpTypeVector %float 4
+%block = OpTypeStruct %vec
+%ptr = OpTypePointer Output %block
+%vector = OpTypePointer Output %vec
+%scalar = OpTypePointer Output %float
+%uint = OpTypeInt 32 0
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%y = OpConstant %float 0.375
+%w = OpConstant %float 1
+%clip = OpConstantComposite %vec %w %y %w %w
+%out = OpVariable %ptr Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%position = OpAccessChain %vector %out %zero
+OpStore %position %clip
+%src = OpAccessChain %scalar %out %zero %one
+%read = OpLoad %float %src
+%negated = OpFNegate %float %read
+%dst = OpAccessChain %scalar %out %zero %one
+OpStore %dst %negated
+OpReturn
+OpFunctionEnd
+)spv";
+ auto assemble=[&](const std::string& text){
+  std::vector<uint32_t> code;
+  assert(tools.Assemble(text,&code)&&tools.Validate(code));
+  return code;
+ };
+ const auto native=assemble(vertex);
+ auto expected=vertex;
+ expected.replace(expected.rfind("%negated"),8,"%read");
+ const auto probe=customShader::pointProbeVertex(native,"main");
+ assert(probe==assemble(expected)&&native==assemble(vertex));
+ assert(customShader::pointProbeVertex(probe,"main").empty());
+ auto other=vertex;
+ other.replace(other.find("BuiltIn Position"),16,"Location 0");
+ assert(customShader::pointProbeVertex(assemble(other),"main").empty());
+ auto x=vertex;
+ x.replace(x.rfind("%one"),4,"%zero");
+ assert(customShader::pointProbeVertex(assemble(x),"main").empty());
+ x.replace(x.rfind("%one"),4,"%zero");
+ assert(customShader::pointProbeVertex(assemble(x),"main").empty());
+ std::cout<<"Vulkan point probe VS: PASS (clip Y restored, unrelated outputs and axes preserved)\n";
+}
 static void materialCutoutTrial(){
  using namespace customShader::regex;
  const std::string fragment=R"spv(
@@ -7494,7 +7550,7 @@ int main(){
  std::cout<<"Vulkan install diagnostics: PASS (log levels, gap scan, fallback, errno, partial failure)\n";
 #ifdef GIBOX_VK_TINT
 #ifdef GIBOX_VK_SPIRV_VALIDATION
- proceduralPanelTrial();imageArgumentTrial();publicShaderProofTrial();vertexRegexModuleTrial();
+ proceduralPanelTrial();imageArgumentTrial();publicShaderProofTrial();vertexRegexModuleTrial();pointProbeVertexTrial();
  materialCutoutTrial();
 #endif
  blendOrderTrial();

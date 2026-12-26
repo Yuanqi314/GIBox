@@ -985,6 +985,40 @@ inline void validateIndependentColor(const RenderTargetLayout& target,const Inte
   require(alpha!=fragment.output.end(),"离屏 alpha-to-coverage 需要位置 0 的 Alpha 输出");
  }
 }
+// The game can finish its VS with gl_Position.y = -gl_Position.y for Vulkan.
+// An HLSL point GS reads the pre-conversion clip position as data and performs
+// its own Y conversion on emission. Bypass only a proven final in-place flip
+// in the private probe pipeline, leaving native draws and other outputs intact.
+inline std::vector<uint32_t> pointProbeVertex(const std::vector<uint32_t>& code,std::string_view entry){
+ std::optional<evidence::Flow> parsed;
+ try{parsed.emplace(code,entry,SpvExecutionModelVertex);}
+ catch(const std::runtime_error&){return {};}
+ const auto& vs=*parsed;
+ if(vs.exits.size()!=1||vs.end-vs.begin<7)return {};
+ const auto& ops=vs.instructions;
+ const auto& src=ops[vs.end-6];
+ const auto& load=ops[vs.end-5];
+ const auto& negate=ops[vs.end-4];
+ const auto& dst=ops[vs.end-3];
+ const auto& store=ops[vs.end-2];
+ if(!ops[vs.end-1].is(SpvOpReturn,1)||!store.is(SpvOpStore,3)||
+    !(src.is(SpvOpAccessChain,5)||src.is(SpvOpAccessChain,6))||!dst.is(SpvOpAccessChain,src.length)||
+    !std::equal(src.words+3,src.words+src.length,dst.words+3)||
+    !load.is(SpvOpLoad,4)||load[3]!=src[2]||!negate.is(SpvOpFNegate,4)||negate[3]!=load[2]||
+    store[1]!=dst[2]||store[2]!=negate[2])return {};
+ try{
+  const auto& base=vs.def(src[3]);
+  if(!base.is(SpvOpVariable,4)||base[3]!=SpvStorageClassOutput||vs.literal(src[src.length-1])!=1)return {};
+  if(src.length==5){
+   if(vs.decoration(src[3],SpvDecorationBuiltIn)!=SpvBuiltInPosition)return {};
+  }else{
+   const auto& ptr=vs.def(base[1]);
+   const auto member=vs.members.find({ptr[3],vs.literal(src[4]),SpvDecorationBuiltIn});
+   if(member==vs.members.end()||member->second!=SpvBuiltInPosition)return {};
+  }
+ }catch(const std::runtime_error&){return {};}
+ return vs.rewrite({},{},{},{},{{{vs.end-2,2},load[2]}});
+}
 // Point-input probes observe the native VS clip position. Their HLSL
 // register space is stage-local, even if the native VS already owns set 0.
 inline Stage pointGeometry(const Stage& src,unsigned set,const VkPhysicalDeviceLimits& limits){
@@ -1380,7 +1414,10 @@ inline Variant create(VkDevice device,VkPhysicalDevice physical,bool independent
   for(unsigned i=0;i<2;i++){
    const auto& original=game.stages[i];
    const auto* replacement=i?fragment:vertex;
-   const auto& code=(replacement?replacement:original.module.get())->code;
+   const auto& source=(replacement?replacement:original.module.get())->code;
+   std::vector<uint32_t> probe;
+   if(!i&&geometry&&geometry->positiveViewport)probe=pointProbeVertex(source,original.entry);
+   const auto& code=probe.empty()?source:probe;
    if(code.empty())throw std::runtime_error("缺少原版 SPIR-V");
    VkShaderModuleCreateInfo info{};
    info.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;info.codeSize=code.size()*4;info.pCode=code.data();
