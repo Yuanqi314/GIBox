@@ -601,6 +601,17 @@ struct RunState:Context {
  Engine& e;bool post=false,aborted=false;int recursion=0;const DrawInfo* draw=nullptr;DrawResult* result=nullptr;std::map<std::string,Ref>* bindings=nullptr;std::string thisSlot;bool diffuseTarget=false;
  DrawUndo* undo=nullptr;
  bool observing=false,afterCaller=false;
+ // The caller's bindings remain the result of the pre phase. Post commands
+ // can read them directly until a slot changes. A nested shader's temporary
+ // binding table is already private and must not detach the outer table.
+ ResourceBindings* postCopy=nullptr;
+ ResourceBindings& writableBindings(){
+  if(postCopy&&bindings==&result->bindings){
+   *postCopy=*bindings;
+   bindings=postCopy;
+  }
+  return *bindings;
+ }
  bool captureTexFxDraw=false;
  const std::string* localTarget=nullptr;
  const Ref* localImage=nullptr;
@@ -2085,7 +2096,7 @@ struct Bind:Command {Kind kind()const override{return Kind::Bind;}std::string ds
    previous=std::move(r);if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);return;
   }
   if(!s.draw&&s.bindings==&s.e.contextBindings)s.e.limitation(where,"在绘制调用之外设置了槽位（"+to+"）；Android 上没有可保持该绑定的 D3D 上下文");
-  (*s.bindings)[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
+  s.writableBindings()[to]=r;if(s.e.trace)s.e.note(Event::Bind,where,to+" = "+src);}};
 struct DrawCmd:Command {Kind kind()const override{return Kind::Draw;}std::string type,where;std::vector<Expression> args;bool automatic=false,fromCaller=false;
  std::string argumentBuffer;
  void run(RunState& s)override{IssuedDraw d;d.probePoint=s.probe&&type=="drawindexed";d.kind=type;d.where=where;d.line=line;d.automatic=automatic;d.fromCaller=fromCaller;
@@ -3526,17 +3537,8 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo,const PackedDraw
   RunState s(*this);s.material=std::move(pre.material);s.outputs=std::move(pre.outputs);
   s.pendingShapes=std::move(pre.pendingShapes);s.copyOccurrences=std::move(pre.copyOccurrences);
   s.bufferWrites=std::move(pre.bufferWrites);s.post=true;s.afterCaller=true;s.draw=&d;s.result=&r;s.undo=undo;
-  // A fully replaced draw often has only MOD and null bindings left.
-  // checkSlot still reports notices, but cannot execute a list for those.
-  // Any possible post writer gets an isolated copy of the pre-draw state.
   ResourceBindings after;
-  const bool readOnly=d.packedMaterials&&!regex&&!d.offsetRegex&&d.shaderLists.empty()&&
-   std::all_of(r.bindings.begin(),r.bindings.end(),[](const auto& entry){
-    const auto kind=entry.second.kind;
-    return kind==Ref::Mod||kind==Ref::Null||kind==Ref::None;
-   });
-  if(readOnly)s.bindings=&r.bindings;
-  else{after=r.bindings;s.bindings=&after;}
+  s.bindings=&r.bindings;s.postCopy=&after;
   for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");
   shaders(s);
   if(regex){

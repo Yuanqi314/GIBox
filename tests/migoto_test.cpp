@@ -99,6 +99,26 @@ static void prePost(){
  e.draw(drawOf({{"ib",Ref::game(0x55555555)}},{"ib"}));CHECK(count(e,Diagnostic::Warning,"递归超过上限")>=1);}
 
 static void customShaders(){
+ // Post writes are visible to later post commands, never to the original draw.
+ {
+  Engine post=loaded({{"",R"ini(
+[TextureOverrideCaller]
+hash = 12345678
+post run = CommandListDetach
+post draw = 3, 0
+[CommandListDetach]
+ps-t1 = ref ps-t0
+post ps-t0 = null
+)ini"}});
+  auto input=drawOf({{"ib",Ref::game(0x12345678)},{"ps-t0",Ref::game(11)},{"ps-t1",Ref::game(12)}},{"ib"});
+  const auto result=post.draw(input);
+  CHECK(!result.unsupported&&result.bindings==input.bindings&&result.draws.size()==1);
+  if(!result.draws.empty()){
+   CHECK(result.draws[0].bindings.at("ps-t0").kind==Ref::Null);
+   CHECK(result.draws[0].bindings.at("ps-t1")==Ref::game(11));
+  }
+ }
+
  Engine e;
  e.load({{"","[TextureOverrideT]\nhash = 33333333\nhandling = skip\nrun = CustomShader\\Lib\\Outer\n"
              "draw = from_caller\n"},
