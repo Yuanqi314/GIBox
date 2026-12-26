@@ -107,6 +107,36 @@ int main(){
  assert(crc32c(crc32c(0,"1234",4),"56789",5)==0xE3069283u);
  // HackerDevice::CreateBuffer: data hash, then the 24-byte desc appended (DEFAULT + IB, DEFAULT + IB|SRV|UAV, IMMUTABLE + IB).
  uint16_t idx[6]={0,1,2,2,1,3};auto hs=ibHashes(reinterpret_cast<const uint8_t*>(idx),sizeof idx);
+ // Renderer-only matching must survive rule publication without retaining a
+ // diagnostic copy. Rebinding the same bytes as 32-bit cannot use a widened IB.
+ {Tracker live;live.hotReload=true;live.configureHashMode(Mode::Match,false);
+  assert(live.probeOnly&&!live.inspectResources&&!live.allForms);
+  live.setDrawHashes({hs[1].value});
+  live.created(19,sizeof idx,0x40);live.bound(19,19,0);live.mapped(19,0,sizeof idx,idx);
+  auto draw=[&](int type){
+   std::vector<IndexIdentity> hits;
+   live.indexBound(19,0,1,type);live.drawIndexed(1,3,1,0,0,0,nullptr,&hits);
+   return hits;
+  };
+  auto hits=draw(0);assert(hits.size()==1&&hits.front().hash==hs[1].value&&live.take().empty());
+  assert(live.takeDraws().size()==1);
+  live.setDrawHashes({});assert(draw(0).empty());
+  live.setDrawHashes({hs[5].value});assert(draw(1).empty());
+  hits=draw(0);assert(hits.size()==1&&hits.front().hash==hs[5].value&&live.stats().uploads==1);
+  live.destroyed(19);assert(draw(0).empty());
+ }
+ for(auto mode:{Mode::Off,Mode::Collect,Mode::Full}){
+  Tracker live;live.hotReload=true;live.configureHashMode(mode,false);live.setDrawHashes({hs[2].value});
+  live.created(19,sizeof idx,0x40);live.bound(19,19,0);live.mapped(19,0,sizeof idx,idx);
+  live.indexBound(19,0,1,0);std::vector<IndexIdentity> hits;
+  live.drawIndexed(1,3,1,0,0,0,nullptr,&hits);
+  assert(hits.size()==1&&hits.front().hash==hs[2].value);
+  const auto blobs=live.take();
+  assert(live.allForms==(mode==Mode::Full)&&live.inspectResources==(mode>=Mode::Collect));
+  assert(live.takeDraws().empty()==(mode==Mode::Off));
+  if(mode==Mode::Off)assert(blobs.empty());
+  else assert(blobs.size()==1&&blobs[0].max16==3&&blobs[0].hashes.size()==hs.size());
+ }
  {Tracker trace;trace.hotReload=true;trace.inspectResources=true;trace.allForms=true;
   trace.created(19,sizeof idx,0x40);trace.bound(19,19,0);trace.mapped(19,0,sizeof idx,idx);
   auto draw=[&](uintptr_t cb){trace.indexBound(19,0,cb,0);trace.drawIndexed(cb,3,1,3,0,0);};

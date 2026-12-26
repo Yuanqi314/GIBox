@@ -187,8 +187,6 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
      const auto dir=models+name+"/";
      return access((dir+"texture.json").c_str(),R_OK)==0||access((dir+"profile.json").c_str(),R_OK)==0||access((dir+"loading.json").c_str(),R_OK)==0;
     });
-    tracker.allForms=mode==ms::vkcap::Mode::Full;tracker.probeOnly=mode==ms::vkcap::Mode::Off;
-    tracker.inspectResources=mode>=ms::vkcap::Mode::Collect;
     const auto& audit=c.at("experiments");
     tracker.publicAudit.enabled=ms::jbool(audit,"publicValidation",false);
     tracker.publicAudit.panel=tracker.publicAudit.enabled&&ms::jbool(audit,"publicValidationPanel",false);
@@ -219,6 +217,7 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
     if(list.type==ms::Json::Array){for(const auto& value:list.array)add(value);}else if(list.type!=ms::Json::Null){++invalid;}
     if(invalid)bootLog(pkg,"vulkan-draw-config-warning","忽略无效哈希或配置 "+std::to_string(invalid)+" 项");
    }}catch(const std::exception&){}
+  tracker.configureHashMode(mode,!probes.empty());
   const bool presetOnly=!sharedSkins&&!tracker.renderTextures&&(paimonTint||!paimonTextureMod.empty());
   if(presetOnly){
    tracker.tintHooks=true;tracker.paimonTextureMod=paimonTextureMod;
@@ -229,7 +228,6 @@ extern "C" JNIEXPORT void JNICALL Java_com_gibox_tool_NativeBridge_start(JNIEnv*
   }else{
    tracker.hotReload=true;tracker.allSkins=true;tracker.skinnedModel=true;tracker.renderTextures=true;tracker.tintHooks=true;
    tracker.routesReady.store(false,std::memory_order_relaxed);
-   tracker.probeOnly=mode==ms::vkcap::Mode::Off;
    tracker.setDrawHashes(probes);
    ms::vkhook::configureVulkanProbes(probes);
    install();

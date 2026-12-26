@@ -125,6 +125,24 @@ void vulkanLog(const std::string& shared,const std::string& event,const std::str
  } catch(const std::exception&) {}
 }
 std::string hex8(uint32_t v){char b[12];std::snprintf(b,sizeof b,"%08x",v);return b;}
+// Draw identities belong to the Vulkan stream. Report them even on an
+// unknown game build or while the Unity tick is suspended.
+template<class Emit> void reportVulkanDraws(vkcap::Tracker& capture,bool summary,Emit emit){
+  for(const auto& draw:capture.takeDraws()){
+   emit("vulkan-draw",hex8(draw.hash)+"：索引上传 #"+std::to_string(draw.upload)+"，缓冲 "+hex(draw.buffer)+"，上传偏移 "+std::to_string(draw.uploadOffset)+
+    "，绑定偏移 "+std::to_string(draw.bindOffset)+"，firstIndex "+std::to_string(draw.first)+"，上传内起点 "+std::to_string(draw.relativeFirst)+
+    "，indexCount "+std::to_string(draw.count)+"，indexBits "+std::to_string(draw.indexBits)+"，vertexOffset "+std::to_string(draw.baseVertex)+
+    "，instanceCount "+std::to_string(draw.instances)+"，firstInstance "+std::to_string(draw.firstInstance));
+  }
+  if(summary){
+   auto stats=capture.stats();std::string targets;
+   for(const auto& p:capture.drawStats()){if(!p.uploads&&!p.draws)continue;if(targets.size()>256){targets+=" …";break;}targets+=(targets.empty()?"":"，")+hex8(p.hash)+"：上传 "+std::to_string(p.uploads)+" / 绘制样本 "+std::to_string(p.draws);}
+   emit("vulkan-draw-status","函数查询已包装 "+std::to_string(stats.wrapped)+
+    " 次，Vulkan 设备创建 "+std::to_string(capture.deviceCreates.load(std::memory_order_relaxed))+
+    " 次，队列提交 "+std::to_string(capture.queueSubmits.load(std::memory_order_relaxed))+
+    " 次，索引上传 "+std::to_string(stats.uploads)+" 次，哈希命中 "+std::to_string(stats.drawProbeUploads)+" 次，vkCmdDrawIndexed "+std::to_string(stats.indexedDraws)+" 次；"+targets);
+  }
+}
 // Loading screens continue to submit Vulkan work even while Runtime::tick is suspended.
 // Drain each bounded window exactly once, from the independent control loop when present.
 template<class Emit> void reportVulkanResources(vkcap::Tracker& capture,Emit emit){
@@ -495,7 +513,7 @@ struct VulkanControl::Impl {
  std::string shared,raw,lastStatus,parseError,runtimeError;
  VulkanControlState control;
  PublicAuditWriter evidence;
- uint64_t scanAt=0,saveAt=0,statusAt=0,perfAt=0,resourceAt=0,unverifiedSkin=0;
+ uint64_t scanAt=0,saveAt=0,statusAt=0,perfAt=0,resourceAt=0,drawReportAt=0,unverifiedSkin=0;
 
  void poll(uint64_t now){
   try {
@@ -537,12 +555,17 @@ struct VulkanControl::Impl {
    }
    auto& capture=vkcap::tracker();
    evidence.poll(capture,shared,now);
-   if(capture.inspectResources&&now>=resourceAt){
+   if(now>=resourceAt){
     resourceAt=now+1000;
     std::string lines;
-    reportVulkanResources(capture,[&](const std::string& event,const std::string& detail){
+    const auto emit=[&](const std::string& event,const std::string& detail){
      lines+=logLine("vulkan-control",Level::Info,event+' '+detail);
-    });
+    };
+    if(capture.inspectResources)reportVulkanResources(capture,emit);
+    if(capture.enabled&&capture.probing()){
+     reportVulkanDraws(capture,now>=drawReportAt,emit);
+     if(now>=drawReportAt)drawReportAt=now+10000;
+    }
     if(!lines.empty()&&int(Level::Info)>=logThresholdOf(shared))appendLog(shared,lines);
    }
    if(now>=perfAt){
@@ -685,7 +708,10 @@ struct Runtime::Impl {
  }
  // GIBox/texture-diag/*.json (TextureDiag.java): parsed here when its stamp changes; Tick gets the set when it differs.
  void textureDiagScan(){std::map<std::string,TexDiagFile> now;std::error_code ec;auto dir=shared+"/"+"texture-diag";bool news=false;
-  {auto file=shared+"/pc-hashes.json";auto st=exists(file)?stampOf(file):std::string();if(st!=pcStamp){pcStamp=st;texDiagWorker.clear();news=true;   // every rule annotated again
+  // The bundled map is still needed for texture LOD targets. Only optional
+  // mesh collection needs the PC database, per-device map and INI diagnostics.
+  const bool diagnostics=!vkcap::tracker().probeOnly.load(std::memory_order_relaxed);
+  if(diagnostics){auto file=shared+"/pc-hashes.json";auto st=exists(file)?stampOf(file):std::string();if(st!=pcStamp){pcStamp=st;texDiagWorker.clear();news=true;   // every rule annotated again
     if(st.empty()){pcWorker.reset();pcNote="未安装（"+file+"，由 App 安装）：贴图 hash 无法区分，索引缓冲 hash 只能按子网格起点对应";}
     else try{auto b=read(file,16u<<20);pcWorker=std::make_shared<const pcdb::Db>(pcdb::parse(std::string(b.begin(),b.end())));
      pcNote=std::to_string(pcWorker->characters.size())+" 个 PC 角色，"+std::to_string(pcWorker->comps.size())+" 个部件，"+std::to_string(pcWorker->byIb.size())+" 个索引缓冲 hash、"+std::to_string(pcWorker->byTexture.size())+" 个贴图 hash，来源 "+pcWorker->source+" @"+pcWorker->commit.substr(0,7)+"（"+pcWorker->date+"）";}
@@ -694,10 +720,10 @@ struct Runtime::Impl {
     if(!st.empty())try{auto b=read(file,32u<<20);bundledWorker=std::make_shared<const pcdb::DeviceMap>(pcdb::parseMap(std::string(b.begin(),b.end())));}
     catch(const std::exception& ex){bundledNote=std::string("device-hashes.json 读取失败（")+ex.what()+"），不使用";}}}
   std::shared_ptr<pcdb::DeviceMap> mapNow;
-  if(!pcMapRead){pcMapRead=true;auto file=shared+"/hash-map.json";mapNow=std::make_shared<pcdb::DeviceMap>();
+  if(diagnostics&&!pcMapRead){pcMapRead=true;auto file=shared+"/hash-map.json";mapNow=std::make_shared<pcdb::DeviceMap>();
    if(exists(file))try{auto b=read(file,16u<<20);*mapNow=pcdb::parseMap(std::string(b.begin(),b.end()));}catch(const std::exception& ex){pcNote+=std::string("；hash-map.json 读取失败（")+ex.what()+"），重新开始记录";}
    news=true;}
-  if(std::filesystem::is_directory(dir,ec))for(auto& entry:std::filesystem::directory_iterator(dir,ec)){auto path=entry.path().string(),file=entry.path().filename().string();
+  if(diagnostics&&std::filesystem::is_directory(dir,ec))for(auto& entry:std::filesystem::directory_iterator(dir,ec)){auto path=entry.path().string(),file=entry.path().filename().string();
    if(file.empty()||file[0]=='.'||entry.path().extension()!=".json"||!entry.is_regular_file(ec)){continue;}if(now.size()>=32)break;
    auto stamp=stampOf(path);auto old=texDiagWorker.find(path);if(old!=texDiagWorker.end()&&old->second.stamp==stamp){now[path]=old->second;continue;}
    // A new stamp with the same text (the media storage put the old time back, 0.7.50 log) is no change.
@@ -705,7 +731,7 @@ struct Runtime::Impl {
     if(old!=texDiagWorker.end()&&old->second.content==f.content&&old->second.error.empty()){f.doc=old->second.doc;now[path]=f;continue;}
     f.doc=std::make_shared<texdiag::Doc>(texdiag::parse(body,path));f.doc->stamp=stamp;if(pcWorker)texdiag::annotate(*f.doc,*pcWorker);}catch(const std::exception& ex){f.error=ex.what();}now[path]=f;}
   // Texture-only mods (models/<name>/texture.json, no model.json): their rules are diagnosed the same way.
-  if(std::filesystem::is_directory(modelRoot,ec))for(auto& entry:std::filesystem::directory_iterator(modelRoot,ec)){if(!entry.is_directory(ec))continue;auto dir=entry.path().string(),folder=entry.path().filename().string();
+  if(diagnostics&&std::filesystem::is_directory(modelRoot,ec))for(auto& entry:std::filesystem::directory_iterator(modelRoot,ec)){if(!entry.is_directory(ec))continue;auto dir=entry.path().string(),folder=entry.path().filename().string();
    if(folder.empty()||folder[0]=='.'||exists(dir+"/model.json")||!exists(dir+"/texture.json")){continue;}if(now.size()>=64)break;auto path=dir+"/texture.json";auto stamp=stampOf(path);auto old=texDiagWorker.find(path);
    if(old!=texDiagWorker.end()&&old->second.stamp==stamp){now[path]=old->second;continue;}
    TexDiagFile f;f.stamp=stamp;f.dir=dir;try{auto body=read(path,16u<<20);std::string text(body.begin(),body.end());f.content=std::hash<std::string>()(text);
@@ -782,7 +808,7 @@ struct Runtime::Impl {
     for(auto& kv:texDiagDocs)if(!texDiagScanned.count(kv.first))log("texture-diag-ini",kv.first+"：已移除");
     texDiagDocs=texDiagScanned;texDiagMatched.clear();texDiagLogged.clear();texDiagSeen.clear();
     pcDb=pcScanned;if(mapScanned&&!devMap){devMap=mapScanned;}mapScanned.reset();if(bundledMap!=bundledScanned){bundledMap=bundledScanned;}matchDirty=true;
-    {std::string note=pcScannedNote+"；设备 hash 表：随 App 提供 "+std::to_string(bundledMap?bundledMap->byIb.size():0)+" 个（device-hashes.json），本机采集 "+std::to_string(devMap?devMap->byIb.size():0)+" 个（hash-map.json）";
+    if(!vkcap::tracker().probeOnly){std::string note=pcScannedNote+"；设备 hash 表：随 App 提供 "+std::to_string(bundledMap?bundledMap->byIb.size():0)+" 个（device-hashes.json），本机采集 "+std::to_string(devMap?devMap->byIb.size():0)+" 个（hash-map.json）";
      if(note!=pcLogged){pcLogged=note;log("pc-hashes",note);}}
     for(auto& kv:texDiagDocs){auto& f=kv.second;if(!f.doc){texDiagLog("texture-diag-unsupported","file|"+kv.first,kv.first+"："+f.error);continue;}auto& d=*f.doc;
      std::string vars,others;for(auto& v:d.variables)vars+=(vars.empty()?"":"、")+v;for(auto& o:d.others)others+=(others.empty()?"":"、")+o;
@@ -861,7 +887,7 @@ struct Runtime::Impl {
  // equal or not, so the comparison can be read either way. The current and previous 20000-line upload windows are kept for complete diagnostics.
  // An upload whose hash a rule names, until it is tied to one mesh of the mod's character (or said why not).
  struct IbHit {uint64_t seq=0;uint32_t value=0,bytes=0,max16=0,max32=0;uint8_t variant=0;std::string via;bool done=false;};std::vector<IbHit> ibHits;
- std::vector<vkcap::Blob> ibBlobs;uint64_t ibAt=0,ibSince=0,ibReported=0,ibFileLines=0;std::string ibWantedKey;std::set<std::string> ibWanted;bool devMapRelevant=false;uint64_t ibReportAt=0;bool ibSaidNothing=false,ibFileStarted=false;std::set<std::string> ibSaid;
+ std::deque<vkcap::Blob> ibBlobs;uint64_t ibAt=0,ibSince=0,ibReported=0,ibFileLines=0;std::string ibWantedKey;std::set<std::string> ibWanted;bool devMapRelevant=false;uint64_t ibReportAt=0;bool ibSaidNothing=false,ibFileStarted=false;std::set<std::string> ibSaid;
  std::string shaderCaptureDir;
  std::string evidenceLabel;
  size_t shaderCaptureCount=0;
@@ -891,13 +917,8 @@ struct Runtime::Impl {
  uint64_t drawProbeReportAt=0;
  void drawProbeTick(vkcap::Tracker& capture,uint64_t now){
   if(!externalVulkan)reportVulkanResources(capture,[&](const auto& event,const auto& message){log(event,message);});
-  for(const auto& draw:capture.takeDraws()){
-   log("vulkan-draw",hex8(draw.hash)+"：索引上传 #"+std::to_string(draw.upload)+"，缓冲 "+hex(draw.buffer)+"，上传偏移 "+std::to_string(draw.uploadOffset)+
-    "，绑定偏移 "+std::to_string(draw.bindOffset)+"，firstIndex "+std::to_string(draw.first)+"，上传内起点 "+std::to_string(draw.relativeFirst)+
-    "，indexCount "+std::to_string(draw.count)+"，indexBits "+std::to_string(draw.indexBits)+"，vertexOffset "+std::to_string(draw.baseVertex)+
-    "，instanceCount "+std::to_string(draw.instances)+"，firstInstance "+std::to_string(draw.firstInstance));
-  }
-  if(now>=drawProbeReportAt){drawProbeReportAt=now+10000;auto stats=capture.stats();std::string targets;
+  if(!externalVulkan)reportVulkanDraws(capture,now>=drawProbeReportAt,[&](const auto& event,const auto& detail){log(event,detail);});
+  if(now>=drawProbeReportAt){drawProbeReportAt=now+10000;
    if(capture.hotReload){
     log("vulkan-cache","贴图 "+std::to_string(capture.gpuTextureBytes.load(std::memory_order_relaxed)>>10)+" KiB，模型 "+
         std::to_string(capture.gpuGeometryBytes.load(std::memory_order_relaxed)>>10)+" KiB，描述符 "+
@@ -909,11 +930,6 @@ struct Runtime::Impl {
         " peak_bytes="+std::to_string(capture.temporaryPeakBytes.load(std::memory_order_relaxed))+
         " group_budget_fallbacks="+std::to_string(capture.temporaryBudgetFallbacks.load(std::memory_order_relaxed)));
    }
-   for(const auto& p:capture.drawStats()){if(!p.uploads&&!p.draws)continue;if(targets.size()>256){targets+=" …";break;}targets+=(targets.empty()?"":"，")+hex8(p.hash)+"：上传 "+std::to_string(p.uploads)+" / 绘制样本 "+std::to_string(p.draws);}
-   log("vulkan-draw-status","函数查询已包装 "+std::to_string(stats.wrapped)+
-    " 次，Vulkan 设备创建 "+std::to_string(capture.deviceCreates.load(std::memory_order_relaxed))+
-    " 次，队列提交 "+std::to_string(capture.queueSubmits.load(std::memory_order_relaxed))+
-    " 次，索引上传 "+std::to_string(stats.uploads)+" 次，哈希命中 "+std::to_string(stats.drawProbeUploads)+" 次，vkCmdDrawIndexed "+std::to_string(stats.indexedDraws)+" 次；"+targets);
    if(capture.allSkins){std::shared_lock<std::shared_mutex> lock(capture.registryMutex);auto upload=capture.textureUpload.load(std::memory_order_relaxed);
     for(const auto& miss:capture.takeSkinLayouts())if(miss.profile<capture.skinMods.size())
      log("vulkan-skin-layout",capture.skinMods[miss.profile]+"，管线 "+hex(miss.pipeline)+"，"+miss.details);
@@ -1096,7 +1112,11 @@ struct Runtime::Impl {
    ibFileStarted=true;
   }
   // Kept for rules switched on later and for uploads that come before their mesh: 50000 in full, 20000 otherwise.
-  {size_t cap=full?50000:20000;for(auto& b:fresh){if(ibBlobs.size()>=cap)ibBlobs.erase(ibBlobs.begin(),ibBlobs.begin()+cap/5);ibBlobs.push_back(std::move(b));}}
+  const size_t cap=full?50000:20000;
+  for(auto& b:fresh){
+   while(ibBlobs.size()>=cap)ibBlobs.pop_front();
+   ibBlobs.push_back(std::move(b));
+  }
   // What the mods ask for: rule hash -> the rules naming it.
   std::map<uint32_t,std::string> wanted;std::string key;
   for(auto& kv:texDiagDocs){if(!kv.second.mod)continue;auto& m=*kv.second.mod;for(auto& r:m.doc.rules){if(r.hash.size()!=8)continue;uint32_t v=0;bool ok=true;for(char c:r.hash){int d=std::isdigit(uint8_t(c))?c-'0':(c>='a'&&c<='f')?c-'a'+10:(c>='A'&&c<='F')?c-'A'+10:-1;ok=ok&&d>=0;v=v*16+uint32_t(d<0?0:d);}
@@ -1125,8 +1145,17 @@ struct Runtime::Impl {
  struct CapMesh {std::string renderer,mesh,avatar,owner;unsigned vertices=0,bones=0;bool lod=false;std::vector<std::pair<uint32_t,uint32_t>> subs;uint64_t indices=0;std::vector<std::string> hashes;};
  struct CapTie {std::string ib,variant,character,component,meshKey,note;uint64_t seq=0;uint32_t bytes=0,max16=0,max32=0;uint8_t form=0;std::vector<std::string> meshes;};
  std::map<std::string,CapMesh> capMeshes;std::multimap<std::pair<uint64_t,uint64_t>,std::string> capShape;std::set<std::pair<Ptr,Ptr>> capRead;std::map<std::string,CapTie> capTies,capOpen;
- std::set<uint64_t> capPending;std::set<Ptr> capMeshRead;std::string capAllKey;uint64_t capAllLast=0,capAllMeshes=0,capAllAdded=0,capClones=0;uint64_t capSeq=0,capAt=0,capReportAt=0,capOther=0;unsigned capSkippedOurs=0;bool capDirty=false,capSaid=false;std::string capLast;
+ std::set<uint64_t> capPending;
+ std::set<std::pair<uint64_t,uint64_t>> capNewShapes;
+ std::set<Ptr> capMeshRead;std::string capAllKey;uint64_t capAllLast=0,capAllMeshes=0,capAllAdded=0,capClones=0;uint64_t capSeq=0,capAt=0,capReportAt=0,capOther=0;unsigned capSkippedOurs=0;bool capDirty=false,capSaid=false;std::string capLast;
  static std::string capKey(const std::string& mesh,unsigned vertices,uint64_t indices){return mesh+"|"+std::to_string(vertices)+"|"+std::to_string(indices);}
+ bool addCaptureMesh(const CapMesh& mesh){
+  auto key=capKey(mesh.mesh,mesh.vertices,mesh.indices);
+  if(!capMeshes.emplace(key,mesh).second)return false;
+  auto shape=std::make_pair(mesh.indices,uint64_t(mesh.vertices));
+  capShape.emplace(shape,std::move(key));capNewShapes.insert(shape);
+  return true;
+ }
  static std::string capKind(uint8_t v){return (v&3)==0?"数据":(v&3)==1?"IB":(v&3)==2?"IB|SRV|UAV":"IMMUTABLE";}
  // The meshes whose index and vertex counts an upload has, read with the index width its hash variant was taken with
  // (as uploaded: either width).
@@ -1185,7 +1214,7 @@ struct Runtime::Impl {
      texdiag::MeshLayout l;texDiagMesh(m,l);CapMesh c;bool all=!l.subs.empty();
      for(auto& sb:l.subs){all=all&&sb.known;c.subs.push_back({uint32_t(sb.start),uint32_t(sb.count)});}c.indices=pcdb::indices(c.subs);if(!all||!want.count({c.indices,v}))continue;
      auto fp=fingerprint(m);if(fp.mesh.find("(Clone)")!=std::string::npos){capClones++;continue;}c.mesh=fp.mesh;c.vertices=unsigned(v);c.bones=fp.bones;c.lod=lowerLod(fp.mesh);
-     auto k=capKey(c.mesh,c.vertices,c.indices);if(capMeshes.emplace(k,c).second){capShape.insert({{c.indices,uint64_t(c.vertices)},k});added++;}}}}
+     if(addCaptureMesh(c))added++;}}}
   catch(...){freeOwned(tmp);throw;}freeOwned(tmp);if(capMeshRead.size()>200000)capMeshRead.clear();
   capAllMeshes=looked;capAllAdded+=added;
   log("hash-capture","为 "+std::to_string(capOpen.size())+" 个未显示网格的 PC 上传扫描已加载网格：共 "+std::to_string(looked)+" 个，索引数和顶点数相符 "+std::to_string(added)+" 个");}
@@ -1196,22 +1225,37 @@ struct Runtime::Impl {
   //    has taken over (its mesh is GIBox's, not the game's upload).
   // Every active skinned renderer of the scene too (1.0.3): NPCs and monsters, whose mods name their own hashes.
   std::vector<Ptr> pool;try{pool=worldRenderers();}catch(const std::exception&){}
-  {auto& sc=sceneRenderers(now);pool.insert(pool.end(),sc.begin(),sc.end());}unsigned reads=0;size_t before=capMeshes.size();
+  {auto& sc=sceneRenderers(now);pool.insert(pool.end(),sc.begin(),sc.end());}unsigned reads=0;
   for(Ptr r:pool){if(reads>=32)break;try{if(!alive(r))continue;
     Ptr native=load<Ptr>(r+0x10);Ptr mesh=meshGet(r);if(!alive(mesh))continue;if(!capRead.insert({native,load<Ptr>(mesh+0x10)}).second)continue;reads++;
     auto info=texLightRead(r);if(!info.known())continue;CapMesh c;c.renderer=info.name;c.mesh=info.meshName;c.avatar=info.avatar;c.vertices=info.vertices;c.bones=info.bones;c.lod=info.lod;
     if(c.avatar.empty()){try{c.owner=ownerOf(r);}catch(const std::exception&){}if(c.owner.empty())continue;}
     for(auto& sb:info.layout.subs){c.subs.push_back({uint32_t(sb.start),uint32_t(sb.count)});}c.indices=pcdb::indices(c.subs);if(!c.indices)continue;
-    auto key=capKey(c.mesh,c.vertices,c.indices);if(capMeshes.emplace(key,c).second)capShape.insert({{c.indices,uint64_t(c.vertices)},key});}
+    addCaptureMesh(c);}
    catch(const std::exception&){}}
   if(capRead.size()>20000)capRead.clear();
   if(!rendererTypeObject){for(Ptr r:pool)if(alive(r)){try{rendererType(r);}catch(const std::exception&){}break;}}
   try{capScanLoaded(now,pool);}catch(const std::exception& ex){log("hash-capture",std::string("未能扫描已加载网格：")+ex.what());capAllLast=now+60000;}
-  bool newMeshes=capMeshes.size()!=before;if(newMeshes)capDirty=true;
-  // 2. Uploads: each new one; those not tied yet again when new meshes came (an upload usually comes first).
-  for(auto& b:ibBlobs)if(b.seq>capSeq){capSeq=b.seq;if(!capTie(b))capPending.insert(b.seq);}
-  if(newMeshes&&!capPending.empty())for(auto& b:ibBlobs)if(capPending.count(b.seq)&&capTie(b))capPending.erase(b.seq);
-  while(capPending.size()>60000)capPending.erase(capPending.begin());
+  // Upload sequence numbers are monotonic, including across dropped records.
+  // Only inspect the new suffix on idle ticks. If a mesh arrived late, prune
+  // retries by shape before doing PC hash lookups and the full ambiguity check.
+  auto fresh=std::upper_bound(ibBlobs.begin(),ibBlobs.end(),capSeq,
+   [](uint64_t seq,const vkcap::Blob& blob){return seq<blob.seq;});
+  if(!ibBlobs.empty())capPending.erase(capPending.begin(),capPending.lower_bound(ibBlobs.front().seq));
+  if(!capNewShapes.empty()){
+   capDirty=true;
+   if(!capPending.empty())for(auto it=ibBlobs.begin();it!=fresh;++it){
+    const auto& b=*it;
+    if(!capNewShapes.count({b.bytes/2,uint64_t(b.max16)+1})&&
+       (b.bytes%4||!capNewShapes.count({b.bytes/4,uint64_t(b.max32)+1})))continue;
+    if(capPending.count(b.seq)&&capTie(b))capPending.erase(b.seq);
+   }
+   capNewShapes.clear();
+  }
+  for(;fresh!=ibBlobs.end();++fresh){
+   capSeq=fresh->seq;
+   if(!capTie(*fresh))capPending.insert(capSeq);
+  }
   devMapSave(now);
   // 3. The report.
   if(capDirty&&now>=capReportAt){capDirty=false;capReportAt=now+5000;auto file=shared+"/hash-report.txt",body=captureReport();worker.post([file,body]{try{writeAtomic(file,body);}catch(...){}});

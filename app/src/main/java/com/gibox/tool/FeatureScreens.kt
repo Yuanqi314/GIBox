@@ -180,10 +180,10 @@ internal fun SettingsScreen(state: AppState, target: String?) {
             Divider()
             ChoiceRow("hash 模式", hashMode, listOf("off" to "关闭", "match" to "匹配", "collect" to "采集", "full" to "完整诊断"),
                 when (hashMode) {
-                    "match" -> "模型上传时计算 hash 匹配角色 NPC 和怪物部件"
-                    "collect" -> "匹配并记录出现过的网格"
+                    "match" -> "由 Vulkan 渲染器匹配模组规则并记录命中的绘制"
+                    "collect" -> "额外读取场景网格，生成本机 hash 表和报告"
                     "full" -> "计算全部 hash 并记录诊断报告"
-                    else -> "仅使用内置和本机已采集的 hash 表"
+                    else -> "关闭 hash 诊断，保留模组替换所需的资源匹配"
                 } + "。重启游戏后生效", modifier = focusRow("hash 模式", target), change = state::setHashMode)
         }
         Group {

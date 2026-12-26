@@ -324,8 +324,20 @@ int main(){
     ",\"selected\":[\"gpu\"],\"variables\":{\"gpu\":{\"$choice\":2}},\"keys\":{\"gpu\":[{\"seq\":"+
     std::to_string(seq)+",\"section\":\"KeyCycle\",\"file\":0,\"select\":1,\"expires\":1900000000000}]}}";
   };
+  // Matching and reporting work with just the renderer, before any runtime tick.
+  capture.configureHashMode(vkcap::Mode::Match,false);
+  uint16_t indices[]={0,1,2};
+  auto hash=vkcap::ibHashes(reinterpret_cast<const uint8_t*>(indices),sizeof indices)[1].value;
+  capture.setDrawHashes({hash});
+  capture.created(332,sizeof indices,0x40);capture.bound(332,333,0);capture.mapped(333,0,sizeof indices,indices);
+  capture.indexBound(332,0,334,0);capture.drawIndexed(334,3,1,0,0,0);
   VulkanControl control(shared);
   write(file,state(true,1));control.poll(1000);
+  assert(capture.take().empty()&&capture.takeDraws().empty());
+  const auto drawLog=text(shared+"/GIBox Log.txt");
+  assert(drawLog.find("vulkan-control INFO vulkan-draw ")!=std::string::npos&&drawLog.find("indexCount 3，indexBits 16")!=std::string::npos);
+  capture.beginCommands(334);capture.destroyed(332);capture.unmapped(333);capture.setDrawHashes({});
+  capture.probeOnly=false;capture.allForms=true;
   assert(capture.skinActive(0)&&capture.takeSkinKeys().empty());
   const auto choices=std::atomic_load(&capture.skinChoices);
   assert(choices&&choices->values.at("gpu").at("$choice")==2);
@@ -606,6 +618,28 @@ int main(){
   store<uint32_t>(diagEntity+kConfig,10000200);td.tick(5017000);td.tick(5018000);log=text(logFile);
   assert(count("texture-diag-match Other：角色 10000200 的渲染器 1 个，确定匹配 0")==1&&count("texture-diag-match Mod：TextureOverrideModBodyA")==3&&count("网格 Body_LOD1，子网格")==0);
   store<uint32_t>(diagEntity+kConfig,10000107);td.shutdown();assert(f->handles.empty());f->world(0);}
+ // Collection keeps unmatched uploads for meshes that enter the scene later.
+ // A 32-bit IB must not attach to a differently sized mesh or get lost on idle ticks.
+ {
+  auto& tracker=vkcap::tracker();tracker.enabled=true;tracker.configureHashMode(vkcap::Mode::Collect,false);
+  const auto dir=root+"/late-mesh",shared=dir+"/"+pkg+"/GIBox";
+  std::filesystem::create_directories(shared);
+  write(shared+"/control.json",R"({"enabled":true,"selected":[],"textureMods":{"hashMode":"collect"}})");
+  uint32_t indices[]={0,1,6};
+  tracker.created(741,sizeof indices,0x40);tracker.bound(741,742,0);
+  tracker.mapped(742,0,sizeof indices,indices);tracker.indexBound(741,0);
+  Runtime collector(e,pkg,root+"/late-mesh-private",dir,false);
+  f->world(f->renderer(f->mesh("Other",4)));
+  for(uint64_t now=6000000;now<6006000;now+=1100)collector.tick(now);
+  assert(!exists(shared+"/hash-map.json"));
+  f->world(f->renderer(f->mesh("LateBody",7)));
+  collector.tick(6007100);collector.tick(6008200);
+  auto rows=pcdb::parseMap(text(shared+"/hash-map.json"));
+  assert(rows.byIb.size()==3);
+  for(const auto& entry:rows.byIb)assert(entry.second.mesh=="LateBody"&&entry.second.vertices==7);
+  collector.shutdown();tracker.destroyed(741);tracker.unmapped(742);tracker.enabled=false;
+  tracker.inspectResources=false;tracker.allForms=true;f->world(0);assert(f->handles.empty());
+ }
  // Game 7.2: the manager's and the entity's ID fields are found by what they hold (offsets.hpp candidates). Two entity
  // fields in the config range with different values: nothing is taken and the candidates are logged; once one of them
  // leaves the range, the other is taken.

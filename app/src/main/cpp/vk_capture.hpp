@@ -15,11 +15,9 @@
 // Traveler), CPU access, misc flags and stride 0. Both are hashed, IMMUTABLE too, for the data as uploaded, widened from
 // 16 to 32 bit, or narrowed from 32 to 16 bit.
 //
-// Modes (1.0.3, control.json textureMods.hashMode, read at the game's start), after XXMI's normal play and its hunting /
-// frame analysis: "match" hashes each upload once, as uploaded (every hash this device ever tied to a PC one was that
-// form), and checks it against the mods' rules; "collect" also ties every shown mesh (characters, NPCs, monsters) to
-// its upload for hash-map.json; "full" is the old diagnostic: every form, ib-hashes.txt, per-mesh candidate lines.
-// The optional draw probe watches a set of hashes against the same uploads without enabling mesh collection.
+// Match resolves the active IB rules in Vulkan. Only collect/full export upload
+// records for Unity mesh correlation. Hot reload keeps all PC width variants
+// even with diagnostics off so a newly enabled rule can match resident buffers.
 #include <algorithm>
 #include <initializer_list>
 #include <iterator>
@@ -139,7 +137,7 @@ inline void indexWidthHashes(const uint8_t* p,size_t n,uint8_t format,std::vecto
  }
  hashVariants(crc,count*sizeof(To),format,out);
 }
-inline std::vector<Hash> ibHashes(const uint8_t* p,size_t n){std::vector<Hash> out;hashFormat(p,n,0,out);
+inline std::vector<Hash> ibHashes(const uint8_t* p,size_t n){std::vector<Hash> out;out.reserve(12);hashFormat(p,n,0,out);
  if(n%2==0)indexWidthHashes<uint16_t,uint32_t>(p,n,1,out);
  if(n%4==0)indexWidthHashes<uint32_t,uint16_t>(p,n,2,out);
  return out;}
@@ -768,7 +766,11 @@ public:
  RenderPerf perf;
 private:
  struct UploadHash {uint32_t value=0;uint8_t widths=0;}; // bit 0: raw 16-bit input, bit 1: raw 32-bit input
- struct Upload {uint64_t seq,offset,bytes;std::array<UploadHash,12> hashes{};size_t count=0;uint32_t dataHash=0;bool observable=true;};
+ struct Upload {uint64_t seq,offset,bytes;std::array<UploadHash,12> hashes{};size_t count=0;uint32_t dataHash=0;bool observable=true;
+  // Indices into hashes, never pointers into a registry that can be replaced.
+  // Rebuild under the tracker lock when publishing rules for resident uploads.
+  uint16_t candidates=0;
+ };
  struct Probe {uint64_t uploads=0;size_t reported=0;std::vector<Draw> draws;};
  struct ResourceSpan {uint64_t offset,size;uint32_t hash;};
  struct Buffer {uint64_t size=0,memory=0,memoryOffset=0,generation=0,skinRevision=0,readVersion=0,writer=0,skinWriteEpoch=0;uint32_t usage=0,skinCrc=0;bool bound=false,captured=false;
@@ -1057,7 +1059,7 @@ private:
     (image.usage&0x38u)?"writable_usage":!image.blockBytes?"unknown_format":!digest.full?causes[cause]:
     !image.dxgi?"raw_only":"tracked"));
  }
- std::map<uint32_t,Probe> probes; // keys set once before the loader hooks are installed
+ std::map<uint32_t,Probe> probes; // replaced under m together with the upload masks
  std::vector<SkinLayoutMiss> skinLayoutMisses;
  std::vector<ShaderDrawSample> shaderDrawSamples;
  size_t shaderDrawCount=0,shaderDrawBytes=0;
@@ -1410,7 +1412,6 @@ private:
   if(probing()){
    Upload match{b.seq,offset,n};match.dataHash=b.hashes.front().value;
    const bool ready=routesReady.load(std::memory_order_acquire);
-   bool matched=false;
    auto keep=[&](const Hash& h){auto probe=probes.find(h.value);if(probe==probes.end())return;
     const auto format=h.variant>>2;auto route=skinRoutes.find(h.value);
     if(format&&!iniSkinRules.count(h.value)&&!renderIndexPrograms.count(h.value)&&
@@ -1426,7 +1427,7 @@ private:
      const uint8_t widths=width?uint8_t(width==1?1:2):uint8_t(3);
      match.hashes[match.count++]={h.value,widths};
      if(ready){
-      if(auto probe=probes.find(h.value);probe!=probes.end()){matched=true;++probe->second.uploads;noteSkinIndexUpload(h.value);}
+      if(auto probe=probes.find(h.value);probe!=probes.end()){match.candidates|=1u<<(match.count-1);++probe->second.uploads;noteSkinIndexUpload(h.value);}
      }
     }else if(ready){keep(h);}
     else if(h.variant<4){match.hashes[match.count++]={h.value,3};}
@@ -1439,7 +1440,11 @@ private:
     if(pcIndexBytes32.count(n))indexWidthHashes<uint32_t,uint16_t>(p,size_t(n),2,alternate);
     for(const auto& h:alternate)keep(h);
    }
-   if(match.count){if(ready&&(!hotReload||matched))++st.drawProbeUploads;if(dst.matches.size()<16)dst.matches.push_back(match);}
+   if(match.count){
+    if(!hotReload)match.candidates=(1u<<match.count)-1;
+    if(ready&&match.candidates)++st.drawProbeUploads;
+    if(dst.matches.size()<16)dst.matches.push_back(match);
+   }
   }
   if(probeOnly.load(std::memory_order_relaxed))return;
   if(out.size()>=maxQueue){st.dropped++;return;}
@@ -1452,8 +1457,17 @@ public:
  std::atomic<bool> enabled{false};
  std::atomic<bool> routesReady{true};   // early hooks can record raw uploads while startup model data is loaded
  std::atomic<bool> openGimiGuide{false};
- std::atomic<bool> allForms{true};   // false (match / collect): the data as uploaded only, one pass over it
+ std::atomic<bool> allForms{true};   // full diagnostics, independent of width aliases for hot reload
  std::atomic<bool> probeOnly{false};
+ bool recordDrawHashes=true;
+ // Called before installing the hooks. Turning off diagnostics must not
+ // disable hashes required for replacement or explicitly requested probes.
+ void configureHashMode(Mode mode,bool explicitProbes){
+  allForms=mode==Mode::Full;
+  inspectResources=mode>=Mode::Collect;
+  probeOnly=!inspectResources;
+  recordDrawHashes=mode!=Mode::Off||explicitProbes;
+ }
  bool tintHooks=false; // startup only; hooks are never installed by a live setting change
  std::string paimonTextureMod; // optional startup preset, chosen before installing any wrappers
  Profiles controlProfiles;
@@ -2619,9 +2633,11 @@ private:
     pcIndexBytes16.insert(2ull*texture->second);pcIndexBytes32.insert(4ull*texture->second);
    }}
   if(hotReload){
-   for(const auto& buffer:buffers)for(const auto& upload:buffer.second.matches){
+   for(auto& buffer:buffers)for(auto& upload:buffer.second.matches){
+    upload.candidates=0;
     for(size_t i=0;i<upload.count;i++){
      if(auto probe=probes.find(upload.hashes[i].value);probe!=probes.end()){
+      upload.candidates|=1u<<i;
       if(!probe->second.uploads){probe->second.uploads=1;}
       noteSkinIndexUpload(probe->first);
      }
@@ -2638,7 +2654,7 @@ private:
        if(allSkins||renderTextures){noteSkinIndexUpload(p->first);}
       }
      }
-     u.count=count;if(count)++st.drawProbeUploads;
+     u.count=count;u.candidates=(1u<<count)-1;if(count)++st.drawProbeUploads;
     }
     uploads.erase(std::remove_if(uploads.begin(),uploads.end(),[](const auto& u){return !u.count;}),uploads.end());
    }
@@ -3421,7 +3437,10 @@ public:
   for(const auto& upload:buffer->second.matches){
    if(begin<upload.offset||begin+bytes>upload.offset+upload.bytes||(begin-upload.offset)%state.width)continue;
    std::optional<uint32_t> lodRule;
-   for(size_t i=0;i<upload.count;i++){
+   // Most game draws have no matching rules. Keep the surrounding resource
+   // checks and LOD observations even when this mask is empty.
+   for(unsigned bits=upload.candidates;bits;bits&=bits-1){
+    const unsigned i=__builtin_ctz(bits);
     if(!(upload.hashes[i].widths&(state.width==2?1:2)))continue;
     const auto hash=upload.hashes[i].value;auto probe=probes.find(hash);if(probe==probes.end())continue;
     if(identities){identities->push_back({hash,uint32_t((begin-upload.offset)/state.width),uint32_t(upload.bytes/state.width),
@@ -3455,7 +3474,7 @@ public:
      const int hit=paimonTintPart(hash,upload.bytes,uint32_t((begin-upload.offset)/state.width),count,state.width,instances,baseVertex,firstInstance);
      if(hit>=0)part=hit;
     }
-    if(draws.size()==maxDrawsPerHash||std::any_of(draws.begin(),draws.end(),[&](const Draw& d){return d.upload==upload.seq&&d.bindOffset==state.offset&&d.indexBits==8*state.width&&d.first==first&&d.count==count&&d.instances==instances&&d.baseVertex==baseVertex&&d.firstInstance==firstInstance;}))continue;
+    if(!recordDrawHashes||draws.size()==maxDrawsPerHash||std::any_of(draws.begin(),draws.end(),[&](const Draw& d){return d.upload==upload.seq&&d.bindOffset==state.offset&&d.indexBits==8*state.width&&d.first==first&&d.count==count&&d.instances==instances&&d.baseVertex==baseVertex&&d.firstInstance==firstInstance;}))continue;
     draws.push_back({upload.seq,state.buffer,upload.offset,state.offset,first,uint32_t((begin-upload.offset)/state.width),count,instances,firstInstance,baseVertex,8*state.width,hash});
    }
    if(lodWatching&&upload.observable&&upload.bytes%state.width==0&&lodRecorded.size()<512){

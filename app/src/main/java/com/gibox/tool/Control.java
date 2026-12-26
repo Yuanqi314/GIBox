@@ -170,8 +170,8 @@ public final class Control {
         JSONObject j = load(pkg); JSONObject x = j.optJSONObject("experiments"); if (x == null) x = new JSONObject();
         x.put(key, value); j.put("experiments", x); save(pkg, j);
     }
-    /** "hashMode" (1.0.3, read by the game at its start): off / match (each index upload hashed once, as uploaded, against
-     *  the mods' rules, like XXMI in normal play) / collect (also every shown mesh, characters, NPCs and monsters, into
+    /** "hashMode" (1.0.3, read by the game at its start): off (required MOD matches only) / match
+     *  (Vulkan draw diagnostics without Unity mesh collection) / collect (also every shown mesh, characters, NPCs and monsters, into
      *  hash-map.json and hash-report.txt) / full (every hash form, ib-hashes.txt, per-mesh candidates). Without it, the
      *  switches of 1.0.2: "capture" is collect, "ibHash" match. */
     public static String hashMode(String pkg) { return hashMode(load(pkg)); }
