@@ -9761,6 +9761,28 @@ PairedDispatch selectPairedSkin(TintDevice& device,const TintCmd& command,Prepar
  }
  return {&skin.paired,groups};
 }
+SkinInputPair captureSkinInputs(uintptr_t command,const std::array<VkDescriptorBufferInfo,4>& streams,
+                                const ms::vkcap::Profiles& active){
+ const auto input=[&](unsigned slot,bool validate){
+  const auto& view=streams[slot];
+  return T().skinInput(command,gpuHandle(view.buffer),view.range,validate,view.offset);
+ };
+ // Blend is the smaller stream. Only a mandatory, mismatched pair rules
+ // out Position. Independent overrides and alternate input rules still need it.
+ const auto blend=input(1,true);
+ bool skip=false;
+ if(blend.hash&&!active.empty()&&independentPositions.empty()&&skinAnimations.empty()){
+  const auto pc=ms::vkcap::pcVertexHash(*blend.hash,uint32_t(blend.bytes));
+  skip=std::all_of(active.begin(),active.end(),[&](unsigned id){
+   const auto& skin=sharedSkins[id];
+   return skin.rigid||(skin.requireInputEvidence&&skin.gpuSkinInputs.empty()&&skin.pcSkinInputs&&
+          skin.pcSkinInputs->second!=*blend.hash&&skin.pcSkinInputs->second!=pc);
+  });
+ }
+ // Preserve generation, range and writer tracking even on a negative match.
+ if(skip)T().perf.count(RenderPerf::PositionSkipped);
+ return {input(0,!skip),blend};
+}
 std::optional<VkDescriptorBufferInfo> independentRest(TintDevice&,TintCmd&,const SkinSource&,const ms::vkcap::Profiles&);
 template<class Dispatch>
 void sharedSkinDispatch(VkDevice device,VkCommandBuffer cmd,TintCmd& state,TintDevice& d,const std::array<VkDescriptorBufferInfo,4>& v,
@@ -9782,8 +9804,7 @@ void sharedSkinDispatch(VkDevice device,VkCommandBuffer cmd,TintCmd& state,TintD
   s.earlySources.erase(early);s.sourceVersions.erase(key);s.sourceProfiles.erase(key);
  }
  if(T().hotReload&&!active->empty()){
-  const auto checked=inputs?*inputs:SkinInputPair{T().skinInput(command,gpuHandle(v[0].buffer),v[0].range,true,v[0].offset),
-                                                T().skinInput(command,gpuHandle(v[1].buffer),v[1].range,true,v[1].offset)};
+  const auto checked=inputs?*inputs:captureSkinInputs(command,v,*active);
   observed.restIdentity=checked.first;observed.blendIdentity=checked.second;
   const auto version=std::make_pair(observed.restIdentity,observed.blendIdentity);
   if(auto cached=s.sourceVersions.find(key);cached!=s.sourceVersions.end()&&cached->second!=version){
@@ -10048,10 +10069,7 @@ void skinOnCmdDispatch(VkCommandBuffer cmd,uint32_t x,uint32_t y,uint32_t z){
  if(pending){
   const auto& request=*pending;
   const auto command=gpuHandle(cmd);
-  const SkinInputPair inputs{
-   T().skinInput(command,gpuHandle(request.streams[0].buffer),request.streams[0].range,true,request.streams[0].offset),
-   T().skinInput(command,gpuHandle(request.streams[1].buffer),request.streams[1].range,true,request.streams[1].offset)
-  };
+  const auto inputs=captureSkinInputs(command,request.streams,*std::atomic_load(&T().activeSkins));
   bool recorded=false;
   tintObserve([&](auto& state){
    const auto c=state.commands.find(cmd);

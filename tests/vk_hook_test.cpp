@@ -6000,6 +6000,35 @@ static void earlySkinTrial(){
  auto& gpu=dev.skin.profiles[1];gpu.ready=true;gpu.input[0]={fake<VkBuffer>(9030),{},40,40};
  const std::array<VkDescriptorBufferInfo,4> originals{{{position,0,40},{blend,0,32},{palette,0,64},{output,0,40}}};
  const VkDescriptorBufferInfo uniform{count,0,4};
+ {
+  // Unmatched Blend excludes Position only for mandatory pairs. A later
+  // in-place edit must recheck both streams before restoring the match.
+  skin.requireInputEvidence=true;skin.pcSkinInputs={{posHash,blendHash}};
+  tracker.perf.enabled=true;
+  const auto inputs=[&]{return captureSkinInputs(gpuHandle(command),originals,{1});};
+  const auto initial=inputs();
+  assert(initial.first.hash&&initial.second.hash);
+  weights.front()^=1;
+  const auto skipped=tracker.perf.counts[RenderPerf::PositionSkipped].load();
+  const auto read=tracker.perf.counts[RenderPerf::CrcBytes].load();
+  const auto compared=tracker.perf.counts[RenderPerf::MappedCompareBytes].load();
+  const auto miss=inputs();
+  assert(miss.first.generation==initial.first.generation&&!miss.first.hash&&miss.second.hash!=initial.second.hash);
+  assert(tracker.perf.counts[RenderPerf::PositionSkipped]==skipped+1);
+  assert(tracker.perf.counts[RenderPerf::CrcBytes]==read+weights.size());
+  assert(tracker.perf.counts[RenderPerf::MappedCompareBytes]==compared+weights.size());
+  assert(captureSkinInputs(gpuHandle(command),originals,{0,1}).first.hash);
+  skin.gpuSkinInputs.push_back({{ResourceKind::Storage,0,1},*miss.second.hash});
+  assert(inputs().first.hash);skin.gpuSkinInputs.clear();
+  independentPositions[posHash].insert(1);
+  assert(inputs().first.hash);independentPositions.erase(posHash);
+  pos.back()^=1;weights.front()^=1;
+  const auto restored=inputs();
+  assert(restored.first.hash==crc32c(0,pos.data(),pos.size())&&restored.second==initial.second);
+  skin.pcSkinInputs->second=*initial.second.hash;
+  pos.back()^=1;assert(inputs()==initial);
+  skin.requireInputEvidence=false;skin.pcSkinInputs.reset();tracker.perf.enabled=false;
+ }
  unsigned native=0;
  auto dispatch=[&]{++native;};
  sharedSkinDispatch(device,command,recording,dev,originals,uniform,1,dispatch);

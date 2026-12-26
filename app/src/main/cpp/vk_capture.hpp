@@ -677,7 +677,7 @@ struct RenderPerf {
  using Clock=std::chrono::steady_clock;
  enum Time { Resources,Ini,Plan,LockWait,LockHeld,Unity,Submit,MappedCompare,DrawMatch,BufferTrack,SkinDispatch,SkinInput,Descriptor,Upload,GpuSkin,GpuDraw,TimeCount };
  enum Count { CrcCalls,CrcBytes,CrcNs,MappedEqual,MappedResourceEqual,MappedCompareBytes,SkinHit,SkinMiss,SkinUnmatched,
-              DrawHit,DrawMiss,DrawBinding,DrawContent,DrawOverflow,Uploads,UploadBytes,SkinJobs,SkinVertices,DrawCalls,DrawIndices,CountCount };
+              DrawHit,DrawMiss,DrawBinding,DrawContent,DrawOverflow,Uploads,UploadBytes,SkinJobs,SkinVertices,DrawCalls,DrawIndices,PositionSkipped,CountCount };
  std::atomic<bool> enabled{false};
  std::array<std::atomic<uint64_t>,CountCount> counts{};
  std::array<std::atomic<uint64_t>,TimeCount> samples{},times{};
@@ -725,7 +725,7 @@ struct RenderPerf {
  }
  std::string report(){
   constexpr const char* names[]={"mapped_crc_calls","mapped_crc_bytes","mapped_crc_ns","mapped_unchanged","mapped_resource_unchanged","mapped_compare_range_bytes",
-   "skin_cache_hit","skin_cache_miss","skin_unmatched","draw_cache_hit","draw_cache_miss","draw_binding_changed","draw_resource_changed","draw_overflow","upload_images","upload_bytes","skin_jobs","skin_vertices","packed_draws","packed_indices"};
+   "skin_cache_hit","skin_cache_miss","skin_unmatched","draw_cache_hit","draw_cache_miss","draw_binding_changed","draw_resource_changed","draw_overflow","upload_images","upload_bytes","skin_jobs","skin_vertices","packed_draws","packed_indices","skin_position_skipped"};
   static_assert(std::size(names)==CountCount);
   constexpr const char* timing[]={"collect","ini","plan","lock_wait","lock_held","unity_scan","submit","mapped_compare",
                                   "draw_match","buffer_track","skin_dispatch","skin_input","descriptor_clone","upload","gpu_skin","gpu_draw"};
@@ -834,6 +834,8 @@ private:
  struct Command {
   std::array<ResourceBinding,32> vertices{};Bindings graphics,compute;std::shared_ptr<const SkinFrameSelection> frames;
   uint64_t observedAt=0,checkedAt=0;
+  unsigned vertexLimit=0;
+  bool constantsCurrent=false;
   std::vector<ResourceMatch> observed,vertexDescriptors,observerHits;
   uint64_t observerVersion=~0ull;
   std::optional<uint32_t> fragmentHash;
@@ -1649,7 +1651,7 @@ public:
  void boundDrawResources(uintptr_t command,std::vector<ResourceMatch>& result){
   RenderPerf::Scope timing(perf,RenderPerf::Resources);
   std::lock_guard<std::mutex> lock(m);
-  const auto* state=drawResourcesLocked(command);
+  const auto* state=drawResourcesLocked(command,true);
   if(state)result=state->observed;else result.clear();
  }
  // Resolve only requested element-zero slots. Ambiguous PC identities stay
@@ -1729,9 +1731,12 @@ public:
   if(fragment)*fragment=state->fragmentHash;
  }
 private:
- Command* drawResourcesLocked(uintptr_t command){
+ Command* drawResourcesLocked(uintptr_t command,bool needConstants=false){
   const auto at=commands.find(command);if(at==commands.end())return nullptr;
   auto& state=at->second;
+  // Public observers and vertex controls only inspect shaders, textures and
+  // vertex inputs. Dynamic offsets can stale constants without changing those.
+  if(needConstants&&!state.constantsCurrent)invalidate(state,RenderPerf::DrawBinding);
   if(state.observedAt==graphicsEpoch){
    if(state.checkedAt==resourceVersion||std::all_of(state.dependencies.begin(),state.dependencies.end(),[&](const auto& dependency){
     return dependency.version==dependencyVersion(dependency.kind,dependency.handle);
@@ -1744,13 +1749,15 @@ private:
   perf.count(RenderPerf::DrawMiss);
   auto& result=state.observed;
   result.clear();state.vertexDescriptors.clear();state.observerVersion=~0ull;
+  // A texture program can request the full list right after observation.
+  state.constantsCurrent=needConstants||!renderMods.empty();
   state.checkedAt=resourceVersion;
   state.dependencies.clear();
   auto depend=[&](DependencyKind kind,uint64_t handle,uint64_t version){
    if(handle){state.dependencies.push_back({kind,handle,version});}
   };
-  for(unsigned i=0;i<at->second.vertices.size();i++){
-   const auto& vertex=at->second.vertices[i];
+  for(unsigned i=0;i<state.vertexLimit;i++){
+   const auto& vertex=state.vertices[i];
    if(vertex.generation){
     depend(DependencyKind::Buffer,vertex.handle,dependencyVersion(DependencyKind::Buffer,vertex.handle));
     uint64_t bytes=0;
@@ -1804,7 +1811,7 @@ private:
        state.vertexDescriptors.push_back({slot,img.candidates[candidate],*hash});
      }
      if(key.second)continue;
-    }else if(resource.kind==ResourceKind::Constant){
+    }else if(resource.kind==ResourceKind::Constant&&state.constantsCurrent){
      depend(DependencyKind::Buffer,resource.handle,dependencyVersion(DependencyKind::Buffer,resource.handle));
      auto buffer=resource;
      if(auto offset=sets[i].offsets.find(key);offset!=sets[i].offsets.end()){
@@ -3263,6 +3270,7 @@ public:
   const auto& old=state.vertices[slot];
   if(std::tie(old.handle,old.offset,old.size,old.generation)!=std::tie(handle,offset,size,generation)){invalidate(state,RenderPerf::DrawBinding);}
   state.vertices[slot]={ResourceKind::Vertex,handle,offset,size,generation};
+  if(generation)state.vertexLimit=std::max(state.vertexLimit,slot+1);
  }
  void descriptorLayout(uint64_t layout,std::vector<DescriptorKey> entries,std::map<unsigned,unsigned> counts,
                        std::map<unsigned,unsigned> storage={},bool opaqueStorage=false){std::sort(entries.begin(),entries.end());
@@ -3325,12 +3333,16 @@ public:
    if(set==descriptors.end()||!set->second.layout){resetTrailing(first+i);return;}
    const auto& dynamic=set->second.layout->dynamic;
    if(dynamic.size()>offsetCount-consumed||(!offsets&&!dynamic.empty())){resetTrailing(first+i);return;}
-   bool same=to.handle==sets[i]&&to.generation==set->second.generation&&to.offsets.size()==dynamic.size();
-   for(size_t j=0;same&&j<dynamic.size();j++){
-    const auto old=to.offsets.find(dynamic[j]);
-    same=old!=to.offsets.end()&&old->second==offsets[consumed+j];
+   if(to.handle==sets[i]&&to.generation==set->second.generation&&to.offsets.size()==dynamic.size()){
+    // Descriptor layout and dynamic keys are fixed for this allocation.
+    for(const auto& key:dynamic){
+     auto& old=to.offsets.at(key);
+     const auto value=offsets[consumed++];
+     if(!compute&&old!=value)c.constantsCurrent=false;
+     old=value;
+    }
+    continue;
    }
-   if(same){consumed+=unsigned(dynamic.size());continue;}
    changed();to={};
    to.handle=sets[i];to.generation=set->second.generation;
    for(const auto& key:dynamic)to.offsets.emplace(key,offsets[consumed++]);

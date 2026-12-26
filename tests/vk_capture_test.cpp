@@ -583,9 +583,38 @@ int main(){
   gpu.copied(1,6,&vertex,1,9);gpu.submitted(9);
   gpu.boundDrawResources(8,observed);assert(observed.size()==bindings);
   assert(gpu.perf.counts[RenderPerf::DrawMiss]==misses&&gpu.perf.counts[RenderPerf::DrawHit]==hits+2);
-  gpu.bindDescriptors(8,false,40,0,sets,1,&wrong,1);
+  // Changing a dynamic offset does not change public texture matches.
+  // A full resource request must still see the newly selected constant.
+  const std::set<uint32_t> watched{texture};
+  for(unsigned i=0;i<1000;++i){
+   gpu.bindDescriptors(8,false,40,0,sets,1,i%2?&wrong:&offset,1);
+   gpu.boundObservationResources(8,watched,observed);
+   assert(observed.size()==1&&observed.front().hash==texture);
+  }
+  assert(gpu.perf.counts[RenderPerf::DrawMiss]==misses&&gpu.perf.counts[RenderPerf::DrawHit]==hits+1002);
   gpu.boundDrawResources(8,observed);
   assert(gpu.perf.counts[RenderPerf::DrawMiss]==misses+1);
+  assert(!matched(8));
+  gpu.bindVertex(8,31,3,0);
+  gpu.boundObservationResources(8,watched,observed);
+  assert(observed.size()==1);
+  gpu.boundDrawResources(8,observed);
+  assert(std::any_of(observed.begin(),observed.end(),[&](const auto& r){
+   return r.slot.kind==ResourceKind::Vertex&&r.slot.binding==31&&r.hash==hash(6,8);
+  }));
+  gpu.bindVertex(8,31,0,0);
+  gpu.updated(81,4,4,4,stagingBytes.data()+4);
+  gpu.updated(81,4,8,4,stagingBytes.data()+8);
+  for(auto value:{offset,wrong}){
+   bind(81,value);
+   gpu.boundObservationResources(81,watched,observed);
+   assert(observed.size()==1&&observed.front().hash==texture);
+   gpu.boundDrawResources(81,observed);
+   assert(std::any_of(observed.begin(),observed.end(),[&](const auto& r){
+    return r.slot.kind==ResourceKind::Constant&&r.hash==hash(4+value,4);
+   }));
+  }
+  gpu.beginCommands(81);
   bind(8,offset);
   gpu.descriptorWrite(44,0,0,{ResourceKind::Texture,21});
   gpu.descriptorCopy(44,0,0,42,0,0,1);assert(matched(8).slot==3);
