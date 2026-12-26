@@ -134,6 +134,12 @@ public:
    }
   }
   if(source==Source::VulkanModel)indexSkinEffects();
+  // Only the slot names are fixed. The live INI still selects resources,
+  // runs post commands and resolves material overrides on every draw.
+  for(const auto& [part,fields]:spec.parts){
+   auto& slots=partSlots[part];
+   for(const auto& field:fields)if(field.pass==part)slots.insert(field.slot);
+  }
   for(auto& p:persisted){auto g=engine.globals.find(p.first);if(g!=engine.globals.end()&&(g->second.flags&migoto::VarPersist))restored.insert(p.first);}
   for(auto& r:engine.resources)if(!spec.resources.count(r.first)&&!engine.materialResources.count(r.first))unknown.push_back(r.second.name);
   if(source==Source::Replay){
@@ -218,26 +224,28 @@ public:
   }
   if(!result.skip&&!sameBindings(result.bindings))return {};
   const auto fields=spec.parts.find(part);if(fields==spec.parts.end())return {};
-  std::set<std::string> slots;
-  for(const auto& field:fields->second){if(field.pass==part){slots.insert(field.slot);}}
+  const auto& slots=partSlots.at(part);
   const auto packedBindings=[&](const migoto::IssuedDraw& draw,auto&& defer){
    for(const auto& binding:draw.bindings){
-    if(binding.first.rfind("mat-",0)==0&&slots.count(binding.first))continue;
+    const bool packed=slots.count(binding.first);
+    if(packed&&binding.first.rfind("mat-",0)==0)continue;
     const auto original=d.bindings.find(binding.first);
     if(original!=d.bindings.end()&&binding.second==original->second)continue;
     if(effectSlot(binding.first)||computeSlot(binding.first))continue;
-    if(result.skip&&!slots.count(binding.first)&&capturedPixelBinding(binding,draw.bindings,slots))continue;
-    if(!slots.count(binding.first)&&defer(binding.first))continue;
-    if(result.skip&&!slots.count(binding.first)&&unusedPixelBinding(binding.first,binding.second))continue;
+    if(result.skip&&!packed&&capturedPixelBinding(binding,draw.bindings,slots))continue;
+    if(!packed&&defer(binding.first))continue;
+    if(result.skip&&!packed&&unusedPixelBinding(binding.first,binding.second))continue;
     // Explicit PS unbinds are part of the packed identity ("null" vs
     // inherited "-"). Only a row with that exact snapshot may be selected.
-    if(result.skip&&slots.count(binding.first)&&binding.second.kind==migoto::Ref::Null&&
+    if(result.skip&&packed&&binding.second.kind==migoto::Ref::Null&&
        migoto::startsWith(binding.first,"ps-t")&&migoto::slotName(binding.first))continue;
-    if(!slots.count(binding.first)||binding.second.kind!=migoto::Ref::Mod)return false;
+    if(!packed||binding.second.kind!=migoto::Ref::Mod)return false;
    }
    return true;
   };
   LiveDraw plan;plan.original=!result.skip;plan.shaderCalls=std::move(result.shaderCalls);
+  plan.instances.reserve(result.draws.size());
+  if(d.shaderRegex||d.offsetRegex)plan.effects.reserve(result.draws.size());
   std::vector<size_t> precedingDraws;
   if(!result.clears.empty()||!result.copies.empty()||!result.outputs.empty()||!result.texFxRequests.empty()){
    precedingDraws.resize(result.draws.size()+1);
@@ -432,6 +440,7 @@ public:
   }
   plan.unsupported=std::move(result.omittedComposites);
   plan.callerEffect=std::move(result.shaderRegex);
+  plan.packedSignatureEnds.reserve(plan.packed);
   plan.signature=signature(part,&result,&d.bindings,plan.packed?&plan.packedSignatureEnds:nullptr,
                            d.live&&d.packedMaterials?&plan.baseSkin:nullptr);
   if(!undo){local.commit();}
@@ -456,15 +465,23 @@ public:
  // ModelConverter drawCalls).
  std::string signature(const std::string& part,const migoto::DrawResult* live=nullptr,const Bindings* original=nullptr,
                        std::vector<size_t>* packedEnds=nullptr,bool* base=nullptr)const{
-  auto it=spec.parts.find(part);auto own=current.find(part);if(it==spec.parts.end()||(!live&&own==current.end()))return "?";
-  const auto& r=live?*live:own->second;std::vector<const migoto::IssuedDraw*> drawn;
-  for(auto& d:r.draws){if(!d.probePoint&&!d.fromCaller&&!d.scopedNonIndexed()&&!d.autoVertices()&&d.kind!="dispatch"&&!emptyIndexed(d)){drawn.push_back(&d);}}
-  if(drawn.empty())return r.skip?"hidden":"original";
-  std::string out=r.skip?"":"original|";
-  for(auto* p:drawn){
-   appendPackedDraw(out,part,it->second,*p,live?original:nullptr,base);
-   if(packedEnds){packedEnds->push_back(out.size());}
+  const auto it=spec.parts.find(part);
+  if(it==spec.parts.end())return "?";
+  if(!live){
+   const auto own=current.find(part);
+   if(own==current.end())return "?";
+   live=&own->second;original=nullptr;
   }
+  // Append in execution order without allocating a second list of draws.
+  std::string out;
+  for(const auto& draw:live->draws){
+   if(draw.probePoint||draw.fromCaller||draw.scopedNonIndexed()||draw.autoVertices()||
+      draw.kind=="dispatch"||emptyIndexed(draw))continue;
+   if(out.empty()&&!live->skip)out="original|";
+   appendPackedDraw(out,part,it->second,draw,original,base);
+   if(packedEnds)packedEnds->push_back(out.size());
+  }
+  if(out.empty())return live->skip?"hidden":"original";
   return out;}
 private:
  // Keep the compute output alive for other consumers. Only packed position
@@ -479,23 +496,48 @@ private:
                        const migoto::IssuedDraw& d,const Bindings* original,bool* base=nullptr)const{
    const bool instanced=d.kind=="drawindexedinstanced";
    const bool indexed=instanced||d.kind=="drawindexed";
-   out+="kind="+std::string(indexed?"drawindexed":d.kind)+";";
+   if(indexed)out+="kind=drawindexed;";
+   else{out+="kind=";out+=d.kind;out+=';';}
    if(indexed&&d.automatic)out+="count=auto;start=0;base=0;";
-   else if(indexed&&d.args.size()==(instanced?5u:3u))out+="count="+number(d.args[0])+";start="+number(d.args[instanced?2:1])+";base="+number(d.args[instanced?3:2])+";";
-   else{out+="args=";for(size_t i=0;i<d.args.size();i++)out+=(i?",":"")+number(d.args[i]);out+=d.automatic?";auto":"";out+=";";}
-   for(auto& f:fields){const std::map<std::string,migoto::Ref>* b=&d.bindings;
-    if(f.pass!=part){auto other=current.find(f.pass);b=nullptr;if(other!=current.end())b=other->second.draws.empty()?&other->second.bindings:&other->second.draws.front().bindings;}
-    migoto::Ref ref;if(b){auto x=b->find(f.slot);if(x!=b->end())ref=x->second;}
+   else if(indexed&&d.args.size()==(instanced?5u:3u)){
+    out+="count=";out+=number(d.args[0]);out+=";start=";out+=number(d.args[instanced?2:1]);
+    out+=";base=";out+=number(d.args[instanced?3:2]);out+=';';
+   }else{
+    out+="args=";
+    for(size_t i=0;i<d.args.size();i++){if(i)out+=',';out+=number(d.args[i]);}
+    if(d.automatic)out+=";auto";
+    out+=';';
+   }
+   // Read the issued snapshot in place. Ref can own GPU leases and long
+   // resource names, neither of which needs copying to build a lookup key.
+   for(const auto& f:fields){
+    out+=f.name;out+='=';
+    const auto* bindings=&d.bindings;
+    const bool local=f.pass==part;
+    if(!local){
+     const auto other=current.find(f.pass);
+     if(other==current.end()){out+="-;";continue;}
+     bindings=other->second.draws.empty()?&other->second.bindings:&other->second.draws.front().bindings;
+    }
+    const auto at=bindings->find(f.slot);
+    if(at==bindings->end()){out+="-;";continue;}
+    const auto& ref=at->second;
     if(original&&ref.kind==migoto::Ref::Game){
-     const auto initial=liveBindings.find(f.pass);
-     const auto* bindings=f.pass==part?original:initial==liveBindings.end()?nullptr:&initial->second;
-     if(bindings){
-      const auto slot=bindings->find(f.slot);if(slot!=bindings->end()&&slot->second==ref){ref={};}
+     const auto* initial=original;
+     if(!local){
+      const auto prior=liveBindings.find(f.pass);
+      initial=prior==liveBindings.end()?nullptr:&prior->second;
+     }
+     if(initial){
+      const auto slot=initial->find(f.slot);
+      if(slot!=initial->end()&&slot->second==ref){out+="-;";continue;}
      }
     }
-    const auto* seed=base&&f.name=="position"&&f.pass!=part?positionSeed(ref):nullptr;
-    if(seed)*base=true;
-    out+=f.name+"="+(seed?*seed:identity(ref))+";";}
+    const auto* seed=base&&f.name=="position"&&!local?positionSeed(ref):nullptr;
+    if(seed){*base=true;out+=*seed;}
+    else appendIdentity(out,ref);
+    out+=';';
+   }
    out+="|";
  }
 public:
@@ -855,6 +897,7 @@ private:
  }
  migoto::PackedDrawPolicy skinPolicy;
  const LogicSpec& spec;std::shared_ptr<migoto::Engine> state;migoto::Engine& engine;std::vector<migoto::Session::Pass> passes;
+ std::map<std::string,std::set<std::string>> partSlots;
  std::map<std::string,Bindings> liveBindings;
  std::vector<size_t> choiceOrder;
  std::map<std::string,migoto::DrawResult> current;int matched=-1;bool clock=false;uint32_t last=0;std::set<std::string> restored;
@@ -889,11 +932,24 @@ private:
  static std::string number(float v){if(std::fabs(v)<1e15f&&v==float(int64_t(v)))return std::to_string(int64_t(v));char b[32];std::snprintf(b,sizeof b,"%.9g",double(v));return b;}
  // What the converter calls a ref: a [Resource] by its identity (file and layout; aliases of one file are one), a game
  // resource by its hash, "null", or "-" when nothing is bound.
- std::string identity(const migoto::Ref& r)const{switch(r.kind){case migoto::Ref::None:return "-";case migoto::Ref::Null:return "null";
-   case migoto::Ref::Attachment:case migoto::Ref::Buffer:return migoto::describe(engine,r);
-   case migoto::Ref::Game:{char b[16];std::snprintf(b,sizeof b,"game:%08x",r.hash);return b;}
-   case migoto::Ref::Mod:{auto it=spec.resources.find(r.resource);return it==spec.resources.end()?"unknown:"+r.resource:it->second;}}
-  return "?";}
+ void appendIdentity(std::string& out,const migoto::Ref& r)const{
+  switch(r.kind){
+   case migoto::Ref::None:out+='-';return;
+   case migoto::Ref::Null:out+="null";return;
+   case migoto::Ref::Attachment:case migoto::Ref::Buffer:out+=migoto::describe(engine,r);return;
+   case migoto::Ref::Game:{char b[16];std::snprintf(b,sizeof b,"game:%08x",r.hash);out+=b;return;}
+   case migoto::Ref::Mod:{
+    const auto it=spec.resources.find(r.resource);
+    if(it==spec.resources.end()){out+="unknown:";out+=r.resource;}
+    else out+=it->second;
+    return;
+   }
+  }
+  out+='?';
+ }
+ std::string identity(const migoto::Ref& r)const{
+  std::string out;appendIdentity(out,r);return out;
+ }
  void draws(bool describeMiss=true){
   for(auto& p:passes)current[p.name]=engine.draw(p.draw);
   // The frame shown now stays while it still matches (identical frames are common); else the first that matches.

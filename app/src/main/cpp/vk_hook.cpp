@@ -15510,7 +15510,9 @@ std::optional<std::vector<SkinGateSlot>> skinGateArguments(const TintDraw& plan,
  // An indirect draw cannot suppress a separate transfer, render pass or dispatch.
  if(!caller.indexed||skinGateEffects(plan)||
     (!plan.skip&&!(plan.bindings&1))||(!firstInstance&&caller.firstInstance))return {};
- std::vector<SkinGateSlot> args{{caller.count,caller.instances,caller.first,uint32_t(caller.baseVertex),caller.firstInstance}};
+ std::vector<SkinGateSlot> args;
+ args.reserve(1+(plan.skip?0:std::max<size_t>(1,plan.draws.size()))+size_t(plan.originalAfter.has_value()));
+ args.push_back({caller.count,caller.instances,caller.first,uint32_t(caller.baseVertex),caller.firstInstance});
  if(plan.skip){
   if(!plan.draws.empty()||plan.originalAfter||plan.callerShader.pipeline)return {};
  }else if(plan.draws.empty()){
@@ -15876,6 +15878,7 @@ bool prepareSkinGate(VkDevice device,TintDevice& dev,TintCmd& state,TintDraw& pl
  // A skip has no replacement bindings to restore. The caller still owns vb0.
  gate.current=state.vertex[0];gate.revision=plan.skinUse.first;gate.meshVersion=plan.skinUse.second;
  gate.textures=plan.textures;
+ gate.instances.reserve(args.size());
  for(size_t i=0;i<args.size();++i){
   gate.instances.push_back(args[i][1]);
   if(i){args[i][1]=0;}
@@ -16605,6 +16608,7 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
     if(selection.packed){
      const auto& route=profile.logicPasses[shared.slot];
      const auto& converted=profile.iniDraws[shared.slot];
+     liveRows.reserve(selection.packed);
      if(!selectPackedRows(route,selection,converted,liveRows,plan.bindings)){
       liveRows.clear();
       const auto selected=route.rows.find(selection.signature);
@@ -16802,6 +16806,8 @@ TintDraw tintDraw(VkCommandBuffer c,unsigned part,ms::vkcap::SkinHit shared={},u
      const auto it=profile.shaderImages.find(name);
      return it==profile.shaderImages.end()?std::nullopt:std::optional<unsigned>(it->second);
     };
+    // Reserve only the selected INI passes, never all possible outfit rows.
+    if(live)plan.draws.reserve(selection.total+layers.size());
     for(size_t drawIndex=0,packedIndex=0;drawIndex<(live?selection.total:rows.size());drawIndex++){
      if(!selection.dispatches.empty()){
       const auto compute=selection.dispatches.find(drawIndex);

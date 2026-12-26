@@ -276,6 +276,42 @@ endif
   assert(unsafe.drawLive("Mesh",d).signature.empty());
  }
 }
+static void liveDrawSignatures(){
+ LogicSpec spec;
+ spec.parts["Mesh"]={{"ib","Mesh","ib"},{"position","Skin","vb0"},{"ps-t0","Mesh","ps-t0"}};
+ spec.resources={{"resourceindices","file:indices"},{"resourcecolor","file:color"}};
+ spec.files={{"","mesh.ini",R"ini(
+[Constants]
+global $style = 0
+[ResourceIndices]
+[ResourceColor]
+[TextureOverrideMesh]
+hash = 12345678
+handling = skip
+ib = ResourceIndices
+drawindexed = 3,0,0
+if $style
+ ps-t0 = ResourceColor
+else
+ ps-t0 = null
+endif
+drawindexed = 6,3,0
+)ini"}};
+ LogicDriver driver(spec,{},LogicDriver::Source::VulkanModel);
+ migoto::DrawInfo d;d.packedMaterials=d.live=true;d.checks={"ib"};
+ d.bindings={{"ib",migoto::Ref::game(0x12345678)},{"ps-t0",migoto::Ref::game(0xaa)}};
+ const auto original=migoto::Ref::game(0xbb);
+ driver.useRelated("Skin",{{{"vb0",original}},{{"vb0",original}}});
+ const std::string first="kind=drawindexed;count=3;start=0;base=0;ib=file:indices;position=-;ps-t0=-;|";
+ for(int style:{0,1,0}){
+  assert(driver.set("$style",style));
+  const auto plan=driver.drawLive("Mesh",d);
+  const auto expected=first+"kind=drawindexed;count=6;start=3;base=0;ib=file:indices;position=-;ps-t0="+
+                      (style?"file:color":"null")+";|";
+  assert(plan.signature==expected&&plan.packed==2);
+  assert((plan.packedSignatureEnds==std::vector<size_t>{first.size(),expected.size()}));
+ }
+}
 static void reflectedSkinMaterials(){
  LogicSpec spec;
  spec.sampledSlots=3;
@@ -374,7 +410,7 @@ drawindexed = 3,3,0
  assert(asymmetric.drawLive("Mesh",d).slotMaterials.empty());
 }
 int main(int argc,char**argv){
- if(argc==1){vulkanUvPacking();packedSkinFallback();reflectedSkinMaterials();}
+ if(argc==1){vulkanUvPacking();packedSkinFallback();liveDrawSignatures();reflectedSkinMaterials();}
  // The converter's Present rehearsal (called by the Java tests in place of NativeBridge.rehearse): request file in, reply out.
  if(argc==3&&std::string(argv[1])=="--rehearse"){std::cout<<rehearseJson(text(argv[2]))<<"\n";return 0;}
  if(argc==3&&std::string(argv[1])=="--draws"){std::cout<<drawsJson(text(argv[2]))<<"\n";return 0;}

@@ -1809,6 +1809,21 @@ static void matching(){
 // AfterDraw runs the post lists of what each checked slot holds after the pre lists: a slot rebound to a mod
 // resource matches nothing (the core's model of upstream, where mod resources carry no tracked hash; unverified).
 static void postRematch(){
+ // A packed draw may finish with only MOD slots. A remaining live game
+ // binding must still run its post commands on a separate binding snapshot.
+ {
+  auto engine=loaded({{"","[ResourceA]\nfilename = a.ib\n[TextureOverrideMesh]\nhash = 11111111\nib = ResourceA\n"
+                            "[TextureOverridePost]\nhash = 22222222\npost ib = null\npost draw = 3,0\n"}});
+  auto draw=drawOf({{"ib",Ref::game(0x11111111)}},{"ib","ps-t0"});
+  draw.live=draw.packedMaterials=true;
+  auto onlyMod=engine.draw(draw);
+  CHECK(onlyMod.bindings.at("ib").kind==Ref::Mod&&onlyMod.draws.empty());
+  CHECK(count(engine,Diagnostic::Notice,"没有可追踪的 hash")==1);
+  draw.bindings["ps-t0"]=Ref::game(0x22222222);
+  auto mixed=engine.draw(draw);
+  CHECK(mixed.bindings.at("ib").kind==Ref::Mod&&mixed.draws.size()==1);
+  CHECK(!mixed.draws.empty()&&mixed.draws.front().bindings.at("ib").kind==Ref::Null);
+ }
  Engine e=loaded({{"","[Constants]\nglobal $post = 0\nglobal $post2 = 0\n[ResourceA]\nfilename = a.ib\n"
   "[TextureOverrideRebind]\nhash = f0000001\nib = ResourceA\npost $post = 1\n[TextureOverrideKeep]\nhash = f0000002\npost $post2 = 1\n"}});
  e.draw(drawOf({{"ib",Ref::game(0xf0000001)}},{"ib"}));CHECK_EQ(var(e,"$post"),0.0f);CHECK(count(e,Diagnostic::Notice,"没有可追踪的 hash")>=1);

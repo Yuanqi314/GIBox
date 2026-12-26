@@ -3526,7 +3526,17 @@ inline DrawResult Engine::draw(const DrawInfo& d,DrawUndo* undo,const PackedDraw
   RunState s(*this);s.material=std::move(pre.material);s.outputs=std::move(pre.outputs);
   s.pendingShapes=std::move(pre.pendingShapes);s.copyOccurrences=std::move(pre.copyOccurrences);
   s.bufferWrites=std::move(pre.bufferWrites);s.post=true;s.afterCaller=true;s.draw=&d;s.result=&r;s.undo=undo;
-  auto after=r.bindings;s.bindings=&after;
+  // A fully replaced draw often has only MOD and null bindings left.
+  // checkSlot still reports notices, but cannot execute a list for those.
+  // Any possible post writer gets an isolated copy of the pre-draw state.
+  ResourceBindings after;
+  const bool readOnly=d.packedMaterials&&!regex&&!d.offsetRegex&&d.shaderLists.empty()&&
+   std::all_of(r.bindings.begin(),r.bindings.end(),[](const auto& entry){
+    const auto kind=entry.second.kind;
+    return kind==Ref::Mod||kind==Ref::Null||kind==Ref::None;
+   });
+  if(readOnly)s.bindings=&r.bindings;
+  else{after=r.bindings;s.bindings=&after;}
   for(auto& slot:d.checks)checkSlot(s,slot,false,"draw "+slot+" (post)");
   shaders(s);
   if(regex){
