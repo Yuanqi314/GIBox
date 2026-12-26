@@ -46,6 +46,20 @@ public final class SharedModsTest {
   roots.put("b",b);SharedMods reopened=new SharedMods(files,roots);reopened.initialize("global");reopened.prepare("global");ok(text(b,"models/A/model.bin").equals("payload-two")&&Boolean.FALSE.equals(doc(b).get("enabled")),"newly installed game did not get existing conversion/state");
   reopened.delete("A");ok(!source.exists()&&!target.exists()&&!new File(b,"models/A").exists()&&!new File(files,"converted/A").exists(),"deletion did not reach every copy");
   put(b,"models/A/model.json","{\"generation\":\"leftover\"}");put(b,"models/A/model.bin","leftover");reopened.prepare("cn");ok(!new File(b,"models/A").exists(),"deleted model resurrected from stale client");
+  Map<String,Object> menu=doc(cn);
+  menu.put("gameMenu",true);menu.put("gameMenuEdit",101);menu.put("keySeq",98);menu.put("gameMenuKeySeq",98);
+  menu.put("selected",Collections.singletonList("B"));menu.put("enabled",true);
+  menu.put("keys",Collections.singletonMap("B",Collections.singletonList(Collections.singletonMap("seq",98))));
+  put(cn,"control.json",Json.write(menu));reopened.initialize("cn");
+  ok(doc(global).get("selected").equals(Collections.singletonList("B"))&&Boolean.TRUE.equals(doc(global).get("enabled")),"in-game selection lost");
+  ok(!doc(cn).containsKey("gameMenuEdit")&&!doc(global).containsKey("gameMenu"),"menu setting must be local");
+  ok(((Number)doc(global).get("keySeq")).longValue()==98&&!((Map<?,?>)doc(global).get("keys")).containsKey("B"),"game input replayed in another client");
+  ok(((Map<?,?>)doc(cn).get("keys")).containsKey("B"),"pending event dropped");
+  reopened.initialize("cn");reopened.saveControl("cn",reopened.loadControl("cn"));
+  ok(((Map<?,?>)doc(cn).get("keys")).containsKey("B")&&!((Map<?,?>)doc(global).get("keys")).containsKey("B"),"refresh leaked or dropped a local input");
+  menu=doc(global);menu.put("selected",Collections.emptyList());menu.put("gameMenuKeySeq",99);menu.put("keySeq",99);
+  put(global,"control.json",Json.write(menu));reopened.initialize("cn");
+  ok(doc(cn).get("selected").equals(Collections.singletonList("B"))&&!doc(cn).containsKey("gameMenuKeySeq"),"key-only input overwrote shared selection");
   ModelConverter.remove(base);System.out.println("Shared mods: PASS (one payload, migration and backups, global switches/variants/key events, local diagnostics and mappings, late-installed client, deletion)");
  }
 }

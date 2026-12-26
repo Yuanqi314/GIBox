@@ -16,6 +16,29 @@ import java.lang.reflect.Proxy;
 
 /** Observes input in the game window and owns gestures that begin within a drawn INI menu. */
 final class GameInput implements InvocationHandler {
+    // A single snapshot per game process. Loader can finish on either side
+    // of Activity.onResume. Never resolve the optional UI while disabled.
+    private static Boolean menuEnabled;
+    private static java.lang.ref.WeakReference<Activity> waiting;
+    static synchronized void configureMenu(String pkg) {
+        if (menuEnabled != null) return;
+        menuEnabled = Control.load(pkg).optBoolean("gameMenu", false);
+        Activity activity = waiting == null ? null : waiting.get();
+        waiting = null;
+        if (menuEnabled && activity != null) activity.runOnUiThread(() -> attachMenu(activity));
+    }
+    private static synchronized void menuWindow(Activity activity) {
+        if (menuEnabled == null) waiting = new java.lang.ref.WeakReference<>(activity);
+        else if (menuEnabled) attachMenu(activity);
+    }
+    private static void attachMenu(Activity activity) {
+        try {
+            if (!activity.isFinishing()) Class.forName("com.gibox.tool.GameMenu")
+                    .getMethod("install", Activity.class).invoke(null, activity);
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+            Log.e("GIBox", "游戏内模组管理加载失败", error);
+        }
+    }
     private final Window.Callback delegate;
     private final View decor;
     private final int[] origin = new int[2];
@@ -33,6 +56,7 @@ final class GameInput implements InvocationHandler {
     static void install(Activity activity) {
         try {
             attach(activity);
+            menuWindow(activity);
         } catch (RuntimeException | LinkageError error) {
             Log.e("GIBox", "无法连接游戏窗口输入", error);
         }

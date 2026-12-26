@@ -215,7 +215,13 @@ public final class Control {
     /** One key input: a press (back: a cycle's back =), "select" a cycle's preset by position (activated as stepping to it
      *  would: its condition, transition and run list), or "hold" "down" / "up" for a hold key. */
     public static synchronized long keyInput(String pkg, String model, int file, String section, boolean back, int select, String hold) throws Exception {
-        JSONObject j = load(pkg); long seq = j.optLong("keySeq", 0) + 1; j.put("keySeq", seq);
+        JSONObject j = load(pkg);
+        long seq = queueKey(j, model, file, section, back, select, hold);
+        save(pkg, j);
+        return seq;
+    }
+    static long queueKey(JSONObject j, String model, int file, String section, boolean back, int select, String hold) throws Exception {
+        long seq = j.optLong("keySeq", 0) + 1; j.put("keySeq", seq);
         JSONObject all = j.optJSONObject("keys"); if (all == null) all = new JSONObject();
         JSONArray old = all.optJSONArray(model), keep = new JSONArray(); if (old != null) for (int i = Math.max(0, old.length() - 15); i < old.length(); i++) { JSONObject x = old.optJSONObject(i); if (x != null) keep.put(x); }
         JSONObject p = new JSONObject(); p.put("seq", seq); p.put("file", file); p.put("section", section); if (back) p.put("back", true);
@@ -223,7 +229,6 @@ public final class Control {
         // A suspended renderer may resume much later. Releases must always get through.
         if (!"up".equals(hold)) p.put("expires", System.currentTimeMillis() + 15000L);
         all.put(model, keep); j.put("keys", all);
-        save(pkg, j);
         return seq;
     }
     public static int variable(String pkg, String model, String var, int fallback) {

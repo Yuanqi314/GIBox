@@ -32,6 +32,36 @@ public final class SharedMods {
         }
         replicate(null,null,read(state));
     }
+
+    // The game can only write its local control. Import explicit selection
+    // changes on return. A key press alone must never restore a stale selection.
+    private void importMenuChanges(Collection<Map<String,Object>> clients,Map<String,Object> shared)throws Exception{
+        long newest=0,seq=((Number)shared.getOrDefault("keySeq",0)).longValue();
+        boolean changed=false;
+        for(Map<String,Object> game:clients){
+            if(game.get("gameMenuEdit") instanceof Number&&game.get("selected") instanceof List&&game.get("enabled") instanceof Boolean){
+                long edit=((Number)game.get("gameMenuEdit")).longValue();
+                if(edit>newest){
+                    List<?> selection=(List<?>)game.get("selected");
+                    for(Object item:selection)name(Json.str(item,"selected",512));
+                    shared.put("selected",selection);
+                    shared.put("enabled",game.get("enabled"));
+                    newest=edit;
+                    changed=true;
+                }
+            }
+            // Advance the shared counter without replaying local hold/cycle events.
+            if(game.get("gameMenuKeySeq") instanceof Number&&Objects.equals(game.get("gameMenuKeySeq"),game.get("keySeq"))){
+                long local=((Number)game.get("gameMenuKeySeq")).longValue();
+                if(local>seq){
+                    seq=local;
+                    shared.put("keySeq",game.get("keySeq"));
+                    changed=true;
+                }
+            }
+        }
+        if(changed)write(state,Json.write(shared));
+    }
     /** Seed declared integer outfit variables from the chosen client's matching INI, once at migration. */
     private static void restoreChoices(File root,Map<String,Object> common){
         Map<String,Object> all=common.get("variables") instanceof Map?Json.obj(common.get("variables"),"variables"):new LinkedHashMap<>();
@@ -56,7 +86,23 @@ public final class SharedMods {
         write(state,Json.write(common));replicate(pkg,doc,common);
     }
     private void replicate(String changed,Map<String,Object> updated,Map<String,Object> common)throws Exception{
-        List<String> failed=new ArrayList<>();for(String pkg:games.keySet())try{Map<String,Object> doc=pkg.equals(changed)?new LinkedHashMap<>(updated):local(new File(root(pkg),"control.json"));doc.putAll(common);
+        Map<String,Map<String,Object>> clients=new LinkedHashMap<>();
+        for(String pkg:games.keySet()){
+            Map<String,Object> doc=pkg.equals(changed)?new LinkedHashMap<>(updated):local(new File(root(pkg),"control.json"));
+            clients.put(pkg,doc);
+        }
+        if(changed==null)importMenuChanges(clients.values(),common);
+        List<String> failed=new ArrayList<>();
+        for(String pkg:games.keySet())try{
+            Map<String,Object> doc=clients.get(pkg);
+            doc.remove("gameMenuEdit");
+            // Keep pending local events through repeated refreshes, until a new app command replaces them.
+            Object localKeys=null;
+            if(doc.containsKey("gameMenuKeySeq")&&Objects.equals(doc.get("gameMenuKeySeq"),common.get("keySeq"))){
+                localKeys=(pkg.equals(changed)?local(new File(root(pkg),"control.json")):doc).get("keys");
+            }else doc.remove("gameMenuKeySeq");
+            doc.putAll(common);
+            if(localKeys instanceof Map)doc.put("keys",localKeys);
             String text=Json.write(doc);File target=new File(root(pkg),"control.json");if(!target.isFile()||!new String(Files.readAllBytes(target.toPath()),StandardCharsets.UTF_8).equals(text))write(target,text);
         }catch(Exception e){failed.add(pkg+"："+e.getMessage());}
         if(!failed.isEmpty())throw new IOException("同步 MOD 开关失败："+String.join("；",failed));

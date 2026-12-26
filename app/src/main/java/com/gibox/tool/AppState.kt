@@ -795,6 +795,10 @@ class AppState private constructor(private val context: Context) {
         Control.setHideUid(pkg, on)
         AppLog.info(pkg, LOGGER, "hide-uid " + if (on) "开启（重启游戏后生效）" else "关闭")
     }
+    fun gameMenu(): Boolean = currentControl.optBoolean("gameMenu", false)
+    fun setGameMenu(on: Boolean) = savePreference("保存游戏内模组管理设置") { pkg ->
+        Control.save(pkg, Control.load(pkg).put("gameMenu", on))
+    }
     fun synthesisButton(): Boolean = currentControl.optBoolean("synthesisButton", false)
     fun setSynthesisButton(on: Boolean) = savePreference("保存随身合成台设置") { pkg -> Control.setSynthesisButton(pkg, on) }
     fun cameraFade(): String = Control.cameraFade(currentControl)

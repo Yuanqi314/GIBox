@@ -22,3 +22,8 @@
     native <methods>;
 }
 -keepclasseswithmembers class com.gibox.tool.ConversionIO { native <methods>; }
+
+# The game loads this view only after the startup preference was enabled.
+-keep class com.gibox.tool.GameMenu {
+    public static void install(android.app.Activity);
+}
