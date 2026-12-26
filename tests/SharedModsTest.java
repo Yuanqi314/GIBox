@@ -33,7 +33,9 @@ public final class SharedModsTest {
   ok(Boolean.FALSE.equals(doc(cn).get("enabled"))&&doc(cn).get("selected").equals(Collections.emptyList())&&Json.write(doc(cn).get("variables")).contains("2"),"global choices did not reach CN");
   ok(((Number)doc(cn).get("exportBones")).intValue()==7&&doc(cn).get("logLevel").equals("debug"),"CN diagnostics/request overwritten");
   File source=new File(cn,"models/A");put(source,"model.json","{\"generation\":\"one\"}");put(source,"model.bin","payload-one");put(source,"logic/main.ini","INI");put(source,"learned.json","CN learned");put(source,"texture-mapping.json","CN textures");put(source,"bonemap-Part0.tsv","CN bones");
-  File target=new File(global,"models/A");put(target,"model.json","{\"generation\":\"old-global\"}");put(target,"model.bin","old payload");put(target,"learned.json","global old");shared.prepare("cn");
+  File target=new File(global,"models/A");put(target,"model.json","{\"generation\":\"old-global\"}");put(target,"model.bin","old payload");put(target,"learned.json","global old");
+  ok(shared.prepare("cn"),"changed deployment should refresh the library");
+  ok(!shared.prepare("cn"),"unchanged startup should not scan the library again");
   ok(text(target,"model.bin").equals("payload-one")&&text(target,"logic/main.ini").equals("INI"),"payload not distributed");
   ok(new File(source,"learned.json").isFile()&&!new File(target,"learned.json").exists()&&!new File(target,"texture-mapping.json").exists()&&!new File(target,"bonemap-Part0.tsv").exists(),"runtime metadata leaked across games");
   ok(Arrays.stream(global.listFiles()).anyMatch(x->x.getName().startsWith(".shared-old-")),"conflicting legacy model not backed up");
@@ -45,7 +47,7 @@ public final class SharedModsTest {
   Path link=new File(source,"external-link").toPath();Files.createSymbolicLink(link,bad.toPath());boolean refused=false;try{shared.publish(source);}catch(IllegalArgumentException expected){refused=true;}finally{Files.delete(link);}ok(refused&&text(new File(files,"converted/A"),"model.bin").equals("payload-two"),"failed snapshot replaced canonical payload");
   roots.put("b",b);SharedMods reopened=new SharedMods(files,roots);reopened.initialize("global");reopened.prepare("global");ok(text(b,"models/A/model.bin").equals("payload-two")&&Boolean.FALSE.equals(doc(b).get("enabled")),"newly installed game did not get existing conversion/state");
   reopened.delete("A");ok(!source.exists()&&!target.exists()&&!new File(b,"models/A").exists()&&!new File(files,"converted/A").exists(),"deletion did not reach every copy");
-  put(b,"models/A/model.json","{\"generation\":\"leftover\"}");put(b,"models/A/model.bin","leftover");reopened.prepare("cn");ok(!new File(b,"models/A").exists(),"deleted model resurrected from stale client");
+  put(b,"models/A/model.json","{\"generation\":\"leftover\"}");put(b,"models/A/model.bin","leftover");ok(reopened.prepare("cn"),"stale model removal should refresh the library");ok(!new File(b,"models/A").exists(),"deleted model resurrected from stale client");
   Map<String,Object> menu=doc(cn);
   menu.put("gameMenu",true);menu.put("gameMenuEdit",101);menu.put("keySeq",98);menu.put("gameMenuKeySeq",98);
   menu.put("selected",Collections.singletonList("B"));menu.put("enabled",true);

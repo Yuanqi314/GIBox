@@ -29,6 +29,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -141,6 +142,7 @@ class AppState private constructor(private val context: Context) {
         private set
     private var selectedMods by mutableStateOf<Set<String>>(emptySet())
     private var refreshJob: Job? = null
+    private val libraryReads = Mutex()
     private var folderScan: Job? = null
     private var unconverted by mutableStateOf<List<Importer.Mod>>(emptyList())
     val unconvertedCount: Int get() = unconverted.size
@@ -372,41 +374,50 @@ class AppState private constructor(private val context: Context) {
     }
 
     // ---------------------------------------------------------------- state
-    fun refresh() {
-        refreshJob?.cancel()
-        val pkg = prepareRefresh()
-        applyRefresh(readLibrary(pkg, storage))
-    }
+    // A local edit needs a fresh list, not another deployment or migration pass.
+    private fun reloadLibrary() = requestLibrary(game, storage, maintain = false)
 
     fun refreshInBackground() {
-        refreshJob?.cancel()
         val pkg = prepareRefresh()
-        val canReadStorage = storage
+        requestLibrary(pkg, storage, maintain = true)
+    }
+
+    private fun requestLibrary(pkg: String, canReadStorage: Boolean, maintain: Boolean) {
+        refreshJob?.cancel()
+        folderScan?.cancel()
         refreshJob = scope.launch {
             startup.await()
             val controlRevision = revision
             val snapshot = withContext(Dispatchers.IO) {
-                if (canReadStorage) {
-                    installDefaultLibraries(pkg)
-                    for (error in externalLibraries.deploy(gameRoots(pkg).map(Control::shared))) {
-                        AppLog.warning(pkg, LOGGER, "external-libraries-sync $error")
+                // Cancelling a coroutine doesn't interrupt an in-progress Java manifest read.
+                // Serialize scans so rapid refreshes can't parse the library in parallel.
+                libraryReads.withLock {
+                    if (maintain && canReadStorage) {
+                        installDefaultLibraries(pkg)
+                        for (error in externalLibraries.deploy(gameRoots(pkg).map(Control::shared))) {
+                            AppLog.warning(pkg, LOGGER, "external-libraries-sync $error")
+                        }
                     }
-                }
-                val prior = readLibrary(pkg, canReadStorage)
-                var classified = false
-                if (canReadStorage && File(Control.shared(pkg), "pc-hashes.json").isFile) {
-                    for (mod in prior.mods) {
-                        val source = mod.source ?: continue
-                        if (!mod.targets.needsRefresh) continue
-                        runCatching { ModTargets.refresh(source, Control.shared(pkg)); classified = true }
-                            .onFailure { AppLog.warning(pkg, LOGGER, "mod-classification ${mod.name}：${it.message}") }
+                    ensureActive()
+                    val prior = readLibrary(pkg, canReadStorage)
+                    if (!maintain || !canReadStorage) return@withLock prior
+                    var classified = false
+                    if (File(Control.shared(pkg), "pc-hashes.json").isFile) {
+                        for (mod in prior.mods) {
+                            ensureActive()
+                            val source = mod.source ?: continue
+                            if (!mod.targets.needsRefresh) continue
+                            runCatching { ModTargets.refresh(source, Control.shared(pkg)); classified = true }
+                                .onFailure { AppLog.warning(pkg, LOGGER, "mod-classification ${mod.name}：${it.message}") }
+                        }
                     }
+                    ensureActive()
+                    val upgraded = upgradeTexturePacks(pkg, prior.mods)
+                    if (classified || upgraded) readLibrary(pkg, true) else prior
                 }
-                val upgraded = canReadStorage && upgradeTexturePacks(pkg, prior.mods)
-                if (classified || upgraded) readLibrary(pkg, true) else prior
             }
             // A completed preference write already supplied a newer control snapshot.
-            applyRefresh(snapshot, updateControl = revision == controlRevision)
+            if (pkg == game) applyRefresh(snapshot, updateControl = revision == controlRevision)
         }
     }
 
@@ -441,7 +452,6 @@ class AppState private constructor(private val context: Context) {
 
     private fun upgradeTexturePacks(pkg: String, mods: List<Importer.Mod>): Boolean {
         val shared = sharedModels ?: return false
-        if (gameRenderingRecently()) return false
         if (!synchronized(checkedTexturePacks) { checkedTexturePacks.add(pkg) }) return false
         val upgradeDecoder = object : ModelConverter.TextureDecoder by decoder {
             override fun gpuAllowed() = false
@@ -450,6 +460,9 @@ class AppState private constructor(private val context: Context) {
         }
         var updated = false
         for (mod in mods) {
+            // The initial list already parsed every manifest. Only revalidate a real
+            // upgrade candidate, including the running-game guard before any writes.
+            if (!mod.needsTextureUpgrade()) continue
             if (gameRenderingRecently()) {
                 synchronized(checkedTexturePacks) { checkedTexturePacks.remove(pkg) }
                 break
@@ -507,7 +520,10 @@ class AppState private constructor(private val context: Context) {
         } else {
             folderScan = scope.launch {
                 unconverted = withContext(Dispatchers.IO) {
-                    snapshot.mods.filter { Importer.pendingConversion(it, root) }
+                    snapshot.mods.filter {
+                        ensureActive()
+                        Importer.pendingConversion(it, root)
+                    }
                 }
             }
         }
@@ -541,18 +557,21 @@ class AppState private constructor(private val context: Context) {
             runCatching {
                 val shared = sharedModels ?: configureShared(pkg)
                 val targets = gameRoots(pkg)
+                var tablesChanged = false
                 for ((file, what) in listOf("pc-hashes.json" to "PC hash 数据库", "device-hashes.json" to "手机 hash 表", OfflineSkeletons.FILE to "离线骨骼表")) {
                     for (target in targets) if (Control.installSharedStream(target, file) { context.assets.open(file) }) {
+                        if (target == pkg) tablesChanged = true
                         AppLog.info(target, LOGGER, "shared-installed $what")
                     }
                 }
                 for (target in targets) Control.installShared(target, "skeleton-policy.json", OfflineSkeletons.capturePolicy(Control.shared(target)))
-                shared.prepare(pkg)
-                scope.launch { refreshInBackground() }
+                val libraryChanged = shared.prepare(pkg)
+                if (tablesChanged || libraryChanged) scope.launch {
+                    if (game == pkg) refreshInBackground()
+                }
             }.onFailure { pcHashesFor = ""; AppLog.warning(pkg, LOGGER, "shared-error hash 数据安装失败：${it.message}") }
         }.apply { name = "gibox-install-tables"; isDaemon = true }.start()
     }
-    fun refreshStatus() { status = Control.status(game) }
     fun acceptStatus(pkg: String, snapshot: Control.Status) { if (game == pkg) status = snapshot }
     fun refreshingBones(id: Int): Boolean = boneRefreshRequest > 0 && boneRefreshCharacter == id &&
         !(status.boneRefreshRequest == boneRefreshRequest && status.boneRefreshCharacter == id && status.boneRefreshState == "complete")
@@ -576,7 +595,7 @@ class AppState private constructor(private val context: Context) {
     class Group(val id: Int, val title: String, val mods: List<Importer.Mod>)
     private fun displayGroups(mod: Importer.Mod): Set<Int> {
         val tags = mod.targets.display()
-        if (tags.isEmpty()) return setOf(if (mod.source == null || !ModTargets.classified(mod.source)) mod.id else 0)
+        if (tags.isEmpty()) return setOf(if (!mod.classified) mod.id else 0)
         return tags.map { t ->
             when {
                 t.id != 0 -> t.id
@@ -679,7 +698,7 @@ class AppState private constructor(private val context: Context) {
         if (pkg !in games || pkg == game) return
         writePrivate("game.txt", pkg)
         useGame(pkg)
-        refresh()
+        refreshInBackground()
     }
     private fun useGame(pkg: String) {
         libraryReady = false
@@ -690,8 +709,10 @@ class AppState private constructor(private val context: Context) {
         currentControl = JSONObject()
         logLevel = "info"
         game = pkg
-        AppLog.info(pkg, LOGGER, "game ${serverName(pkg)}（$pkg，按 LSPosed 注入自动选择）")
-        runCatching { Control.retireExperiments(pkg) }
+        scope.launch(Dispatchers.IO) {
+            AppLog.info(pkg, LOGGER, "game ${serverName(pkg)}（$pkg，按 LSPosed 注入自动选择）")
+            runCatching { Control.retireExperiments(pkg) }
+        }
     }
     fun setReplacement(on: Boolean) = savePreference("保存") { pkg ->
         Control.setEnabled(pkg, on)
@@ -732,7 +753,7 @@ class AppState private constructor(private val context: Context) {
     )
     internal fun variantChoices(variants: Variants, model: String): Map<String, Int> {
         val stored = variants.choices(currentControl, model)
-        val live = if (!selected(model)) null else status.liveVariables[model]
+        val live = if (!enabled || !selected(model)) null else status.liveVariables[model]
         return if (live == null) stored else stored + live
     }
 
@@ -825,10 +846,9 @@ class AppState private constructor(private val context: Context) {
     }
     fun changeLogLevel(level: String) = savePreference("保存") { pkg -> Control.setLogLevel(pkg, level) }
     fun openGimiGuide() = savePreference("打开 GIMI 指南") { pkg -> Control.requestGimiGuide(pkg) }
-    fun exportBones() = save("保存") {
-        Control.requestBoneExport(game)
+    fun exportBones() = savePreference("保存", onSaved = {
         notifyUser("已通知游戏导出骨骼，校验未通过会自动重试")
-    }
+    }) { pkg -> Control.requestBoneExport(pkg) }
     fun exportCharacterBones(id: Int) {
         if (!storage) { needStorage(); return }
         val pkg = game
@@ -839,9 +859,9 @@ class AppState private constructor(private val context: Context) {
             }
         }) { file ->
             if (file == null) {
-                Control.requestBoneRefresh(pkg, id)
-                refresh()
-                prompt = Prompt("等待采集骨骼", "请打开游戏图鉴中的${Characters.nameOf(id)}并停留数秒。采集完成后，再点一次本页的导出骨骼按钮即可分享。")
+                if (pkg == game) savePreference("重新采集骨骼", onSaved = {
+                    prompt = Prompt("等待采集骨骼", "请打开游戏图鉴中的${Characters.nameOf(id)}并停留数秒。采集完成后，再点一次本页的导出骨骼按钮即可分享。")
+                }) { Control.requestBoneRefresh(pkg, id) }
                 return@work
             }
             val uri = DocumentsContract.buildDocumentUri(DirectoryProvider.AUTHORITY, "$pkg:shared/skeleton-exports/${file.name}")
@@ -864,15 +884,17 @@ class AppState private constructor(private val context: Context) {
             title = "重新采集骨骼？",
             text = other + "将重新获取${Characters.nameOf(id)}的骨骼 请在图鉴中打开该角色或在大世界切换到该角色\n\n采集完成后请重新转换",
             confirm = "确定", dismiss = "取消",
-            onConfirm = { save("重新采集骨骼") {
+            onConfirm = { if (pkg == game) savePreference("重新采集骨骼", onSaved = {
+                notifyUser("已提交，请打开图鉴中的${Characters.nameOf(id)}并停留")
+            }) {
                 Control.requestBoneRefresh(pkg, id)
                 AppLog.info(pkg, LOGGER, "bone-recapture ${Characters.nameOf(id)}（$id）：已请求重新采集骨骼")
-                notifyUser("已提交，请打开图鉴中的${Characters.nameOf(id)}并停留")
             } },
         )
     }
     private fun savePreference(
-        what: String, settled: () -> Unit = {}, beforeWrite: (() -> Boolean)? = null, change: (String) -> Unit,
+        what: String, settled: () -> Unit = {}, beforeWrite: (() -> Boolean)? = null,
+        onSaved: () -> Unit = {}, change: (String) -> Unit,
     ) {
         if (!hasStorage()) { settled(); needStorage(); return }
         val pkg = game
@@ -889,7 +911,7 @@ class AppState private constructor(private val context: Context) {
                         }
                     }
                     if (pkg == game) updated.fold(
-                        onSuccess = ::applyControl,
+                        onSuccess = { applyControl(it); onSaved() },
                         onFailure = { fail(what, it, null) },
                     )
                 }
@@ -909,13 +931,6 @@ class AppState private constructor(private val context: Context) {
                 onFailure = { fail("读取转换记录", it, null) },
             )
         }
-    }
-
-    /** A change to the game's files (control.json, the log): without file access, the reminder instead. */
-    private fun save(what: String, needsStorage: Boolean = true, change: () -> Unit) {
-        if (needsStorage && !hasStorage()) { needStorage(); return }
-        try { if (needsStorage) configureShared(); change() } catch (e: Throwable) { fail(what, e, null) }
-        refresh()
     }
 
     // ---------------------------------------------------------------- import
@@ -960,7 +975,9 @@ class AppState private constructor(private val context: Context) {
 
     fun clearManualCategory(mod: Importer.Mod) {
         mod.source?.let { source ->
-            save("恢复自动分类", needsStorage = false) { ModTargets.setManual(source, 0, "") }
+            work("恢复自动分类", "正在保存分类…", {
+                ModTargets.setManual(source, 0, "")
+            }) { reloadLibrary() }
         }
     }
 
@@ -970,21 +987,38 @@ class AppState private constructor(private val context: Context) {
     /** Another INI scheme for an imported mod: stored, and converted again if it already was. */
     fun chooseScheme(mod: Importer.Mod, rel: String) {
         val source = mod.source ?: return
-        if (rel == scheme(source)) return
-        try { Importer.setScheme(source, rel); AppLog.info(game, LOGGER, "ini-scheme ${mod.name} → "+rel.ifEmpty { "自动" }) }
-        catch (e: Throwable) { fail("选择 INI 加载方式", e, null); return }
-        refresh()
-        if (mod.converted) reconvert(mod)
+        val pkg = game
+        scope.launch {
+            preferenceWrites.withLock {
+                if (game != pkg || busy != null) return@withLock
+                val changed = withContext(Dispatchers.IO) {
+                    runCatching {
+                        if (rel == scheme(source)) return@runCatching false
+                        Importer.setScheme(source, rel)
+                        AppLog.info(pkg, LOGGER, "ini-scheme ${mod.name} → " + rel.ifEmpty { "自动" })
+                        true
+                    }
+                }
+                if (pkg != game) return@withLock
+                changed.fold(onSuccess = {
+                    if (it) {
+                        reloadLibrary()
+                        if (mod.converted) reconvert(mod)
+                    }
+                }, onFailure = { fail("选择 INI 加载方式", it, null) })
+            }
+        }
     }
     fun confirm(pick: Screen.Pick, avatar: Characters.Avatar, outfit: String? = null) {
         val activity = host.get() ?: return
         val source = pick.source ?: return
         if (activity.page != pick || activity.isFinishing) return
-        try {
+        work("保存分类", "正在保存分类…", {
             ModTargets.setManual(source, avatar.id, outfit.orEmpty())
-            activity.finishConfirmedPick()
-            refresh()
-        } catch (e: Exception) { fail("保存分类", e, null) }
+        }) {
+            if (!activity.isFinishing && activity.page == pick) activity.finishConfirmedPick()
+            reloadLibrary()
+        }
     }
 
     fun reconvert(mod: Importer.Mod) {
@@ -996,14 +1030,25 @@ class AppState private constructor(private val context: Context) {
 
     private fun convertJob(activate: Boolean = false, job: (StringBuilder, Boolean, ModelConverter.BoneReview) -> Importer.Result) {
         val use3dm = !experiment("skip3dmConversion")
+        val pkg = game
+        val controlRevision = revision
+        var snapshot: LibrarySnapshot? = null
         work("转换", "正在准备转换", { log ->
             convertShared { review ->
                 try { job(log, use3dm, review).also { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()) } }
                 catch (e: Throwable) { AppLog.debug(game, "converter", "conversion-log\n" + log.toString().trim()); throw e }
+            }.also { result ->
+                // The conflict decision needs a fresh library before activation. Read it
+                // once on the worker and reuse it when publishing the result to Compose.
+                if (result != null && result.first.component == null) {
+                    val mod = result.first
+                    AppLog.info(pkg, LOGGER, "converted ${mod.model.name}：${mod.summary.replace('\n', ' ')}")
+                    snapshot = libraryReads.withLock { readLibrary(pkg, true) }
+                }
             }
         }, conversions = 1) { converted ->
             if (converted == null) {
-                refresh()
+                reloadLibrary()
                 notifyUser("已取消使用转换结果，原文件已保留")
                 return@work
             }
@@ -1014,18 +1059,19 @@ class AppState private constructor(private val context: Context) {
                 return@work
             }
             val model = r.model.name
-            AppLog.info(game, LOGGER, "converted $model：${r.summary.replace('\n', ' ')}")
             val summary = if (others.isEmpty()) r.summary else r.summary + "\n\n" + others.joinToString("\n")
-            refresh()
+            if (pkg != game) return@work
+            refreshJob?.cancel()
+            snapshot?.let { applyRefresh(it, updateControl = revision == controlRevision) }
             if (!activate) {
                 prompt = Prompt("转换完成", "${label(model)}\n$summary")
                 return@work
             }
             val enabled = enabledWith(model, r.id)
             if (enabled.isEmpty()) {
-                try { enable(game, model, emptyList()) } catch (e: Throwable) { AppLog.warning(game, LOGGER, "enable-error 启用失败：$e") }
-                refresh()
-                prompt = Prompt("导入完成", "${label(model)}\n$summary\n\n已启用")
+                savePreference("启用模组", onSaved = {
+                    prompt = Prompt("导入完成", "${label(model)}\n$summary\n\n已启用")
+                }) { target -> enable(target, model, emptyList()) }
             } else {
                 prompt = bothPrompt("导入完成", "${label(model)}\n$summary\n\n", model, r.id, enabled, "先不开启")
             }
@@ -1059,8 +1105,8 @@ class AppState private constructor(private val context: Context) {
         val use3dm = !experiment("skip3dmConversion")
         val root = modelsRoot
         val bones = boneRoot
-        AppLog.info(game, LOGGER, "convert-batch $title ${list.size} 个 MOD")
         work(title, "正在准备转换", { _ ->
+            AppLog.info(game, LOGGER, "convert-batch $title ${list.size} 个 MOD")
             val failed = ArrayList<String>()
             val warnings = ArrayList<String>()
             var skipped = 0
@@ -1104,7 +1150,7 @@ class AppState private constructor(private val context: Context) {
     }
     fun outfits(id: Int): List<Outfits.Outfit> = Outfits.current().of(id)
     fun suggestedOutfit(pick: Screen.Pick, id: Int): String {
-        return pick.source?.let(ModTargets::read)?.manual?.takeIf { it.id == id }?.outfit.orEmpty()
+        return mod(pick.modName)?.targets?.manual?.takeIf { it.id == id }?.outfit.orEmpty()
     }
     /** "冷花幽露" for a skin's prefab, "原皮" for the original, "" for none. */
     fun outfitLabel(prefab: String): String = Outfits.current().label(prefab)
@@ -1156,7 +1202,7 @@ class AppState private constructor(private val context: Context) {
                     }
                 }) {
                     host.get()?.takeIf { it.page == Screen.Detail(mod.name) }?.finish()
-                    refresh()
+                    reloadLibrary()
                 }
             },
         )
@@ -1179,8 +1225,9 @@ class AppState private constructor(private val context: Context) {
             if (converted == null) return@work
             val (result, failures) = converted
             val out = result.model
-            AppLog.info(game, "converter", "manual-convert-done $out")
-            refresh()
+            val pkg = game
+            scope.launch(Dispatchers.IO) { AppLog.info(pkg, "converter", "manual-convert-done $out") }
+            reloadLibrary()
             prompt = Prompt("转换结束", (listOf(out.toString()) + failures).joinToString("\n"))
         }
     }

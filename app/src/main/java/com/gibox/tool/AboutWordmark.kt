@@ -27,7 +27,9 @@ import com.itos.coui.shape.CouiShape
 import com.itos.coui.text.CouiTextKind
 import com.itos.coui.text.rememberCouiTextStyle
 import com.itos.coui.theme.CouiTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -47,11 +49,16 @@ internal fun AboutWordmark(settings: AboutCardSettings, height: Dp = 328.dp) {
             WORDMARK -> BasicText("GIBox", style = rememberCouiTextStyle(CouiTextKind.HomeTitle)
                 .copy(color = CouiTheme.colorScheme.onSurface, fontSize = (config.foregroundSize / 2f).sp, lineHeight = (config.foregroundSize / 2f).sp))
             NO_IMAGE -> Unit
-            else -> {
-                val image = remember(settings, file) { settings.foreground(file).asImageBitmap() }
-                val description = cardImages.first { it.first == file }.second
-                Image(image, description, Modifier.size(config.foregroundSize.dp),
-                    alpha = 1f - config.transparency / 100f)
+            else -> key(settings, file) {
+                val bitmap by produceState(settings.cachedForeground(file)) {
+                    if (value == null) value = withContext(Dispatchers.IO) { settings.foreground(file) }
+                }
+                bitmap?.let {
+                    val image = remember(it) { it.asImageBitmap() }
+                    val description = cardImages.first { entry -> entry.first == file }.second
+                    Image(image, description, Modifier.size(config.foregroundSize.dp),
+                        alpha = 1f - config.transparency / 100f)
+                }
             }
         }
     }
@@ -61,8 +68,10 @@ internal fun AboutWordmark(settings: AboutCardSettings, height: Dp = 328.dp) {
 internal fun CardStickerBackground(settings: AboutCardSettings, modifier: Modifier) {
     val config = settings.config
     if (config.characters.isEmpty() || config.transparency == 100) return
-    val atlas = remember(settings) { settings.stickerAtlas }
-    StickerRows(config, atlas, modifier.blur((config.blur * .4f).dp))
+    val atlas by produceState(settings.cachedAtlas, settings) {
+        if (value == null) value = withContext(Dispatchers.IO) { settings.stickerAtlas }
+    }
+    StickerRows(config, atlas ?: return, modifier.blur((config.blur * .4f).dp))
 }
 
 @Composable

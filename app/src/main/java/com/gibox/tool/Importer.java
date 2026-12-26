@@ -24,6 +24,14 @@ public final class Importer {
         public String name = ""; public File source, model; public int id; public boolean converted; public String sourceName = "";
         /** Needs converting again: for another character than the one chosen now, unreadable, or against a lower level of detail. */
         public boolean outdated;
+        /** Small hints from the library scan. Never keep the full manifest or preset arrays alive here. */
+        public boolean classified;
+        private int gpuTextureVersion = -1;
+        public boolean needsTextureUpgrade() {
+            if (model == null || gpuTextureVersion < 0) return false;
+            int version = new File(model, "model.json").isFile() ? GpuTextures.MODEL_VERSION : GpuTextures.VERSION;
+            return gpuTextureVersion < version;
+        }
         /** Why, when it is not the character: shown on the detail page. */
         public String reason = "";
         /** The outfit (prefab, Outfits) the model was converted for, else the one chosen for it; "" for none. */
@@ -513,7 +521,8 @@ public final class Importer {
         Map<String, Mod> byName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         File[] mods = modsRoot.listFiles(f -> f.isDirectory() && !f.getName().startsWith(".")); if (mods == null) mods = new File[0];
         for (File d : mods) {
-            Map<String, String> o = ModLibrary.overrides(d); Mod m = new Mod(); m.source = d; m.targets = ModTargets.read(d); m.sourceName = d.getName(); if (o.containsKey("outfit")) m.outfit = o.get("outfit");
+            Map<String, String> o = ModLibrary.overrides(d); Mod m = new Mod(); m.source = d; m.targets = ModTargets.read(d); m.sourceName = d.getName();
+            m.classified = m.targets.display().isEmpty() && ModTargets.classified(d); if (o.containsKey("outfit")) m.outfit = o.get("outfit");
             m.name = ModLibrary.modelName(o.containsKey("name") ? o.get("name") : d.getName());
             try { m.id = o.containsKey("id") ? Integer.parseInt(o.get("id").trim()) : 0; } catch (NumberFormatException e) { m.id = 0; }
             byName.put(m.name, m);
@@ -522,9 +531,13 @@ public final class Importer {
         for (File d : models) {
             if (!ModelManifest.exists(d)) continue;
             // An unreadable model.json (damaged, or written by a newer GIBox) shows up as needing a re-conversion.
-            int built = 0; boolean broken = false; String lod = "", outfit = "";
-            try { ModelManifest man = ModelManifest.read(d); built = man.character(); lod = man.lodMesh; outfit = man.outfit; } catch (Exception e) { broken = true; }
             Mod m = byName.get(d.getName()); if (m == null) { m = new Mod(); m.name = d.getName(); byName.put(m.name, m); }
+            int built = 0; boolean broken = false; String lod = "", outfit = "";
+            try {
+                ModelManifest man = ModelManifest.read(d);
+                built = man.character(); lod = man.lodMesh; outfit = man.outfit;
+                m.gpuTextureVersion = man.gpuTextureVersion;
+            } catch (Exception e) { broken = true; }
             m.model = d; m.converted = true; if (!outfit.isEmpty()) m.outfit = outfit; if (broken) { m.outdated = true; m.reason = "模型文件无法读取"; }
             if (!lod.isEmpty()) { m.outdated = true; m.reason = "转换时骨骼库记录的是低精度模型 " + lod + "，骨骼不匹配"; }
             // Older scene imports can have a populated manifest but an empty category cache.

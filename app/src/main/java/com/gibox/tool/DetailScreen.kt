@@ -2,6 +2,8 @@ package com.gibox.tool
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -18,6 +20,8 @@ import kotlinx.coroutines.withContext
 private data class ModDetails(
     val manifest: ModelManifest?,
     val variants: Variants?,
+    val variableNames: List<String>,
+    val showReplacing: Boolean,
     val schemes: List<Pair<String, String>>,
     val scheme: String,
     val record: File?,
@@ -33,11 +37,23 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
     val details by produceState<ModDetails?>(null, mod, pkg) {
         value = withContext(Dispatchers.IO) {
             val manifest = model?.let { runCatching { ModelManifest.readForControls(it) }.getOrNull() }
-            val variants = manifest?.let(Variants::fromManifest)
+            // The list of controls only changes with the manifest. Avoid expanding every
+            // preset into temporary lists on the UI thread for each status update.
+            val variants = manifest?.takeUnless { it.driven }?.let(Variants::fromManifest)
+            val keyVariables = mutableSetOf<String>()
+            if (manifest != null && variants != null && variants.values.isNotEmpty()) {
+                for (key in manifest.keys) if (key.file == manifest.mainKeyFile) {
+                    for (preset in key.presets) keyVariables.addAll(preset.values.keys)
+                }
+            }
+            val variableNames = variants?.values?.keys?.filterNot { variants.hidden(it) || it in keyVariables }.orEmpty()
+            val showReplacing = variants?.hasSwitch() == true && manifest?.replaceVars.orEmpty().none { it in keyVariables }
             val schemes = state.schemes(source)
             ModDetails(
                 manifest = manifest,
-                variants = variants,
+                variants = variants?.takeIf { showReplacing || variableNames.isNotEmpty() },
+                variableNames = variableNames,
+                showReplacing = showReplacing,
                 schemes = if (schemes.size < 2) emptyList() else
                     listOf("" to "按 PC 规则加载") + schemes.map { it to schemeLabel(it, schemes) },
                 scheme = state.scheme(source),
@@ -53,7 +69,8 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
     val showKeyPanel = mod?.converted == true && keys.isNotEmpty()
     val request = state.keyRequest?.takeIf { it.game == pkg && it.model == name }
     val sequence = request?.sequence ?: 0L
-    if (active && modEnabled && (showKeyPanel || modelDetails?.variants != null)) LaunchedEffect(pkg, name, request, sequence) {
+    val needsStatus = request != null || (state.enabled && (showKeyPanel || modelDetails?.variants != null))
+    if (active && modEnabled && needsStatus) LaunchedEffect(pkg, name, request, sequence) {
         while (isActive) {
             val readAt = android.os.SystemClock.elapsedRealtime()
             val status = withContext(Dispatchers.IO) { Control.status(Control.shared(pkg), name, sequence) }
@@ -106,14 +123,13 @@ internal fun DetailScreen(state: AppState, name: String, active: Boolean) {
             }
         }
         val variants = modelDetails?.variants
-        if (variants != null && manifest?.driven != true) {
-            val choices = state.variantChoices(variants, name)
-            val keyVariables = if (showKeyPanel) {
-                keys.filter { it.file == manifest?.mainKeyFile }.flatMap { key -> key.presets.flatMap { it.values.keys } }.toSet()
-            } else emptySet()
-            val names = variants.values.keys.filterNot { variants.hidden(it) || it in keyVariables }
-            val showReplacing = variants.hasSwitch() && manifest?.replaceVars.orEmpty().none { it in keyVariables }
-            if (names.isNotEmpty() || showReplacing) Group(title = "款式") {
+        if (variants != null) {
+            val choices by remember(variants, name, revision) {
+                derivedStateOf(structuralEqualityPolicy()) { state.variantChoices(variants, name) }
+            }
+            val names = modelDetails.variableNames
+            val showReplacing = modelDetails.showReplacing
+            Group(title = "款式") {
                 if (showReplacing) {
                     ToggleRow("显示替换", variants.replacing(choices)) {
                         state.setReplacing(mod, variants, it)

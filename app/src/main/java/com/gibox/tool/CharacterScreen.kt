@@ -35,7 +35,10 @@ internal fun CharacterScreen(state: AppState, id: Int, active: Boolean) {
         }
     }
     val pkg = state.game
-    if (active) LaunchedEffect(pkg, id) {
+    // This page only needs live status while waiting for this character's bones.
+    // The detail page owns its own polling for key receipts and live variables.
+    val pending = state.refreshingBones(id)
+    if (active && pending) LaunchedEffect(pkg, id, state.boneRefreshRequest) {
         while (isActive) {
             state.acceptStatus(pkg, withContext(Dispatchers.IO) { Control.status(pkg) })
             delay(500)
@@ -48,7 +51,6 @@ internal fun CharacterScreen(state: AppState, id: Int, active: Boolean) {
             overscrollEffect = rememberCouiOverscrollEffect()) {
             if (id in 10000000..10001999 && query.isBlank()) item {
                 Group {
-                    val pending = state.refreshingBones(id)
                     ActionRow(if (pending) "等待采集" else "重新采集骨骼", state.boneRefreshMessage(id),
                         enabled = !pending && state.busy == null) { state.confirmBoneRefresh(id) }
                     Divider()

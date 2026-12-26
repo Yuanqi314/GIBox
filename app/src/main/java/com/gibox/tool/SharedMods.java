@@ -85,7 +85,8 @@ public final class SharedMods {
         Map<String,Object> doc=Json.obj(Json.parse(raw),"control"),common=local(state);for(String key:COMMON)if(doc.containsKey(key))common.put(key,doc.get(key));
         write(state,Json.write(common));replicate(pkg,doc,common);
     }
-    private void replicate(String changed,Map<String,Object> updated,Map<String,Object> common)throws Exception{
+    private boolean replicate(String changed,Map<String,Object> updated,Map<String,Object> common)throws Exception{
+        boolean written = false;
         Map<String,Map<String,Object>> clients=new LinkedHashMap<>();
         for(String pkg:games.keySet()){
             Map<String,Object> doc=pkg.equals(changed)?new LinkedHashMap<>(updated):local(new File(root(pkg),"control.json"));
@@ -103,9 +104,14 @@ public final class SharedMods {
             }else doc.remove("gameMenuKeySeq");
             doc.putAll(common);
             if(localKeys instanceof Map)doc.put("keys",localKeys);
-            String text=Json.write(doc);File target=new File(root(pkg),"control.json");if(!target.isFile()||!new String(Files.readAllBytes(target.toPath()),StandardCharsets.UTF_8).equals(text))write(target,text);
+            String text=Json.write(doc);File target=new File(root(pkg),"control.json");
+            if(!target.isFile()||!new String(Files.readAllBytes(target.toPath()),StandardCharsets.UTF_8).equals(text)){
+                write(target,text);
+                written=true;
+            }
         }catch(Exception e){failed.add(pkg+"："+e.getMessage());}
         if(!failed.isEmpty())throw new IOException("同步 MOD 开关失败："+String.join("；",failed));
+        return written;
     }
     private static boolean payload(File dir){return ModelManifest.exists(dir);}
     private static boolean runtime(String name){return name.equals("learned.json")||name.equals("texture-mapping.json")||name.startsWith("bonemap-")||name.equals(MARK)||name.endsWith(".tmp");}
@@ -128,8 +134,8 @@ public final class SharedMods {
         String n=source.getName();name(n);Json.check(payload(source),"没有可分发的转换产物："+n);Files.createDirectories(cache.getParentFile().toPath());
         File stage=Files.createTempDirectory(cache.getParentFile().toPath(),".shared-convert-").toFile();try{copy(source,stage,true);String generation=UUID.randomUUID().toString();write(new File(stage,MARK),generation);replace(stage,new File(cache,n),false);write(new File(source,MARK),generation);}finally{if(stage.exists())ModelConverter.remove(stage);}
     }
-    private void deploy(String pkg,String n,boolean migration)throws Exception{
-        File source=new File(cache,n),dest=new File(new File(root(pkg),"models"),n);String generation=marker(source);if(payload(dest)&&generation.equals(marker(dest)))return;
+    private boolean deploy(String pkg,String n,boolean migration)throws Exception{
+        File source=new File(cache,n),dest=new File(new File(root(pkg),"models"),n);String generation=marker(source);if(payload(dest)&&generation.equals(marker(dest)))return false;
         Files.createDirectories(root(pkg).toPath());File stage=Files.createTempDirectory(root(pkg).toPath(),".shared-deploy-").toFile();try{copy(source,stage,false);
             if(payload(dest)&&same(source,dest)){File[] files=dest.listFiles();if(files!=null)for(File f:files)if(runtime(f.getName())&&!f.getName().equals(MARK)&&!f.getName().endsWith(".tmp"))copy(f,new File(stage,f.getName()),false);}
             else if(TextureMod.is(source)&&TextureMod.is(dest)){
@@ -137,15 +143,39 @@ public final class SharedMods {
                 if(mapping.isFile()&&ModelConverter.sameCharacter(source,dest))copy(mapping,new File(stage,mapping.getName()),false);
             }
             replace(stage,dest,migration&&payload(dest)&&!same(source,dest));
+            return true;
         }finally{if(stage.exists())ModelConverter.remove(stage);}
     }
-    /** Existing conversions are adopted once, active game's copy first; no converter is run during migration. */
-    public void prepare(String preferred)throws Exception{synchronized(modelLock){
-        List<String> order=new ArrayList<>(games.keySet());if(order.remove(preferred))order.add(0,preferred);
-        for(String pkg:order){File[] list=new File(root(pkg),"models").listFiles();if(list!=null)for(File dir:list)if(dir.isDirectory()&&!dir.getName().startsWith(".")&&payload(dir)){if(new File(deleted,dir.getName()).exists())ModelConverter.remove(dir);else if(!payload(new File(cache,dir.getName())))remember(dir);}}
-        File[] list=cache.listFiles();if(list!=null)for(File model:list)if(model.isDirectory()&&payload(model)){if(new File(deleted,model.getName()).exists())ModelConverter.remove(model);else for(String pkg:games.keySet())deploy(pkg,model.getName(),true);}
-        synchronized(this){replicate(null,null,read(state));}
-    }}
+    /** Adopt existing conversions once, preferred client first. Signal changes to the
+     *  visible library so an unchanged startup does not trigger a second full scan. */
+    public boolean prepare(String preferred) throws Exception {
+        synchronized (modelLock) {
+            boolean changed = false;
+            List<String> order = new ArrayList<>(games.keySet());
+            if (order.remove(preferred)) order.add(0, preferred);
+            for (String pkg : order) {
+                File[] list = new File(root(pkg), "models").listFiles();
+                if (list == null) continue;
+                for (File dir : list) {
+                    if (!dir.isDirectory() || dir.getName().startsWith(".") || !payload(dir)) continue;
+                    if (new File(deleted, dir.getName()).exists()) {
+                        ModelConverter.remove(dir);
+                        changed = true;
+                    } else if (!payload(new File(cache, dir.getName()))) remember(dir);
+                }
+            }
+            File[] list = cache.listFiles();
+            if (list != null) for (File model : list) {
+                if (!model.isDirectory() || !payload(model)) continue;
+                if (new File(deleted, model.getName()).exists()) ModelConverter.remove(model);
+                else for (String pkg : games.keySet()) changed |= deploy(pkg, model.getName(), true);
+            }
+            synchronized (this) {
+                changed |= replicate(null, null, read(state));
+            }
+            return changed;
+        }
+    }
     public List<String> publish(File source)throws Exception{synchronized(modelLock){
         remember(source);Files.deleteIfExists(new File(deleted,source.getName()).toPath());
         List<String> failed=new ArrayList<>();

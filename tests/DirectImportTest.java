@@ -46,6 +46,17 @@ public final class DirectImportTest {
                 bytes->new byte[]{1,0,0,0,1,0,0,0,1,2,3,-1},new StringBuilder(),false);
         require(!Importer.pendingConversion(geometry,models)&&original.equals(ModLibrary.signature(source)),
                 "folder conversion changed the source or left it pending");
+
+        // A refresh should reuse the version it already read, but never reuse it
+        // after the model is replaced. Exercise both sides of the upgrade gate.
+        File built=new File(models,geometry.name);
+        Map<String,Object> manifest=Json.obj(Json.read(new File(built,"model.json"),4L<<20),"model");
+        for(int version:new int[]{GpuTextures.MODEL_VERSION,0}){
+            manifest.put("gpuTextureVersion",version);
+            write(built,"model.json",Json.write(manifest));
+            Importer.Mod row=Importer.list(library,models).stream().filter(m->m.name.equals(geometry.name)).findFirst().get();
+            require(row.needsTextureUpgrade()==(version<GpuTextures.MODEL_VERSION),"stale texture upgrade hint");
+        }
     }
     private static void capturedLayouts(File dir) throws Exception {
         List<String> color=Arrays.asList("Diffuse","12345678"),light=Arrays.asList("LightMap","87654321");

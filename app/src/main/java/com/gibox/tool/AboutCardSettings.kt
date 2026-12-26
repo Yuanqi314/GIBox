@@ -89,11 +89,15 @@ internal class AboutCardSettings(private val context: Context) {
 
     // The packed PNG contains the same files as the picker, in character and image order.
     // Decoding and uploading one small bitmap avoids waiting for every original to be decoded.
-    internal val stickerAtlas by lazy {
+    private val atlas = lazy {
         val bitmap = decode("atlas.png", 1)
         bitmap.prepareToDraw()
         bitmap
     }
+
+    // isInitialized does not wait on the worker decoding the atlas.
+    val cachedAtlas: Bitmap? get() = if (atlas.isInitialized()) atlas.value else null
+    val stickerAtlas: Bitmap get() = atlas.value
 
     private val lock = Mutex()
     private var thumbnails: Map<String, Bitmap>? = null
@@ -107,7 +111,11 @@ internal class AboutCardSettings(private val context: Context) {
 
     private val foregrounds = LruCache<String, Bitmap>(3)
 
-    fun foreground(file: String): Bitmap = synchronized(foregrounds) {
+    fun cachedForeground(file: String): Bitmap? = foregrounds[file]
+
+    // LruCache protects individual lookups. Do not hold its monitor during decoding.
+    private val decodeLock = Any()
+    fun foreground(file: String): Bitmap = synchronized(decodeLock) {
         foregrounds[file] ?: decode(file, 1).also { bitmap ->
             bitmap.prepareToDraw()
             foregrounds.put(file, bitmap)
