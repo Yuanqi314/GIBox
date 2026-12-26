@@ -6711,6 +6711,62 @@ static void skinSubmissionTrial(){
  check({{consumer}},false,queue);
  submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
  check({{consumer}},true,queue);
+ {
+  // A completed query can invalidate only the previous pose. Keep the two
+  // material draws mutually exclusive with both history and native fallback.
+  const auto testCmd=fake<VkCommandBuffer>(9615);
+  state.commands[testCmd]={device,TintCmd{pool}};
+  auto& cmd=state.commands.at(testCmd).second;
+  cmd.vertex[0]=native;cmd.vertex[2]=previous;
+  std::array<VkDrawIndexedIndirectCommand,5> data{};
+  cmd.skinGates=std::make_unique<SkinGateRecording>();
+  auto& rec=*cmd.skinGates;rec.catalog=dev.skinVersion;
+  rec.page=std::make_shared<SkinGatePage>();rec.page->mapped=data.data();
+  rec.page->gpu.buffer=fake<VkBuffer>(9616);
+  TintDraw plan;plan.bindings=5;plan.newVertex[0]=output;plan.newVertex[2]=old;
+  plan.deferredSkin={current,prior};plan.draws.resize(2);
+  plan.draws[0].range={2,3};plan.draws[0].instances.count=5;
+  plan.draws[1].range={5,6};plan.draws[1].instances.count=3;
+  assert(canResetSkinHistory(plan,cmd));
+  plan.draws[1].writesStorage=true;
+  assert(!canResetSkinHistory(plan,cmd));
+  plan.draws[1].writesStorage=false;
+  std::array<uint8_t,120> history{};
+  tracker.mapped(9531,0,history.size(),history.data());
+  // Executing the child again replaced the earlier bounded coverage.
+  past.coverage={0,3};
+  const SkinSubmitStamp stamp(tracker.skinHostEpoch.load());
+  submittedCommand(queue,parent,true,stamp);
+  submittedCommand(queue,first,true,stamp);
+  assert(prepareSkinGate(device,dev,cmd,plan,{true,9,2,0,0,0},0,0));
+  assert(rec.entries==5&&plan.historyAlternative&&data[3].firstIndex==2&&data[4].indexCount==6);
+  auto instances=[&](){
+   std::array<uint32_t,5> counts{};
+   for(size_t i=0;i<data.size();++i)counts[i]=data[i].instanceCount;
+   return counts;
+  };
+  assert((instances()==std::array<uint32_t,5>{2,0,0,0,0}));
+  resolveSkinSubmission(queue,{{testCmd}});
+  assert((instances()==std::array<uint32_t,5>{0,5,3,0,0}));
+  resolveSkinSubmission(queue,{{parent}},stamp.serial);
+  completeSkinQueries(device,poolTime,3,1);
+  resolveSkinSubmission(queue,{{first},{testCmd}});
+  assert((instances()==std::array<uint32_t,5>{0,0,0,5,3}));
+  restoreSkinGate(testCmd);
+  assert((instances()==std::array<uint32_t,5>{2,0,0,0,0}));
+  resolveSkinSubmission(queue,{{testCmd}}); // current pose also invalid
+  assert((instances()==std::array<uint32_t,5>{2,0,0,0,0}));
+  rec.gates.front().needs[1].required={0,4};
+  resolveSkinSubmission(queue,{{first},{testCmd}});
+  assert((instances()==std::array<uint32_t,5>{2,0,0,0,0}));
+  rec.gates.front().needs[1].required={};
+  resolveSkinSubmission(queue,{{first},{parent},{testCmd}});
+  assert((instances()==std::array<uint32_t,5>{0,5,3,0,0}));
+  state.commands.erase(testCmd);
+  tracker.unmapped(9531);
+  submittedCommand(queue,parent,true,tracker.skinHostEpoch.load());
+  submittedCommand(queue,first,true,tracker.skinHostEpoch.load());
+ }
  completeSkinQueries(device,poolTime,1,2);
  check({{consumer}},false,queue); // one unknown index
  submittedCommand(queue,first,true,tracker.skinHostEpoch.load());

@@ -670,6 +670,7 @@ struct SkinGate {
  uint32_t originalFirst=0,originalCount=0;
  uint8_t attributeStride=0;
  ms::vkcap::SkinHostReject hostReject=ms::vkcap::SkinHostReject::Untracked;
+ bool historyAlternative=false,currentOnly=false;
 };
 std::atomic<size_t> activeSkinGateRecordings{0};
 struct BlendPair {size_t outer,solid,late;bool moved=false;};
@@ -5443,7 +5444,6 @@ uint64_t submittedSkinRevision(const TintState& state,const TintDevice& dev,VkQu
  // available. Its mapped byte ranges are checked above, even after unmap.
  if(hostMapped&&!mapping.explicitFlush){
   if(proof.stamp.serial<=dev.skinFenceThrough)return reject(Host::Fence);
-  if(proof.stamp.serial<=dev.skinQueryThrough)return reject(Host::Query);
   if(!proof.stamp.sync||proof.stamp.sync!=T().skinHostEpoch.load(std::memory_order_acquire))return reject(Host::Sync);
  }
  if(proof.execution!=T().skinCommittedWrite(need.range,source->second.outputIdentity.revision,allowMapped)){
@@ -5453,9 +5453,11 @@ uint64_t submittedSkinRevision(const TintState& state,const TintDevice& dev,VkQu
   failure=Order::Identity;return 0;
  }
  if(!proof.output.coverage.covers(need.required)){failure=Order::Coverage;return 0;}
+ // Distinguish query completion alone from a missing or overwritten pose.
+ if(hostMapped&&!mapping.explicitFlush&&proof.stamp.serial<=dev.skinQueryThrough)return reject(Host::Query);
  return proof.output.revision;
 }
-void applySkinGate(const SkinGatePage& page,SkinGate& gate,bool replacement){
+void applySkinGate(const SkinGatePage& page,SkinGate& gate,bool replacement,bool currentOnly=false){
  auto* bytes=static_cast<uint8_t*>(page.mapped);
  if(gate.layers&&gate.replacement!=replacement){
   for(const auto& vote:*gate.layers)if(vote&&vote->armed){
@@ -5465,8 +5467,15 @@ void applySkinGate(const SkinGatePage& page,SkinGate& gate,bool replacement){
   }
  }
  gate.replacement=replacement;
+ gate.currentOnly=replacement&&currentOnly&&gate.historyAlternative;
  for(size_t i=0;i<gate.instances.size();++i){
-  const uint32_t instances=(i!=0)==replacement?gate.instances[i]:0;
+  const uint32_t instances=(i?replacement&&!gate.currentOnly:!replacement)?gate.instances[i]:0;
+  if(i&&gate.historyAlternative){
+   const uint32_t alternate=gate.currentOnly?gate.instances[i]:0;
+   const size_t slot=gate.first+gate.instances.size()+i-1;
+   std::memcpy(bytes+slot*sizeof(VkDrawIndexedIndirectCommand)+offsetof(VkDrawIndexedIndirectCommand,instanceCount),
+               &alternate,sizeof(alternate));
+  }
   std::memcpy(bytes+(gate.first+i)*sizeof(VkDrawIndexedIndirectCommand)+offsetof(VkDrawIndexedIndirectCommand,instanceCount),
               &instances,sizeof(instances));
  }
@@ -5481,7 +5490,7 @@ void resolveBlendPairs(SkinGateRecording& recording){
  for(auto& pair:recording.pairs){
   const auto& a=recording.gates[pair.outer];
   const auto& b=recording.gates[pair.solid];
-  const bool move=a.replacement&&b.replacement&&a.revision&&a.revision==b.revision&&
+  const bool move=a.replacement&&b.replacement&&!b.currentOnly&&a.revision&&a.revision==b.revision&&
                   a.current==b.current&&a.meshVersion==b.meshVersion&&a.profile==b.profile;
   pair.moved=move;
   setBlendInstances(*recording.page,a.first+1,a.replacement&&!move?a.instances[1]:0);
@@ -5537,7 +5546,11 @@ void resolveSkinSubmission(VkQueue queue,const std::vector<SkinSubmitCommand>& b
      if(need.key.first==gate.current){gate.revision=revision;}
      return revision!=0;
     });
-    applySkinGate(*recording->page,gate,valid);
+    // Only the second need (VB2) can take this path. VB0 already passed all
+    // of its submission, identity and coverage checks. Never read rejected history.
+    const bool resetHistory=gate.historyAlternative&&gate.previousFailed&&gate.revision&&
+      gate.failure==ms::vkcap::SkinOrder::HostAccess&&gate.hostReject==ms::vkcap::SkinHostReject::Query;
+    applySkinGate(*recording->page,gate,valid||resetHistory,resetHistory);
    }
    resolveBlendPairs(*recording);
   }
@@ -5864,6 +5877,9 @@ void submittedCommand(VkQueue queue,VkCommandBuffer command,bool supported,SkinS
      std::shared_lock<std::shared_mutex> lock(T().registryMutex,std::try_to_lock);
      if(lock.owns_lock()&&recording->catalog==T().skinVersion&&gate.profile<T().profileDraws.size()){
       T().profileDraws[gate.profile].fetch_add(1,std::memory_order_relaxed);
+      if(gate.currentOnly&&gate.profile<T().partMisses.size()){
+       T().partMisses[gate.profile].historyReset.fetch_add(1,std::memory_order_relaxed);
+      }
       reportSkinRange(dev,gate.profile,gate.slot,gate.originalFirst,gate.originalCount,gate.use,true,gate.attributeStride);
       T().noteSkinTime(gate.profile,ms::vkcap::SkinPhase::Pose);
       T().noteSkinTime(gate.profile,ms::vkcap::SkinPhase::FirstDraw);
@@ -15393,6 +15409,7 @@ struct TintDraw {
  std::shared_ptr<LayerVotes> layerVotes{};
  VkBuffer gateBuffer{};
  VkDeviceSize gateOffset=0;
+ bool historyAlternative=false;
 };
 SkinUse packedSkinUse(const TintDraw& plan){
  SkinUse use;
@@ -15774,6 +15791,24 @@ BlendOrder planBlendOrder(VkCommandBuffer command,const TintDraw& plan,ms::vkcap
  });
  return result;
 }
+// Binding 2 in skinDrawLayout is the previous position (float3, stride 40).
+// Plain indexed passes can reset local motion for one frame without replaying
+// INI effects, changing materials, or borrowing a different frame's geometry.
+bool canResetSkinHistory(const TintDraw& plan,const TintCmd& state){
+ if((plan.bindings&5)!=5||plan.skip||plan.deferredSkin.size()!=2||plan.draws.empty()||
+    plan.originalAfter||plan.restoreCompute||!plan.attachments.empty()||plan.callerShader.pipeline||
+    plan.overlayUsed||plan.layerVotes||plan.deformInput||plan.constantBlend||plan.vertexBase)return false;
+ const auto& current=plan.deferredSkin[0];
+ const auto& previous=plan.deferredSkin[1];
+ if(current.key.first!=state.vertex[0]||previous.key.first!=state.vertex[2]||state.vertex[0]==state.vertex[2]||
+    current.key.second!=previous.key.second||current.vertex!=plan.newVertex[0]||previous.vertex!=plan.newVertex[2]||
+    !current.vertex||current.vertex==previous.vertex||plan.newOffsets[0]||plan.newOffsets[2])return false;
+ return std::all_of(plan.draws.begin(),plan.draws.end(),[](const auto& pass){
+  return pass.instances.packedGeometry()&&pass.range.count&&!pass.dispatch&&!pass.parameters&&!pass.parameterScope&&
+         !pass.layerCall&&!pass.writesStorage&&pass.viewports.original.empty()&&pass.vertices.empty()&&
+         !pass.shader.transparency&&!pass.shader.pipeline&&!pass.shader.descriptor.replacement;
+ });
+}
 bool prepareSkinGate(VkDevice device,TintDevice& dev,TintCmd& state,TintDraw& plan,
                      const migoto::DrawArguments& caller,unsigned profile,unsigned slot=~0u){
  if(!ensureSkinGatePage(device,dev,state))return false;
@@ -15809,7 +15844,14 @@ bool prepareSkinGate(VkDevice device,TintDevice& dev,TintCmd& state,TintDraw& pl
   kernel->offset=(recording.entries+args.size())*sizeof(SkinGateSlot);
   args.push_back({kernel->groups,1,1,0,0});
  }
+ if(dev.trackSkinQueries&&skinQueriesSeen.load(std::memory_order_relaxed)&&
+    args.size()==1+plan.draws.size()&&args.size()+plan.draws.size()<=SkinGatePage::entries-recording.entries&&
+    canResetSkinHistory(plan,state)){
+  const auto mapped=T().skinMapping(plan.deferredSkin[1].range);
+  plan.historyAlternative=mapped.live&&!mapped.explicitFlush;
+ }
  SkinGate gate{std::move(plan.deferredSkin),{},profile,recording.entries};
+ gate.historyAlternative=plan.historyAlternative;
  gate.attributeStride=plan.attributeStride;gate.slot=slot;gate.originalFirst=caller.first;gate.originalCount=caller.count;
  gate.layers=plan.layerVotes;
  gate.use=packedSkinUse(plan);
@@ -15824,6 +15866,12 @@ bool prepareSkinGate(VkDevice device,TintDevice& dev,TintCmd& state,TintDraw& pl
  plan.gateBuffer=recording.page->gpu.buffer;
  std::memcpy(static_cast<uint8_t*>(recording.page->mapped)+plan.gateOffset,args.data(),args.size()*sizeof(args.front()));
  recording.entries+=args.size();
+ if(gate.historyAlternative){
+  // Duplicate only the disabled MOD arguments, leaving one native fallback.
+  std::memcpy(static_cast<uint8_t*>(recording.page->mapped)+recording.entries*sizeof(SkinGateSlot),
+              args.data()+1,plan.draws.size()*sizeof(SkinGateSlot));
+  recording.entries+=plan.draws.size();
+ }
  recording.gates.push_back(std::move(gate));
  T().noteSkinTime(profile,ms::vkcap::SkinPhase::Recorded);
  return true;
@@ -16028,14 +16076,10 @@ ms::LogicDriver::LiveDraw skinLogicDraw(TintDevice& device,const SharedSkin& pro
                    reflected==device.textureSlots.end()?nullptr:&reflected->second,boundTintSet(device,bind));
  }
  uint64_t attributeBytes=0;
- std::optional<uint32_t> attributeHash;
- for(uint32_t binding=0;binding<maxSkinVertexBindings;binding++){
-  // The skin dispatch writes these two streams. An earlier upload no longer identifies their contents.
-  if(source&&(binding==0||binding==2))continue;
-  if(auto vb=T().boundResource(in,{ResourceKind::Vertex,0,binding},true,binding==1?&attributeBytes:nullptr)){
-   if(binding==1)attributeHash=vb;
-   draw.bindings.emplace("vb"+std::to_string(binding),migoto::Ref::game(*vb));
-  }
+ const auto hashes=T().skinVertexHashes<maxSkinVertexBindings>(in,source!=nullptr,attributeBytes);
+ const auto attributeHash=hashes[1];
+ for(size_t binding=0;binding<hashes.size();++binding){
+  if(hashes[binding])draw.bindings.emplace("vb"+std::to_string(binding),migoto::Ref::game(*hashes[binding]));
  }
  const auto& core=driver.core();
  if(core.hasAutoVertexDraw||(core.publicScope&&core.publicScope->hasAutoVertexDraw)){
@@ -17159,6 +17203,14 @@ void onCmdDrawIndexed(void* c,uint32_t count,uint32_t instances,uint32_t first,i
      if(plan.draws.size()==plan.preDraws){recordAttachmentOperations(command,plan.attachments.before,beforeClear,plan.preDraws);}
      if(plan.originalAfter==plan.draws.size()){original();}
      recordAttachmentOperations(command,plan.attachments.after,afterClear,plan.draws.size()-plan.preDraws);
+    }
+    if(plan.historyAlternative){
+     vb(command,2,1,&plan.newVertex[0],&plan.newOffsets[0]);
+     for(const auto& pass:plan.draws){
+      bindMaterial(pass.material);
+      gpuCmdDrawIndexedIndirect.load()(command,plan.gateBuffer,indirectOffset,1,sizeof(SkinGateSlot));
+      indirectOffset+=sizeof(SkinGateSlot);
+     }
     }
     bindGeometry(false);
    }else{

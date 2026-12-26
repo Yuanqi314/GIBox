@@ -924,10 +924,11 @@ struct Runtime::Impl {
       auto& part=capture.partMisses[i];
       const auto resources=part.resources.exchange(0),pose=part.pose.exchange(0),budget=part.budget.exchange(0);
       const auto current=part.current.exchange(0),previous=part.previous.exchange(0),host=part.host.exchange(0);
-      if(resources||pose||budget||current||previous)log("vulkan-skin-part",capture.skinMods[i]+" profile="+std::to_string(i)+
+      const auto historyReset=part.historyReset.exchange(0);
+      if(resources||pose||budget||current||previous||historyReset)log("vulkan-skin-part",capture.skinMods[i]+" profile="+std::to_string(i)+
        " draws_total="+std::to_string(total)+" resources="+std::to_string(resources)+" pose="+std::to_string(pose)+
        " output_budget="+std::to_string(budget)+" gate_current="+std::to_string(current)+
-       " gate_previous="+std::to_string(previous)+" gate_host="+std::to_string(host));
+       " gate_previous="+std::to_string(previous)+" gate_host="+std::to_string(host)+" history_reset="+std::to_string(historyReset));
      }
      if(const auto bones=capture.skinBoneErrors[i].exchange(0,std::memory_order_relaxed))
       log("vulkan-skin-bounds",capture.skinMods[i]+"：MOD 骨骼索引至少需要 "+std::to_string(bones>>16)+" 根，实时矩阵只有 "+std::to_string(bones&0xffffu)+" 根，未确认 PC 矩阵读取范围或额外矩阵来源，保留原版绘制");

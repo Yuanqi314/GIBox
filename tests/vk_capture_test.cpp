@@ -950,6 +950,13 @@ int main(){
   tracker.unmapped(101);tracker.mapped(101,0,input.size(),input.data());
   assert(tracker.boundResource(12,{ResourceKind::Vertex,0,1})==changed);
   assert(tracker.perf.counts[RenderPerf::CrcCalls].load()==4);
+  tracker.bindVertex(12,2,100,0,bytes);
+  uint64_t span=0;
+  const auto rigid=tracker.skinVertexHashes<8>(12,false,span);
+  assert(rigid[0]==expected&&rigid[1]==changed&&rigid[2]==expected&&!rigid[3]);
+  input[bytes+123]^=1;
+  const auto skinned=tracker.skinVertexHashes<8>(12,true,span);
+  assert(!skinned[0]&&skinned[1]==crc32c(0,input.data()+bytes,bytes)&&!skinned[2]);
   tracker.destroyed(100);tracker.freedMemory(101);
   std::cout<<"Vulkan mapped resource CRC: PASS (6480 identical reads, two CRCs, byte change and remap revalidated)\n";
  }

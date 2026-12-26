@@ -1499,6 +1499,23 @@ public:
   std::pair<Profiles,Profiles> result;
   result.first.swap(skinIndexUploads);result.second.swap(renderIndexUploads);return result;
  }
+ // Inspect the INI vertex bindings under one tracker lock per draw.
+ // Mapped bytes still need validation on every read, even within one frame.
+ template<size_t N>
+ std::array<std::optional<uint32_t>,N> skinVertexHashes(uintptr_t command,bool skinned,uint64_t& attributeBytes){
+  std::array<std::optional<uint32_t>,N> result{};
+  attributeBytes=0;
+  std::lock_guard<std::mutex> lock(m);
+  const auto cmd=commands.find(command);
+  if(cmd==commands.end()||pendingOverflow.count(command))return result;
+  const auto& vertices=cmd->second.vertices;
+  for(size_t i=0;i<N&&i<vertices.size();++i){
+   // Skinning overwrites VB0 and VB2, invalidating their upload hashes.
+   if(!vertices[i].generation||(skinned&&(i==0||i==2)))continue;
+   result[i]=bufferResource(command,vertices[i],false,true,i==1?&attributeBytes:nullptr);
+  }
+  return result;
+ }
  std::optional<uint32_t> boundResource(uintptr_t command,const ResourceSlot& slot,bool useMapped=true,uint64_t* vertexBytes=nullptr){
   std::lock_guard<std::mutex> lock(m);return resourceHash(command,false,slot,useMapped,vertexBytes);
  }
@@ -2531,7 +2548,7 @@ public:
  std::atomic<uint64_t> lightMapDraws{0},normalMapDraws{0};
  std::deque<std::atomic<uint64_t>> profileDraws;
  struct PartMisses {
-  std::atomic<uint64_t> resources{0},pose{0},current{0},previous{0},host{0},budget{0},beforeFirst{0};
+  std::atomic<uint64_t> resources{0},pose{0},current{0},previous{0},host{0},budget{0},beforeFirst{0},historyReset{0};
  };
  std::deque<PartMisses> partMisses;
  void notePartMiss(unsigned profile,SkinMiss reason){
