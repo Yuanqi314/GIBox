@@ -144,8 +144,9 @@ internal class GameMenu private constructor(private val activity: Activity, priv
         }
     }
 
-    // Keep the layout at its original resolution. Android maps touch coordinates through
-    // the child's scale, while the popup only intercepts the visible rectangle.
+    // The window and both children share a fixed center. While dragging, transform the
+    // existing views instead of forcing WindowManager to move and resize the surface
+    // for every pointer sample. Android maps touches through the view transforms.
     private inner class ScaledPanel(private val content: View, private val w: Int, private val h: Int) :
         FrameLayout(activity) {
         private val screen = this@GameMenu
@@ -153,25 +154,31 @@ internal class GameMenu private constructor(private val activity: Activity, priv
         private var zoom = menuPrefs.getFloat("scale", DEFAULT_SCALE).coerceIn(0.55f, maxScale)
         val scaledWidth get() = (w * zoom).roundToInt()
         val scaledHeight get() = (h * zoom).roundToInt()
+        private val gripSize = px(23)
+        private val grip = Grip()
 
         init {
-            content.pivotX = 0f
-            content.pivotY = 0f
-            content.scaleX = zoom
-            content.scaleY = zoom
-            addView(content, LayoutParams(w, h))
-            // Keep the grip easy to grab even at minimum zoom.
-            addView(Grip(), LayoutParams(px(23), px(23), Gravity.BOTTOM or Gravity.RIGHT))
+            addView(content, LayoutParams(w, h, Gravity.CENTER))
+            addView(grip, LayoutParams(gripSize, gripSize, Gravity.CENTER))
+            transform(zoom)
         }
 
-        private fun resizeTo(value: Float) {
-            val next = value.coerceIn(0.55f, maxScale)
-            if (next == zoom || popup.contentView !== this) return
-            zoom = next
-            content.scaleX = zoom
-            content.scaleY = zoom
-            popup.update(screen.left + (screen.width - scaledWidth) / 2,
-                screen.top + (screen.height - scaledHeight) / 2, scaledWidth, scaledHeight)
+        private fun transform(scale: Float) {
+            zoom = scale
+            content.scaleX = scale
+            content.scaleY = scale
+            // The grip follows the lower-right corner but keeps its original touch size.
+            grip.translationX = (w * scale - gripSize) / 2f
+            grip.translationY = (h * scale - gripSize) / 2f
+        }
+
+        private fun fitWindow(scale: Float) {
+            if (!popup.isShowing || popup.contentView !== this) return
+            val targetWidth = (w * scale).roundToInt()
+            val targetHeight = (h * scale).roundToInt()
+            if (popup.width == targetWidth && popup.height == targetHeight) return
+            popup.update(screen.left + (screen.width - targetWidth) / 2,
+                screen.top + (screen.height - targetHeight) / 2, targetWidth, targetHeight)
         }
 
         private inner class Grip : View(activity) {
@@ -179,14 +186,31 @@ internal class GameMenu private constructor(private val activity: Activity, priv
                 color = accent
                 strokeWidth = px(2).toFloat()
             }
+            private var pointer = -1
             private var startX = 0f
             private var startY = 0f
             private var startZoom = 1f
             private var dragging = false
+            private var expanded = false
+            private var pending = 1f
+            private var framePosted = false
+            private val frame = Runnable {
+                framePosted = false
+                if (dragging && popup.contentView === this@ScaledPanel) {
+                    // Growing needs extra surface space once. Shrinking fits the original window.
+                    if (!expanded && pending > startZoom) {
+                        fitWindow(maxScale)
+                        expanded = true
+                    }
+                    transform(pending)
+                }
+            }
+
             init {
                 contentDescription = "拖动缩放，点击恢复默认大小"
                 setOnClickListener {
-                    resizeTo(DEFAULT_SCALE)
+                    transform(DEFAULT_SCALE)
+                    fitWindow(zoom)
                     menuPrefs.edit().remove("scale").apply()
                 }
             }
@@ -197,26 +221,58 @@ internal class GameMenu private constructor(private val activity: Activity, priv
                 for (length in 4..14 step 5) canvas.drawLine(x - px(length), y, x, y - px(length), pen)
             }
 
+            private fun clearDrag() {
+                if (framePosted) removeCallbacks(frame)
+                framePosted = false
+                dragging = false
+                pointer = -1
+            }
+
+            override fun onDetachedFromWindow() {
+                clearDrag()
+                super.onDetachedFromWindow()
+            }
+
+            private fun finish(cancelled: Boolean) {
+                if (pointer < 0) return
+                val moved = dragging
+                clearDrag()
+                if (!moved) {
+                    if (!cancelled) performClick()
+                    return
+                }
+                // Flush the last sample even if UP arrived before the next display frame.
+                transform(if (cancelled) startZoom else pending)
+                fitWindow(zoom)
+                if (!cancelled) menuPrefs.edit().putFloat("scale", zoom).apply()
+            }
+
             override fun onTouchEvent(event: MotionEvent): Boolean {
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
+                        pointer = event.getPointerId(0)
                         startX = event.rawX
                         startY = event.rawY
                         startZoom = zoom
                         dragging = false
+                        expanded = false
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        val dx = event.rawX - startX
-                        val dy = event.rawY - startY
+                        val index = event.findPointerIndex(pointer)
+                        if (index < 0) return true
+                        val dx = event.getRawX(index) - startX
+                        val dy = event.getRawY(index) - startY
                         if (!dragging && dx * dx + dy * dy < px(3) * px(3)) return true
                         dragging = true
-                        // The center stays fixed, so the corner moves half the total size change.
-                        resizeTo(startZoom + 2f * (dx * w + dy * h) / (w * w + h * h))
+                        pending = (startZoom + 2f * (dx * w + dy * h) / (w * w + h * h)).coerceIn(0.55f, maxScale)
+                        if (!framePosted && pending != zoom) {
+                            framePosted = true
+                            postOnAnimation(frame)
+                        }
                     }
-                    MotionEvent.ACTION_UP -> if (dragging) {
-                        menuPrefs.edit().putFloat("scale", zoom).apply()
-                    } else performClick()
-                    MotionEvent.ACTION_CANCEL -> resizeTo(startZoom)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
+                        if (event.getPointerId(event.actionIndex) == pointer) finish(cancelled = false)
+                    MotionEvent.ACTION_CANCEL -> finish(cancelled = true)
                 }
                 return true
             }
