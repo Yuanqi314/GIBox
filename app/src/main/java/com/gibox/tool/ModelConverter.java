@@ -1496,8 +1496,28 @@ public final class ModelConverter {
                 if(log!=null)log.append(draw.part).append("：复用同一索引流对应的完整浪船顶点\n");}
         }
     }
+    // Older GIMI exports can use an IB absent from the current PC capture. Only
+    // accept the complete, direct four-resource set from one part. A lone
+    // "Diffuse" label is unreliable on exports with a leading normal map.
+    private static boolean legacyAuxiliarySet(Section section){
+        String[] slots=new String[4];
+        for(String line:section.lines){
+            String[] field=kv(line);
+            if(field==null)return false;
+            String key=field[0];
+            if(key.equals("hash")||key.equals("match_first_index")||key.equals("ib"))continue;
+            // Conditions, commands and rebinds need per-draw evaluation.
+            if(!key.matches("ps-t[0-3]"))return false;
+            int slot=key.charAt(4)-'0';
+            if(slots[slot]!=null)return false;
+            slots[slot]=lower(field[1]);
+        }
+        if(slots[0]==null||!slots[0].startsWith("resource")||!slots[0].endsWith("diffuse"))return false;
+        String part=slots[0].substring(0,slots[0].length()-"diffuse".length());
+        return (part+"lightmap").equals(slots[1])&&(part+"metalmap").equals(slots[2])
+            &&(part+"shadowramp").equals(slots[3]);
+    }
     static void indexMaterialLayouts(Ini ini,Options o){
-        if(o.auxiliarySlots.isEmpty()&&o.materialLayouts.isEmpty())return;
         for(Section section:ini.sections.values()){
             if(!lower(section.name).startsWith("textureoverride"))continue;
             String hash="",first="";
@@ -1510,6 +1530,7 @@ public final class ModelConverter {
             if(roles!=null)ini.materialLayouts.put(lower(section.name),new int[]{
                 roles.indexOf("diffuse"),roles.indexOf("lightmap"),roles.indexOf("normal")});
             Integer mask=o.auxiliarySlots.get(hash+"#"+first);
+            if(mask==null&&roles==null&&!first.isEmpty()&&legacyAuxiliarySet(section))mask=0xf;
             if(mask!=null)ini.auxiliaryDraws.put(lower(section.name),mask);
         }
     }

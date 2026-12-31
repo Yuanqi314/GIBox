@@ -112,6 +112,48 @@ public final class CompatibilityTest {
         ok(draws.size()==2&&Fixtures.number(Json.obj(draws.get(0),"first"),"slot")==0
            &&Fixtures.number(Json.obj(draws.get(1),"second"),"slot")==1,"material order changed by section suffixes "+draws);
     }
+    private static void legacyAuxiliarySlots(File base)throws Exception{
+        // Legacy auto draws have a metal map and a shadow ramp after the two
+        // colour channels. Use opaque filenames to exercise the INI bindings.
+        String extra="ps-t1 = ResourceCitlaliHeadLightMap\nps-t2 = ResourceCitlaliHeadMetalMap\n"
+            +"ps-t3 = ResourceCitlaliHeadShadowRamp\n";
+        String cfg=GimiPatternsTest.ini("","","","").replace("ps-t0 = ResourceCitlaliHeadDiffuse\n",
+            "ps-t0 = ResourceCitlaliHeadDiffuse\n"+extra)
+            +"[ResourceCitlaliHeadLightMap]\nfilename = a.dds\n[ResourceCitlaliHeadMetalMap]\nfilename = b.dds\n"
+            +"[ResourceCitlaliHeadShadowRamp]\nfilename = c.dds\n";
+        File src=GimiPatternsTest.mod(base,"legacy-aux",cfg),out=new File(base,"legacy-aux-out");
+        GimiPatternsTest.put(src,"CitlaliHeadDiffuse.dds",new byte[]{11});
+        GimiPatternsTest.put(src,"a.dds",new byte[]{22});
+        GimiPatternsTest.put(src,"b.dds",new byte[]{33});
+        GimiPatternsTest.put(src,"c.dds",new byte[]{44});
+        ModelConverter.Options options=new ModelConverter.Options().fallback("Body");
+        ModelConverter.convert(src,null,out,10000107,options,DECODE,new StringBuilder());
+        Map<String,Object> mat=Fixtures.material(out,"Material0");
+        ok(pixel(out,mat,"main")==11&&pixel(out,mat,"lightmap")==22&&!mat.containsKey("normalmap"),
+            "auxiliary maps shifted the base textures "+mat);
+        ModelConverter.Ini ini=new ModelConverter.Ini(src);
+        ModelConverter.indexMaterialLayouts(ini,options);
+        Map<String,Object> diag=TextureDiag.analyze(src,ini,0,"test",new StringBuilder());
+        List<Object> rules=Json.arr(diag.get("rules"),"rules",1,20);
+        boolean found=false;
+        for(Object row:rules){
+            Map<String,Object> rule=Json.obj(row,"rule");
+            if(!"TextureOverrideCitlaliHead".equals(rule.get("section")))continue;
+            List<Object> textures=Json.arr(rule.get("textures"),"textures",4,4);
+            String[] roles={"diffuse","lightmap","unknown","unknown"};
+            for(int i=0;i<4;i++)ok(roles[i].equals(Json.obj(textures.get(i),"texture").get("role")),"legacy texture roles "+textures);
+            found=true;
+        }
+        ok(found,"legacy texture rule missing");
+        options.materialLayouts=Collections.singletonMap("44444444#0",Arrays.asList("normal","diffuse","lightmap"));
+        ini=new ModelConverter.Ini(src);
+        ModelConverter.indexMaterialLayouts(ini,options);
+        ok(ini.auxiliaryDraws.isEmpty(),"legacy hints displaced a captured layout");
+        GimiPatternsTest.put(src,"Citlali.ini",cfg.replace(extra,extra+"ps-t2 = ResourceCitlaliBodyDiffuse\n"));
+        ini=new ModelConverter.Ini(src);
+        ModelConverter.indexMaterialLayouts(ini,new ModelConverter.Options());
+        ok(ini.auxiliaryDraws.isEmpty(),"dynamic slot rebind classified as static");
+    }
     private static void slotRouting(File base)throws Exception{
         String statements="ps-t0 = ResourceCitlaliHeadDiffuse\nrun = CommandListSave\n"
             +"ps-t0 = ResourceCitlaliBodyDiffuse\nps-t1 = ref ResourceSaved\n"
@@ -1709,7 +1751,7 @@ public final class CompatibilityTest {
     public static void main(String[] args)throws Exception{
         computeOrder();
         nativeChecker=args.length>0?args[0]:null;File base=Files.createTempDirectory("gibox-compatibility-").toFile();
-        try{geometryRouting(base);slotRouting(base);localFilters(base);mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);geometryReferences(base);liveProviderSlots(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
+        try{geometryRouting(base);legacyAuxiliarySlots(base);slotRouting(base);localFilters(base);mixedVertexLayouts(base);logicKeys();legacy(base);largeOutfits(base);materialSnapshots(base);modelTextBuffers(base);dependencyBuffers(base);hohe(base);animation(base);rehearsedAnimation(base);drivenOutfits(base);runtimeGeometry(base);geometryReferences(base);liveProviderSlots(base);nestedRuntimeDraws(base);conditionalMaterialDraws(base);staticBackend(base);logicSignature(base);face(base);tolerance(base);thisTextures(base);avatarColorSpace(base);instancedGeometry(base);independentTransparency(base);System.out.println("Compatibility: PASS (texture replacements (this =) by PC hash and section name, unpaired if / endif, duplicate sections and auto draws on game geometry as 3DMigoto takes them, 3dm backend for static, outfit and animated models, logic core data for animations and outfits, rehearsed Present programs, driven outfits, switched-off schemes, App keys (every type, presets by position, special presets, back), face texture swap, layout precedence, variants, R16, main INI, duplicates, PC filename casing, TexFx ranges and independent layers, ambiguity, INI schemes, avatar color space, packed text buffers)");}
         finally{ModelConverter.remove(base);}
     }
 }
